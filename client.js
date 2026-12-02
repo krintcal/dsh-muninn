@@ -281,6 +281,14 @@ window.__ModuleLoader__.load({
 [data-dsh-memory-notes-view] .dmn-mm-hub:hover {
   border-color: ${T.border.strong} !important;
 }
+[data-dsh-memory-notes-view] .dmn-search-wrap:focus-within {
+  border-color: ${T.palette.accent} !important;
+}
+[data-dsh-memory-notes-view] .dmn-plain-input:focus,
+[data-dsh-memory-notes-view] .dmn-plain-input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
 [data-dsh-memory-notes-view] .dmn-fade {
   animation: dmnFadeIn 180ms cubic-bezier(0.2,0,0,1);
 }
@@ -2629,37 +2637,37 @@ window.__ModuleLoader__.load({
 									),
 						)
 					: null,
-				h(
-					"textarea",
-					withFocus({
-						style: {
-							width: "100%",
-							boxSizing: "border-box",
-							minHeight: "340px",
-							resize: "vertical",
-							font: "inherit",
-							fontSize: T.font.lg,
-							lineHeight: T.line.loose,
-							color: "inherit",
-							background: "transparent",
-							border: "none",
-							borderTop: `1px solid ${T.border.subtle}`,
-							borderBottom: `1px solid ${T.border.subtle}`,
-							padding: `${T.space[7]} ${T.space[1]}`,
-							outline: "none",
-						},
-						value: draft,
-						placeholder: "写下你希望助手始终秉持的人格、表达风格、沟通原则与边界…",
-						"aria-label": "SOUL 人格内容",
-						onChange: (e) => setDraft(e.target.value),
-						onKeyDown: (e) => {
-							if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-								e.preventDefault();
-								if (dirty && !saving) void runSoulAction({ action: "save", content: draft }, "已保存 SOUL.md");
-							}
-						},
-					}),
-				),
+				h("textarea", {
+					className: "dmn-plain-input",
+					style: {
+						width: "100%",
+						boxSizing: "border-box",
+						minHeight: "220px",
+						height: "min(340px, calc(100vh - 300px))",
+						resize: "none",
+						font: "inherit",
+						fontSize: T.font.lg,
+						lineHeight: T.line.loose,
+						color: "inherit",
+						background: "transparent",
+						border: "none",
+						borderTop: `1px solid ${T.border.subtle}`,
+						borderBottom: `1px solid ${T.border.subtle}`,
+						padding: `${T.space[7]} ${T.space[1]}`,
+						outline: "none",
+						boxShadow: "none",
+					},
+					value: draft,
+					placeholder: "写下你希望助手始终秉持的人格、表达风格、沟通原则与边界…",
+					"aria-label": "SOUL 人格内容",
+					onChange: (e) => setDraft(e.target.value),
+					onKeyDown: (e) => {
+						if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+							e.preventDefault();
+							if (dirty && !saving) void runSoulAction({ action: "save", content: draft }, "已保存 SOUL.md");
+						}
+					},
+				}),
 				h(
 					"div",
 					{ style: { ...row, justifyContent: "space-between", marginTop: T.space[5] } },
@@ -2748,11 +2756,37 @@ window.__ModuleLoader__.load({
 					} else if (action === "reflect") {
 						const list = Array.isArray(res.insights) ? res.insights : [];
 						setInsights(list);
-						setFeedback(`反思完成（${res.mode === "llm" ? "LLM 深度归纳" : "本地聚簇归纳"}）：提炼 ${list.length} 条洞察${res.enqueued ? `，已推入建议队列 ${res.enqueued} 条` : ""}`);
+						setFeedback(
+							list.length
+								? `反思完成（${res.mode === "llm" ? "LLM 深度归纳" : "本地聚簇归纳"}）：提炼 ${list.length} 条洞察，可直接采纳或丢弃`
+								: "当前暂无可提炼的新洞察",
+						);
 					} else if (action === "save") {
 						setFeedback("引擎配置已保存并热生效");
 						setForm((prev) => ({ ...prev, embeddingApiKey: "", auxApiKey: "" }));
 					}
+					await loadEngine();
+					onRefreshed?.();
+				} catch (e) {
+					setErrMsg((e && e.message) || String(e));
+				} finally {
+					setWorking("");
+				}
+			};
+
+			const acceptInsight = async (ins, index) => {
+				const target = ins.track || "memory";
+				setWorking(`accept-${index}`);
+				setErrMsg("");
+				setFeedback("");
+				try {
+					const res = await fetchJson(API.write, { target, action: "add", content: ins.summary });
+					if (res && res.ok === false) {
+						setErrMsg(res.error || "采纳失败");
+						return;
+					}
+					setInsights((prev) => prev.filter((_, idx) => idx !== index));
+					setFeedback(`已采纳并写入「${trackLabel(target)}」轨道`);
 					await loadEngine();
 					onRefreshed?.();
 				} catch (e) {
@@ -2830,7 +2864,7 @@ window.__ModuleLoader__.load({
 								type: "button",
 								style: { ...primaryBtn, borderRadius: T.radius.md },
 								disabled: Boolean(working),
-								onClick: () => void runAction("reflect", { enqueueSuggestions: true }),
+								onClick: () => void runAction("reflect", { enqueueSuggestions: false }),
 							}),
 							working === "reflect" ? "反思中…" : "立即反思",
 						),
@@ -2875,16 +2909,46 @@ window.__ModuleLoader__.load({
 									{
 										key: `ins-${i}`,
 										style: {
-											padding: `${T.space[3]} ${T.space[4]}`,
+											padding: `${T.space[4]} ${T.space[5]}`,
 											borderRadius: T.radius.md,
 											background: T.color.bgLayer1,
-											fontSize: T.font.xs,
-											lineHeight: T.line.base,
-											color: T.color.text,
+											border: `1px solid ${T.border.subtle}`,
+											display: "flex",
+											alignItems: "flex-start",
+											justifyContent: "space-between",
+											gap: T.space[4],
 										},
 									},
-									h("strong", { style: { color: T.palette.accent, marginRight: T.space[2] } }, ins.title || "洞察"),
-									ins.summary,
+									h(
+										"div",
+										{ style: { flex: 1, minWidth: 0, fontSize: T.font.xs, lineHeight: T.line.base, color: T.color.text } },
+										h("strong", { style: { color: T.palette.accent, marginRight: T.space[2] } }, ins.title || "洞察"),
+										ins.summary,
+									),
+									h(
+										"div",
+										{ style: { display: "inline-flex", alignItems: "center", gap: T.space[2], flexShrink: 0 } },
+										h(
+											"button",
+											withFocus({
+												type: "button",
+												style: { ...primaryBtn, padding: `${T.space[1]} ${T.space[4]}`, fontSize: T.font.xs, borderRadius: T.radius.sm },
+												disabled: Boolean(working),
+												onClick: () => void acceptInsight(ins, i),
+											}),
+											working === `accept-${i}` ? "写入中…" : "采纳",
+										),
+										h(
+											"button",
+											withFocus({
+												type: "button",
+												style: { ...ghostBtn, padding: `${T.space[1]} ${T.space[3]}`, fontSize: T.font.xs, borderRadius: T.radius.sm },
+												disabled: Boolean(working),
+												onClick: () => setInsights((prev) => prev.filter((_, idx) => idx !== i)),
+											}),
+											"丢弃",
+										),
+									),
 								),
 							),
 						)
@@ -3547,53 +3611,69 @@ window.__ModuleLoader__.load({
 								{ style: { maxWidth: "680px", width: "100%", minWidth: 0 } },
 								h(
 									"div",
-									{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3], marginBottom: T.space[6] } },
+									{ style: { ...row, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3], marginBottom: T.space[6] } },
 									h(
 										"div",
 										{
+											className: "dmn-search-wrap",
 											style: {
 												flex: "1 1 220px",
+												height: "34px",
+												boxSizing: "border-box",
 												display: "inline-flex",
 												alignItems: "center",
 												gap: T.space[3],
-												padding: `${T.space[1]} ${T.space[5]}`,
-												borderRadius: T.radius.lg,
+												padding: `0 ${T.space[5]}`,
+												borderRadius: T.radius.md,
 												border: `1px solid ${T.border.base}`,
 												background: T.color.bgBase,
-												boxShadow: T.shadow.card,
+												transition: "border-color 160ms ease",
 											},
 										},
 										h(SearchIcon, { size: 13 }),
-										h(
-											"input",
-											withFocus({
-												type: "text",
-												style: { ...searchInput, flex: 1, border: "none", padding: `${T.space[2]} 0`, minWidth: "120px" },
-												placeholder: "搜索五轨记忆…",
-												"aria-label": "搜索记忆",
-												value: query,
-												onChange: (event) => setQuery(event.target.value),
-												onKeyDown: (event) => {
-													if (event.key === "Enter") {
-														event.preventDefault();
-														void runSearch();
-													}
-												},
-											}),
-										),
+										h("input", {
+											type: "text",
+											className: "dmn-plain-input",
+											style: {
+												...searchInput,
+												flex: 1,
+												border: "none",
+												outline: "none",
+												boxShadow: "none",
+												background: "transparent",
+												padding: 0,
+												minWidth: "120px",
+											},
+											placeholder: "搜索五轨记忆…",
+											"aria-label": "搜索记忆",
+											value: query,
+											onChange: (event) => setQuery(event.target.value),
+											onKeyDown: (event) => {
+												if (event.key === "Enter") {
+													event.preventDefault();
+													void runSearch();
+												}
+											},
+										}),
 									),
 									h(
 										"button",
 										withFocus({
 											type: "button",
 											style: {
-												...pillChip,
-												font: "inherit",
-												cursor: "pointer",
-												borderColor: searchTarget === "sessions" ? T.palette.accent : T.border.subtle,
+												height: "34px",
+												boxSizing: "border-box",
+												padding: `0 ${T.space[5]}`,
+												borderRadius: T.radius.md,
+												border: `1px solid ${searchTarget === "sessions" ? T.palette.accent : T.border.base}`,
 												color: searchTarget === "sessions" ? T.palette.accent : T.color.textSecondary,
-												background: searchTarget === "sessions" ? T.palette.accentSoft : "transparent",
+												background: searchTarget === "sessions" ? T.palette.accentSoft : T.color.bgBase,
+												font: "inherit",
+												fontSize: T.font.sm,
 												fontWeight: searchTarget === "sessions" ? 600 : 400,
+												cursor: "pointer",
+												display: "inline-flex",
+												alignItems: "center",
 											},
 											title: "切换检索历史对话会话",
 											onClick: () => setSearchTarget(searchTarget === "sessions" ? "" : "sessions"),
@@ -3603,7 +3683,16 @@ window.__ModuleLoader__.load({
 									h(
 										"button",
 										withFocus({
-											style: { ...primaryBtn, borderRadius: T.radius.lg },
+											style: {
+												...primaryBtn,
+												height: "34px",
+												boxSizing: "border-box",
+												padding: `0 ${T.space[6]}`,
+												borderRadius: T.radius.md,
+												fontSize: T.font.sm,
+												display: "inline-flex",
+												alignItems: "center",
+											},
 											disabled: !query.trim() || searchState?.status === "loading",
 											"aria-label": "搜索记忆",
 											onClick: () => void runSearch(),
