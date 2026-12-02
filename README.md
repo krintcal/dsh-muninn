@@ -198,6 +198,41 @@ per-tool presentation slot（`tool.call.toolview`，按工具名 keyed 替换默
   要求它把「可合并/可删除」的建议以 `stage` 动作提交，而不是直接改写技能库；
   默认 `'off'`，与 Hermes 的保守默认一致。
 
+## 0.22.0：极简四视图空间架构 · 60fps 3D 动态记忆星图 · SOUL 人格管理
+
+- **SOUL 人格管理系统**（`src/soul.js` + `GET/POST /api/dsh-memory-notes/soul`）：对齐 Hermes `SOUL.md`，支持置顶系统提示词热注入、启用/暂停开关、最近 20 版历史快照回滚、3 套人格预设模板以及一键导入本机 `~/.hermes/SOUL.md`。
+- **60fps 3D 动态球面星图**（`src/graph.js` + `client.js`）：升级为 3D 球面 `(x, y, z)` 透视投影，支持 60fps 缓慢自转、360° 阻尼拖拽旋转、Z 轴景深远小近大与 4 向星芒、星座连线流光脉冲、中央 SOUL 核心星、45° 极细折线引线标注（彻底告别杂乱贴字）与底部毛玻璃悬浮控制岛。
+- **极简四视图重构**：删去冗杂的 KPI 大卡片、原生 `<select>` 与重复统计，收敛为清晰的 `星图 ｜ 记忆 ｜ SOUL ｜ 系统` 四视图导航，主界面回归高级克制的中性灰与细腻留白。
+
+## 0.21.0：视觉美学升级与首屏「记忆星图（Memory Constellation）」
+
+- **星图构建引擎**（`src/graph.js` + `GET /api/dsh-memory-notes/graph`）：零外部依赖将五轨记忆条目、Pin/热度/新鲜度元数据与双语 Jaccard 语义相似度构建为确定性星系图谱 `{ nodes, edges, stats }`。
+- **首屏交互式「记忆星图」**（`client.js` `ConstellationView`）：高 DPI 2x Canvas 渲染深空星云画布、星尘背景、极坐标星轨环、贝塞尔星座连线、发光星辰与 Pin 金色光环；支持悬停毛玻璃详情浮卡、点击聚焦联动下方轨道、滚轮缩放、拖拽漫游、五轨彩色图例点亮过滤以及一键放大/收起。
+- **美学体系升级**：在 `const T` 中新增 `palette`（五轨星系专属色）与 `fx`（星云渐变/柔光），升级 KPI 彩色微图标卡片、渐变主按钮、Segmented Control 胶囊标签栏与条目左侧 3px 轨道专属色条，且继续 100% 通过 `tokens.test.js` 零散落裸色审计。
+
+## 0.20.0：旁路元数据、Memory Curator、路径条件注入与跨工具导入
+
+- **旁路元数据索引**（`src/meta.js`）：`<dir>/memory-meta.json` 按条目内容 hash 记录 `created_at`、`updated_at`、`last_hit_at`、`hit_count`、`pinned`、`source` 与 `supersedes`（patch 替代链路），保持 `.md` 纯文本干净与快照字节稳定。
+- **Memory Curator 记忆冷归档**（`src/curator.js` + `src/search.js`）：Curator 除技能库外新增热区记忆巡检（`memoryArchiveAfterDays`，默认 60 天），对长期未命中且未 `pinned` 的条目先备份至 `<dir>/archive/<target>.md` 并提交 `pending` 移除提案（绝不静默删除）；归档条目仍可被 `search` 检索（带 `archived: true`）。
+- **`KEY.md` 路径条件注入**（`src/tracks.js` + `src/snapshot.js`）：除 `[branch:...]` 外新增 `[path:src/auth/**,package.json]` glob 过滤，根据当前会话最近触及的文件路径按需注入。
+- **跨工具记忆导入与 Pin 接口**（`src/importers.js` + `src/web.js` + `client.js`）：新增 `POST /api/dsh-memory-notes/pin` 与 `POST /api/dsh-memory-notes/import`（支持从 Hermes `~/.hermes/memories/` 与 Claude Code `~/.claude/projects/*/memory/` 一键三方合并导入），同步抽屉提供快捷导入入口。
+
+## 0.19.0：记忆捕获闭环（`search_sessions` + Pre-Compaction Flush + 文档去重）
+
+- **跨会话检索 `action: 'search_sessions'`**（`src/session-search.js`）：对齐 Hermes `session_search`，使用 Node.js 内置 `node:zlib`（`zstdDecompressSync`，零外部依赖）直接读取 `~/.dsh/sessions/*/*/session.v4.jsonl.zstd`，过滤 `<system-reminder>` 与 `reasoning`，按双语 BM25 + 时间衰减返回紧凑 snippet（≤ 260 字符）。
+- **Pre-Compaction Memory Flush**（`src/nudge.js` + `src/snapshot.js`）：借鉴 OpenClaw，监听上下文压缩/剪枝事件及上下文高水位（默认 `flushContextRatio: 0.78`），触发后在快照中输出固定 `FLUSH_HINT` 提醒抢救未落盘记忆；一旦写入记忆或调用 `memory_review_status complete` 自动解除。
+- **项目文档感知去重**（`src/doc-dedup.js`）：借鉴 Claude Code `CLAUDE.md` / `AGENTS.md` 协同，向 `memory`/`key` 写入时扫描当前项目（及 git root）的 `AGENTS.md` / `CLAUDE.md`（mtime 缓存），命中重叠时按 `docDedupMode`（默认 `'warn'`，可选 `'reject'` / `'off'`）提示或拦截。
+
+## 0.18.0：双语 BM25 检索、全历史冷库与中文去重
+
+- **双语分词与去重**（`src/tokenizer.js`）：英文/数字保持完整词元，CJK 连续段切分为相邻 bigram（单字保留）；`store.js` 的 `similarity()`、`closestEntries()` 与 `conflicts.js` 同步切换，解决中文整句被当成单个 token 导致搜索与近重复检测失灵的问题。
+- **BM25 + 全历史冷库 + 时间衰减**（`src/search.js`）：
+  - 改用 Lucene 风格 BM25（$k_1=1.2, b=0.75$）叠加精确子串加权；
+  - `daily` 默认扫描最近 30 天 `daily/*.md`（可用 `since` / `until` 指定日期范围），并按 30 天半衰期做温和时间衰减；
+  - `scope: 'all'` 支持跨 `<dir>/projects/<hash>/` 检索全部项目的 `key`/`project` 轨并附带 `project` 标签。
+- **可选 Hybrid RRF**：新增 `searchMemoryHybrid()` 与 `createHttpEmbedder()`，配置 `embeddingEndpoint` 后自动启用 BM25 + 向量 RRF 融合，未配置或请求失败时静默降级为纯 BM25。
+- **工具与面板透传**：`memory` 工具 `action:'search'` 与 `GET /api/dsh-memory-notes/search` 支持 `since` / `until` / `scope`；面板搜索结果附带日期 `(YYYY-MM-DD)` 与项目 `[label]`。
+
 ## 0.17.0：长列表性能（分页窗口 + 差分刷新）
 
 记忆攒到 65 条以后，面板一次把五轨条目全渲染出来：DOM 节点上千，切轨要等，后台轮询每 4 秒拿到一模一样的 state 也照样整体重建一次。这版只做两件事——**首屏只画一页**、**数据没变就不重渲染**。

@@ -12,8 +12,12 @@
 import { MemoryError } from './store.js';
 import { applyRecord, pendingStaleness, summarizePending } from './pending.js';
 import { exportBundle, mergeBundle } from './sync.js';
+import { buildImportBundle } from './importers.js';
 import { findConflictGroups } from './conflicts.js';
+import { buildConstellationGraph } from './graph.js';
 import { searchMemory } from './search.js';
+import { searchSessions } from './session-search.js';
+import { querySessionIndex, syncSessionIndex } from './session-indexer.js';
 
 const ROUTES = {
   state: '/api/dsh-memory-notes/state',
@@ -22,6 +26,11 @@ const ROUTES = {
   suggestions: '/api/dsh-memory-notes/suggestions',
   sync: '/api/dsh-memory-notes/sync',
   search: '/api/dsh-memory-notes/search',
+  pin: '/api/dsh-memory-notes/pin',
+  import: '/api/dsh-memory-notes/import',
+  graph: '/api/dsh-memory-notes/graph',
+  soul: '/api/dsh-memory-notes/soul',
+  engine: '/api/dsh-memory-notes/engine',
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -88,7 +97,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -156,16 +165,93 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           /* 某一轨读失败不应让整个面板报错 */
         }
       }
+      const pinned = {};
+      if (meta && typeof meta.isPinned === 'function') {
+        for (const target of Object.keys(targets)) {
+          const list = (targets[target].entries ?? []).filter((e) => meta.isPinned(target, e));
+          if (list.length) pinned[target] = list;
+        }
+      }
+      const recall = memoryManager?.getLastRecall?.();
+      const engine = memoryManager?.provider?.db?.getStats?.();
       return {
         ok: true,
         targets,
         conflicts,
+        ...(Object.keys(pinned).length ? { pinned } : {}),
+        ...(recall && recall.count > 0 ? { lastRecall: recall } : {}),
+        ...(engine ? { engine: { provider: memoryManager.provider.name, ...engine } } : {}),
         pending: pendingItems(),
         suggestions: suggestionItems(),
         review: reviewView(),
         reviews: reviewItems(),
         writes: writeItems(),
       };
+    },
+
+    graph({ threshold } = {}) {
+      try {
+        const edgeThreshold = threshold !== undefined && threshold !== '' ? Number(threshold) : undefined;
+        return { ok: true, ...buildConstellationGraph({ store, meta, soul, edgeThreshold }) };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    soulGet() {
+      if (!soul || typeof soul.get !== 'function') return { ok: false, error: 'SOUL store is unavailable' };
+      try {
+        return { ok: true, soul: soul.get() };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    soulUpdate(body) {
+      if (!soul || typeof soul.save !== 'function') return { ok: false, error: 'SOUL store is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const action = typeof input.action === 'string' ? input.action : 'save';
+      try {
+        let next;
+        if (action === 'toggle') next = soul.setEnabled(input.enabled !== false);
+        else if (action === 'restore') next = soul.restore(input.id);
+        else if (action === 'import_hermes') next = soul.importFromHermes(input.path);
+        else next = soul.save(input.content ?? '', { enabled: input.enabled, note: input.note || 'panel' });
+        return { ok: true, soul: next };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    engineGet() {
+      const stats = memoryManager?.provider?.db?.getStats?.() ?? null;
+      const configView = memoryManager?.provider?.engineConfig?.getPublic?.() ?? null;
+      return { ok: true, stats, config: configView, lastRecall: memoryManager?.getLastRecall?.() ?? null };
+    },
+
+    async engineAction(body) {
+      if (!memoryManager) return { ok: false, error: 'memory engine is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const action = typeof input.action === 'string' ? input.action : 'save';
+      try {
+        if (action === 'reindex') {
+          const result = await memoryManager.reindex();
+          return { ok: true, action, ...result, stats: memoryManager.provider?.db?.getStats?.() };
+        }
+        if (action === 'reflect') {
+          const result = await memoryManager.reflect({
+            topic: typeof input.topic === 'string' ? input.topic : '',
+            enqueueSuggestions: input.enqueueSuggestions === true,
+          });
+          return { ok: true, action, ...result };
+        }
+        const cfgStore = memoryManager.provider?.engineConfig;
+        if (!cfgStore) return { ok: false, error: 'engine config store is unavailable' };
+        const next = cfgStore.save(input);
+        return { ok: true, action: 'save', config: next };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
     },
 
     syncExport() {
@@ -176,11 +262,49 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       }
     },
 
-    search({ q, target, limit } = {}) {
+    search({ q, target, limit, since, until, scope } = {}) {
       if (typeof q !== 'string' || !q.trim()) return { ok: true, results: [] };
+      if (target === 'sessions') {
+        const memDb = memoryManager?.provider?.db;
+        if (memDb) {
+          syncSessionIndex(memDb, { sessionsDir: memoryManager.provider.sessionsDir });
+          const res = querySessionIndex(memDb, { query: q, limit: Number(limit) || 10 });
+          return {
+            ok: true,
+            results: (res.results || []).map((h) => ({
+              target: 'sessions',
+              session_id: h.session_id,
+              message_id: h.message_id,
+              entry: `[${h.session_id.slice(0, 8)}] ${h.snippet}`,
+              date: h.ts ? new Date(h.ts).toISOString().slice(0, 10) : undefined,
+              score: h.score,
+            })),
+          };
+        }
+        const hits = searchSessions(q, { limit });
+        return {
+          ok: true,
+          results: hits.map((h) => ({
+            target: 'sessions',
+            entry: `${h.title ? `[${h.title}] ` : ''}${h.snippet}`,
+            date: h.timestamp ? h.timestamp.slice(0, 10) : undefined,
+            score: h.score,
+          })),
+        };
+      }
       const targets = store?.targets ?? [];
       const filterTarget = typeof target === 'string' && targets.includes(target) ? target : undefined;
-      return { ok: true, results: searchMemory(store, q, { target: filterTarget, limit }) };
+      const filterScope = scope === 'all' ? 'all' : 'current';
+      return {
+        ok: true,
+        results: searchMemory(store, q, {
+          target: filterTarget,
+          limit,
+          since: typeof since === 'string' && since ? since : undefined,
+          until: typeof until === 'string' && until ? until : undefined,
+          scope: filterScope,
+        }),
+      };
     },
 
     syncMerge(body) {
@@ -188,6 +312,37 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       try {
         const result = mergeBundle(store, bundle);
         return { ok: true, ...result, state: this.state() };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    pinEntry(body) {
+      const input = body && typeof body === 'object' ? body : {};
+      if (!meta || typeof meta.setPinned !== 'function') {
+        return { ok: false, error: 'metadata store is unavailable' };
+      }
+      const target = input.target;
+      const entry = typeof input.entry === 'string' ? input.entry : '';
+      if (!entry.trim()) return { ok: false, error: 'entry is required' };
+      try {
+        store.assertTarget(target);
+        const record = meta.setPinned(target, entry, input.pinned !== false);
+        return { ok: true, pinned: record.pinned, state: this.state() };
+      } catch (err) {
+        if (err instanceof MemoryError) return { ok: false, error: err.message, ...err.detail };
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    importExternal(body) {
+      const input = body && typeof body === 'object' ? body : {};
+      const format = typeof input.format === 'string' ? input.format.trim() : '';
+      const dir = typeof input.dir === 'string' && input.dir.trim() ? input.dir.trim() : undefined;
+      try {
+        const bundle = buildImportBundle(format, dir);
+        const result = mergeBundle(store, bundle);
+        return { ok: true, format, ...result, state: this.state() };
       } catch (err) {
         return { ok: false, error: err?.message ?? String(err) };
       }
@@ -420,8 +575,70 @@ function searchRouteHandler(api, authorize) {
           q: params.get('q') ?? '',
           target: params.get('target') ?? undefined,
           limit: params.get('limit') ?? undefined,
+          since: params.get('since') ?? undefined,
+          until: params.get('until') ?? undefined,
+          scope: params.get('scope') ?? undefined,
         }),
       );
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
+/** SOUL 路由：GET 读取，POST 保存/开关/回滚/导入 Hermes。 */
+function soulRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.soulGet());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, api.soulUpdate(body));
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
+function engineRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.engineGet());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, await api.engineAction(body));
     } catch (err) {
       writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
     }
@@ -446,6 +663,11 @@ export function buildRoutes(api, options = {}) {
     },
     { kind: 'exact', path: ROUTES.sync, handler: syncRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.search, handler: searchRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.pin, handler: handler(api, (a, body) => a.pinEntry(body), 'POST', authorize) },
+    { kind: 'exact', path: ROUTES.import, handler: handler(api, (a, body) => a.importExternal(body), 'POST', authorize) },
+    { kind: 'exact', path: ROUTES.graph, handler: handler(api, (a) => a.graph(), 'GET', authorize) },
+    { kind: 'exact', path: ROUTES.soul, handler: soulRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.engine, handler: engineRouteHandler(api, authorize) },
   ];
 }
 
@@ -457,9 +679,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');

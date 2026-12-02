@@ -229,8 +229,15 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
   const interval = Math.max(1, Number(config.reviewInterval ?? config.nudgeInterval ?? 10) || 10);
   const reviewMode = config.reviewMode === 'auto' ? 'auto' : 'suggest';
   const noticeMode = config.noticeMode ?? 'on';
+  const preCompactionFlush = config.preCompactionFlush !== false;
+  const flushContextRatio =
+    typeof config.flushContextRatio === 'number' && config.flushContextRatio > 0 && config.flushContextRatio < 1
+      ? config.flushContextRatio
+      : 0.78;
   const reviewLog = config.reviewLog ?? createReviewLog(dir);
   const pendingSnapshots = new Map(); // sessionId -> { before, startedAt }
+  const contextWindows = new Map(); // sessionId -> contextWindow tokens
+  const flushSessions = new Set(); // sessionId pending pre-compaction memory flush
   let disposed = false;
 
   function capture(sessionId) {
@@ -238,13 +245,55 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
     pendingSnapshots.set(sessionId, { before: snapshotStores(store), startedAt: Date.now() });
   }
 
+  function isCompactionEvent(event) {
+    const type = typeof event?.type === 'string' ? event.type.toLowerCase() : '';
+    return type.includes('compact') || type.includes('prune');
+  }
+
+  function extractInputTokens(event) {
+    const data = event?.data;
+    if (!data || typeof data !== 'object') return 0;
+    if (typeof data.usage?.inputTokens === 'number') return data.usage.inputTokens;
+    if (typeof data.inputTokens === 'number') return data.inputTokens;
+    if (Array.isArray(data.stream)) {
+      for (let i = data.stream.length - 1; i >= 0; i -= 1) {
+        const usage = data.stream[i]?.chunk?.usage;
+        if (typeof usage?.inputTokens === 'number' && usage.inputTokens > 0) return usage.inputTokens;
+      }
+    }
+    return 0;
+  }
+
   function onSessionEvent(session, event) {
     try {
-      if (disposed) return;
-      if (!event || event.type !== 'turn/end') return;
+      if (disposed || !event) return;
       const id = session?.id;
       if (typeof id !== 'string' || !id) return;
       if (isReviewSession(id)) return; // review / curator 子会话不计数
+
+      if (event.type === 'request/context') {
+        const win = Number(event.data?.contextWindow);
+        if (Number.isFinite(win) && win > 0) contextWindows.set(id, win);
+        return;
+      }
+
+      if (preCompactionFlush) {
+        if (isCompactionEvent(event)) {
+          flushSessions.add(id);
+          capture(id);
+          return;
+        }
+        const win = contextWindows.get(id);
+        if (win > 0) {
+          const used = extractInputTokens(event);
+          if (used > 0 && used / win >= flushContextRatio) {
+            flushSessions.add(id);
+            capture(id);
+          }
+        }
+      }
+
+      if (event.type !== 'turn/end') return;
       const next = recordTurn(dir, loadReviewState(dir), interval);
       if (reviewStatus(next, interval).due) capture(id);
     } catch (error) {
@@ -258,7 +307,14 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
     interval,
     reviewMode,
     status() {
-      return reviewStatus(loadReviewState(dir), interval);
+      return { ...reviewStatus(loadReviewState(dir), interval), flush_due: flushSessions.size > 0 };
+    },
+    isFlushDue(sessionId) {
+      return sessionId ? flushSessions.has(sessionId) : flushSessions.size > 0;
+    },
+    clearFlush(sessionId) {
+      if (sessionId) flushSessions.delete(sessionId);
+      else flushSessions.clear();
     },
     /** 调度器内部结算：取出到点时捕获的 before；notice 交给工具层投递。 */
     finishReview(sessionId) {
@@ -270,10 +326,12 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
           startedAt: captured?.startedAt,
         });
         pendingSnapshots.delete(id);
+        flushSessions.delete(id);
         return result;
       } catch (error) {
         warn('failed to finish memory review', error);
         pendingSnapshots.delete(id);
+        flushSessions.delete(id);
         return { sessionId: id, summary: '', entry: undefined };
       }
     },
@@ -285,6 +343,8 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
         /* ignore */
       }
       pendingSnapshots.clear();
+      contextWindows.clear();
+      flushSessions.clear();
     },
   };
 }

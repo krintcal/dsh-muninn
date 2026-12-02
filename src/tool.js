@@ -20,7 +20,8 @@ import {
   hasDestructive,
   summarizePending,
 } from './pending.js';
-import { searchMemory } from './search.js';
+import { searchMemory, searchMemoryHybrid } from './search.js';
+import { searchSessions } from './session-search.js';
 
 const WIRE_ACTIONS = ['add', 'patch', 'remove'];
 
@@ -44,7 +45,17 @@ Unattended background reviews cannot delete: those writes are staged ('stage' + 
 
 function parametersFor(targets, { searchEnabled = true } = {}) {
   const list = Array.isArray(targets) && targets.length ? targets : ['memory', 'user'];
-  const actions = ['add', 'patch', 'remove', ...(searchEnabled ? ['search'] : []), 'suggest', 'stage', 'list_pending', 'apply_pending', 'discard_pending'];
+  const actions = [
+    'add',
+    'patch',
+    'remove',
+    ...(searchEnabled ? ['search', 'search_sessions', 'reflect'] : []),
+    'suggest',
+    'stage',
+    'list_pending',
+    'apply_pending',
+    'discard_pending',
+  ];
   return {
     type: 'object',
     properties: {
@@ -86,6 +97,48 @@ function parametersFor(targets, { searchEnabled = true } = {}) {
         minimum: 1,
         maximum: 20,
         description: "For action 'search': max matches to return (default 5).",
+      },
+      since: {
+        type: 'string',
+        description: "For action 'search': optional start date (YYYY-MM-DD) for historical daily logs.",
+      },
+      until: {
+        type: 'string',
+        description: "For action 'search': optional end date (YYYY-MM-DD) for historical daily logs.",
+      },
+      scope: {
+        type: 'string',
+        enum: ['current', 'all'],
+        description: "For action 'search': 'current' (default, this workspace) or 'all' (search across all projects).",
+      },
+      session_id: {
+        type: 'string',
+        description: "For action 'search_sessions': read a specific session, or pair with around_message_id to scroll context.",
+      },
+      around_message_id: {
+        type: 'integer',
+        description: "For action 'search_sessions' (scroll mode): message_id anchor returned by discovery.",
+      },
+      window: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 20,
+        description: "For action 'search_sessions' (scroll mode): +/- messages around anchor (default 4).",
+      },
+      head: { type: 'integer', minimum: 1, maximum: 50, description: "For 'search_sessions' (read mode): first N messages." },
+      tail: { type: 'integer', minimum: 1, maximum: 50, description: "For 'search_sessions' (read mode): last N messages." },
+      exclude_session_ids: {
+        type: 'array',
+        items: { type: 'string' },
+        description: "For 'search_sessions' (discover mode): session IDs already inspected to skip.",
+      },
+      topic: {
+        type: 'string',
+        description: "For action 'reflect': optional topic keyword to focus cognitive synthesis on.",
+      },
+      enqueue_suggestions: {
+        type: 'boolean',
+        description: "For action 'reflect': if true, enqueue synthesized insights into the user approval suggestions queue.",
       },
       new_text: { type: 'string', description: "Alias of 'content'." },
       op: {
@@ -194,6 +247,8 @@ export function toolDefinition({
   pendingDir,
   pending: sharedPending,
   suggestions,
+  meta,
+  memoryManager,
   approval,
   getAgent,
   config = {},
@@ -482,7 +537,7 @@ export function toolDefinition({
     }
   }
 
-  /** 0.11.0：检索合并进 memory 工具（原 memory_search 独立工具已下线，省一份 schema 开销）。 */
+  /** 0.11.0：检索合并进 memory 工具；0.18.0：支持 CJK BM25、全历史 daily (since/until) 与跨项目 scope:'all'。 */
   function searchAction(input) {
     if (!searchEnabled) return { success: false, error: "action 'search' is disabled in this profile" };
     const query = String(input.query ?? '').trim();
@@ -500,8 +555,36 @@ export function toolDefinition({
     if (!Number.isFinite(limit) || limit < 1 || limit > 20) {
       return { success: false, error: 'limit must be an integer between 1 and 20.' };
     }
-    try {
-      const matches = searchMemory(store, query, { target, limit });
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const since = input.since === undefined || input.since === null || input.since === '' ? undefined : String(input.since).trim();
+    const until = input.until === undefined || input.until === null || input.until === '' ? undefined : String(input.until).trim();
+    if (since && !isoDateRe.test(since)) {
+      return { success: false, error: "since must be formatted as 'YYYY-MM-DD'." };
+    }
+    if (until && !isoDateRe.test(until)) {
+      return { success: false, error: "until must be formatted as 'YYYY-MM-DD'." };
+    }
+    const scope = input.scope === undefined || input.scope === null || input.scope === '' ? 'current' : String(input.scope);
+    if (scope !== 'current' && scope !== 'all') {
+      return { success: false, error: "scope must be 'current' or 'all'." };
+    }
+
+    const searchOpts = {
+      target,
+      limit,
+      since,
+      until,
+      scope,
+      ...(config.searchHistoryDays !== undefined ? { historyDays: config.searchHistoryDays } : {}),
+      ...(config.searchDecayHalfLifeDays !== undefined ? { decayHalfLifeDays: config.searchDecayHalfLifeDays } : {}),
+    };
+
+    const formatSearchResult = (matches) => {
+      try {
+        meta?.recordHits?.(matches);
+      } catch {
+        /* 命中计数失败不影响检索返回 */
+      }
       return {
         success: true,
         query,
@@ -511,6 +594,89 @@ export function toolDefinition({
         note: matches.length
           ? 'Read-only search result. Use the memory tool (add/patch) if something needs updating.'
           : 'No match. Try fewer or different words, or omit target to search every track.',
+      };
+    };
+
+    try {
+      if (typeof config.embedder === 'function') {
+        return searchMemoryHybrid(store, query, { ...searchOpts, embedder: config.embedder }).then(
+          formatSearchResult,
+          failureResult,
+        );
+      }
+      const matches = searchMemory(store, query, searchOpts);
+      return formatSearchResult(matches);
+    } catch (err) {
+      return failureResult(err);
+    }
+  }
+
+  /** 0.23.0：Hermes 4 模式持久化 SQLite FTS5 会话检索（discover / scroll / read / browse），无 manager 时降级旧扫盘。 */
+  function searchSessionsAction(input, exec) {
+    if (!searchEnabled) return { success: false, error: "action 'search_sessions' is disabled in this profile" };
+    const query = String(input.query ?? '').trim();
+    const sessionId = typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : undefined;
+    const aroundMessageId = input.around_message_id !== undefined ? Number(input.around_message_id) : undefined;
+    const limit = input.limit === undefined ? 5 : Number(input.limit);
+    if (!Number.isFinite(limit) || limit < 1 || limit > 20) {
+      return { success: false, error: 'limit must be an integer between 1 and 20.' };
+    }
+
+    if (memoryManager && typeof memoryManager.searchSessions === 'function') {
+      const currentSid = sessionIdFromExec(exec);
+      const excludeSessionIds = [
+        ...(Array.isArray(input.exclude_session_ids) ? input.exclude_session_ids : []),
+        ...(currentSid ? [currentSid] : []),
+      ];
+      return memoryManager
+        .searchSessions({
+          query: query || undefined,
+          sessionId,
+          aroundMessageId: Number.isFinite(aroundMessageId) ? aroundMessageId : undefined,
+          window: input.window,
+          head: input.head,
+          tail: input.tail,
+          limit,
+          excludeSessionIds,
+          sessionsDir: config.sessionsDir,
+        })
+        .then((res) => {
+          const items = Array.isArray(res.results) ? res.results : Array.isArray(res.messages) ? res.messages : [];
+          return {
+            success: true,
+            mode: res.mode,
+            query: query || null,
+            session_id: res.session_id ?? sessionId ?? null,
+            count: items.length,
+            matches: res.results ?? undefined,
+            messages: res.messages ?? undefined,
+            total_messages: res.total_messages ?? undefined,
+            note:
+              res.mode === 'discover'
+                ? items.length
+                  ? 'SQLite FTS5 session discovery (lineage-deduped, cron-demoted, redacted). Pass session_id + around_message_id to scroll context.'
+                  : 'No past session matched. Try fewer or different keywords, or omit query to browse recent sessions.'
+                : `SQLite FTS5 session ${res.mode} result (redacted).`,
+          };
+        }, failureResult);
+    }
+
+    if (!query) return { success: false, error: 'query is required (2-5 distinctive words).' };
+    try {
+      const excludeSessionId = sessionIdFromExec(exec) || undefined;
+      const matches = searchSessions(query, {
+        sessionsDir: config.sessionsDir,
+        limit,
+        excludeSessionId,
+      });
+      return {
+        success: true,
+        query,
+        count: matches.length,
+        matches,
+        note: matches.length
+          ? 'Read-only session history search result (snippets truncated).'
+          : 'No past session matched. Try fewer or different keywords.',
       };
     } catch (err) {
       return failureResult(err);
@@ -532,6 +698,18 @@ export function toolDefinition({
       try {
         const action = input.action;
         if (action === 'search') return searchAction(input);
+        if (action === 'search_sessions') return searchSessionsAction(input, exec);
+        if (action === 'reflect') {
+          if (!memoryManager || typeof memoryManager.reflect !== 'function') {
+            return { success: false, error: 'reflect engine is unavailable' };
+          }
+          return memoryManager
+            .reflect({
+              topic: typeof input.topic === 'string' ? input.topic.trim() : '',
+              enqueueSuggestions: input.enqueue_suggestions === true,
+            })
+            .then((res) => ({ success: true, ...res }), failureResult);
+        }
         if (action === 'suggest') return suggestAction(input, exec);
         if (action === 'list_pending' || action === 'apply_pending' || action === 'discard_pending') {
           return applyPending(input);

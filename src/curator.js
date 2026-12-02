@@ -14,11 +14,13 @@ import { spawnSync } from 'node:child_process';
 
 import { clearReviewSession, markReviewSession } from './review-registry.js';
 import { diffEntries, summarizeDiff } from './review-log.js';
+import { ENTRY_DELIMITER } from './store.js';
 
 const DEFAULTS = {
   intervalHours: 168,
   staleAfterDays: 14,
   archiveAfterDays: 30,
+  memoryArchiveAfterDays: 60,
   keepSnapshots: 5,
   paused: false,
   consolidate: 'off',
@@ -40,7 +42,7 @@ function sha256File(target) {
 
 const DAY = 24 * 60 * 60 * 1000;
 
-export function createCurator({ library, stateDir, config = {}, ctx, store, reviewLog }) {
+export function createCurator({ library, stateDir, config = {}, ctx, store, reviewLog, meta, pending, reflector }) {
   const settings = { ...DEFAULTS, ...config };
   const skillsDir = library.dir;
   const statePath = path.join(stateDir, 'curator-state.json');
@@ -256,9 +258,76 @@ export function createCurator({ library, stateDir, config = {}, ctx, store, revi
     return now - last >= settings.intervalHours * 60 * 60 * 1000;
   }
 
+  /** 0.20.0：为长期未命中且未 pinned 的热区记忆备份冷归档并提交 pending 移除提案（绝不静默删）。 */
+  function curateMemories(now) {
+    if (!meta || !store || !settings.memoryArchiveAfterDays || settings.memoryArchiveAfterDays <= 0) return [];
+    const staleList = meta.findStaleEntries(store, {
+      archiveAfterDays: settings.memoryArchiveAfterDays,
+      now: new Date(now),
+    });
+    if (!staleList.length) return [];
+
+    const memArchiveDir = path.join(stateDir, 'archive');
+    const existingPending = pending?.enabled ? pending.list() : [];
+    const alreadyStaged = new Set(existingPending.map((r) => `${r.target}\0${r.matched_entry ?? r.old_text ?? ''}`));
+    const proposed = [];
+
+    for (const item of staleList) {
+      // 1) 先备份到 <stateDir>/archive/<target>.md（幂等去重，只归档不丢）
+      try {
+        fs.mkdirSync(memArchiveDir, { recursive: true });
+        const archiveFile = path.join(memArchiveDir, `${item.target}.md`);
+        const existing = fs.existsSync(archiveFile)
+          ? fs.readFileSync(archiveFile, 'utf8').split(ENTRY_DELIMITER).map((s) => s.trim()).filter(Boolean)
+          : [];
+        if (!existing.includes(item.entry)) {
+          existing.push(item.entry);
+          fs.writeFileSync(archiveFile, existing.join(ENTRY_DELIMITER), 'utf8');
+        }
+      } catch {
+        /* 冷归档备份失败不阻断提案 */
+      }
+
+      // 2) 若 pending 可用且未重复排队，提交待确认移除提案
+      const dedupKey = `${item.target}\0${item.entry}`;
+      let pendingId;
+      if (pending?.enabled && !alreadyStaged.has(dedupKey)) {
+        try {
+          const saved = pending.save({
+            target: item.target,
+            action: 'remove',
+            old_text: item.entry,
+            matched_entry: item.entry,
+            reason: 'memory-curator-stale',
+          });
+          pendingId = saved?.id;
+          alreadyStaged.add(dedupKey);
+        } catch {
+          /* ignore */
+        }
+      }
+      proposed.push({
+        target: item.target,
+        entry: item.entry,
+        last_activity_at: item.last_activity_at,
+        ...(pendingId ? { pending_id: pendingId } : {}),
+      });
+    }
+    return proposed;
+  }
+
   function run({ now = Date.now(), reason = 'interval', session } = {}) {
     const skills = library.activity();
-    const summary = { started_at: new Date(now).toISOString(), reason, snapshot: undefined, stale: [], archived: [], skipped: [] };
+    const memoryStale = curateMemories(now);
+    const summary = {
+      started_at: new Date(now).toISOString(),
+      reason,
+      snapshot: undefined,
+      stale: [],
+      archived: [],
+      skipped: [],
+      ...(memoryStale.length ? { memory_stale: memoryStale } : {}),
+    };
     if (skills.length === 0) {
       const previous = readState();
       writeState({
@@ -313,6 +382,11 @@ export function createCurator({ library, stateDir, config = {}, ctx, store, revi
       summary.stale.length > 0 || skills.some((skill) => skill.state === 'stale' && !skill.pinned);
     if (settings.consolidate === 'suggest' && hasStale) {
       launchConsolidation({ session, startedAt: now });
+    }
+    if (reflector && typeof reflector.reflect === 'function') {
+      void reflector.reflect({ enqueueSuggestions: true }).catch(() => {
+        /* 周期性反思失败不阻断 curator */
+      });
     }
     return summary;
   }

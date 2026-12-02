@@ -24,6 +24,9 @@ export const CLOSING_HINT =
 
 export const REVIEW_STATUS_PREFIX = '记忆回顾：自上次回顾';
 
+export const FLUSH_HINT =
+  "上下文压缩前抢救（Pre-Compaction Flush）：当前上下文接近上限或刚经历压缩，请优先将本会话尚未落盘的关键决策、踩坑结论写入 memory/key（或 action:'suggest'）并补充 daily 小结，完成后调用 memory_review_status complete。";
+
 /**
  * 0.11.0（T1）：计数器不再进快照。DSH 只在渲染文本变化时追加一条 user-role 消息，
  * 而 `turns_since` 每轮都变 → 每轮白追加一整块快照、破坏前缀缓存。现在只在到期时
@@ -54,7 +57,7 @@ function loadEntries(store, target) {
  * 现算快照。任何存储异常都退化为跳过该段；调用方（index.js）再包一层 try/catch。
  * `branch` 显式传入时优先（测试/宿主已知分支），否则读 tracks 的分支缓存并在后台刷新。
  */
-export function renderLiveSnapshot({ store, layout, branch, review, reviewMode = 'suggest', skillsHint = '' } = {}) {
+export function renderLiveSnapshot({ store, layout, branch, activePaths, review, reviewMode = 'suggest', skillsHint = '', flushDue = false } = {}) {
   if (!store) return '';
   const targets = layout?.snapshotTargets ?? ['memory', 'user'];
   const cwd = layout?.cwd;
@@ -69,7 +72,7 @@ export function renderLiveSnapshot({ store, layout, branch, review, reviewMode =
   for (const target of targets) {
     try {
       let entries = loadEntries(store, target);
-      if (target === 'key') entries = filterKeyEntries(entries, effectiveBranch);
+      if (target === 'key') entries = filterKeyEntries(entries, effectiveBranch, activePaths);
       const block = store.renderEntries(target, entries);
       if (block) blocks.push(block);
     } catch (error) {
@@ -83,6 +86,7 @@ export function renderLiveSnapshot({ store, layout, branch, review, reviewMode =
   if (layout?.layered !== false) lines.push(CLOSING_HINT);
   const statusLine = review ? reviewStatusLine(review, reviewMode) : '';
   if (statusLine) lines.push(statusLine);
+  if (flushDue) lines.push(FLUSH_HINT);
   if (effectiveBranch) lines.push(branchLine(effectiveBranch));
   if (skillsHint) lines.push(skillsHint);
 

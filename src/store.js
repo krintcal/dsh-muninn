@@ -15,6 +15,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { extractTerms, jaccardSimilarity } from './tokenizer.js';
+import { findDocOverlap } from './doc-dedup.js';
+
 export const ENTRY_DELIMITER = '\n§\n';
 
 /** patch 的 content 不能为空；删条目里的字要 patch 更长的 span，remove 会删掉整条。 */
@@ -113,27 +116,14 @@ function patchEntry(entry, oldText, newText) {
 }
 
 function wordsOf(value) {
-  return new Set(String(value).toLowerCase().match(/\w+/g) ?? []);
+  return new Set(extractTerms(value));
 }
 
 export const SIMILARITY_THRESHOLD = 0.6;
 
-/** 近似文本检测：小写、去标点、按空白切词，Jaccard。重复/改写提示用，不阻止写入。 */
+/** 近似文本检测：英文词元 + CJK bigram 的 Jaccard 相似度（0.18.0 升级，支持中文）。 */
 export function similarity(a, b) {
-  const tokenize = (value) =>
-    new Set(
-      String(value)
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-  const left = tokenize(a);
-  const right = tokenize(b);
-  if (left.size === 0 || right.size === 0) return 0;
-  let overlap = 0;
-  for (const token of left) if (right.has(token)) overlap += 1;
-  return overlap / (left.size + right.size - overlap);
+  return jaccardSimilarity(a, b);
 }
 
 /** 零命中时按词重叠给 3 条最接近的条目，让模型能看出 old_text 哪里过期了。 */
@@ -228,6 +218,8 @@ export class MemoryStore {
     logEntryCharLimit = 600,
     addSimilarityLimit = 0.75,
     budgetGatePercent = 85,
+    cwd,
+    docDedupMode = 'warn',
   } = {}) {
     if (!dir) throw new Error('MemoryStore requires a dir');
     this.dir = dir;
@@ -254,6 +246,9 @@ export class MemoryStore {
     this.logEntryCharLimit = Number(logEntryCharLimit) > 0 ? Number(logEntryCharLimit) : 0;
     this.addSimilarityLimit = Number(addSimilarityLimit) > 0 ? Number(addSimilarityLimit) : 0;
     this.budgetGatePercent = Number(budgetGatePercent) > 0 ? Number(budgetGatePercent) : 0;
+    // 0.19.0：项目文档（AGENTS.md / CLAUDE.md）感知去重（'warn' | 'reject' | 'off'）。
+    this.cwd = typeof cwd === 'string' && cwd ? cwd : undefined;
+    this.docDedupMode = docDedupMode === 'reject' || docDedupMode === 'off' ? docDedupMode : 'warn';
   }
 
   /** 0.11.0：每条字符上限按轨取值——project/daily 是日志轨，允许更长的流水条目。 */
@@ -613,6 +608,17 @@ export class MemoryStore {
         { success: false, target, ...this.currentPreview(current), usage: this.usageShort(target) },
       );
     }
+    // 0.19.0：项目文档去重（仅对 memory / key 生效）
+    let docOverlap = null;
+    if (!skipGates && this.cwd && this.docDedupMode !== 'off' && (target === 'memory' || target === 'key')) {
+      docOverlap = findDocOverlap(this.cwd, value);
+      if (docOverlap && this.docDedupMode === 'reject') {
+        throw new MemoryError(
+          `Not added: already covered by ${docOverlap.file} (${Math.round(docOverlap.similarity * 100)}% overlap): "${docOverlap.line}"`,
+          { success: false, target, doc_overlap: docOverlap },
+        );
+      }
+    }
     this.write(target, (entries) => {
       const at = Number.isInteger(options && options.position) ? options.position : -1;
       const next = at >= 0 && at <= entries.length ? [...entries.slice(0, at), value, ...entries.slice(at)] : [...entries, value];
@@ -644,7 +650,13 @@ export class MemoryStore {
     });
     this.logWrite(source, { action: 'add', target, before: null, after: value, content: value });
     const warnings = this.similarWarnings(target, value);
-    return this.respond(target, 'Entry added.', warnings.length ? { warnings } : {});
+    if (docOverlap) {
+      warnings.push(`Already covered by ${docOverlap.file}: "${docOverlap.line}" — consider skipping or removing to save memory budget.`);
+    }
+    const extra = {};
+    if (warnings.length) extra.warnings = warnings;
+    if (docOverlap) extra.doc_overlap = docOverlap;
+    return this.respond(target, 'Entry added.', extra);
   }
 
   /** 替换条目内的一个 span，条目其余原样保留（0.22.5 的 patch 语义）。 */

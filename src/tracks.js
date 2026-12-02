@@ -29,7 +29,8 @@ export const TRACK_LIMITS = {
 
 const BRANCH_TTL_MS = 60_000;
 const BRANCH_TIMEOUT_MS = 2_000;
-const BRANCH_TAG_RE = /\s*\[branch:([^\]]*)\]\s*$/i;
+const BRANCH_TAG_RE = /\[branch:([^\]]*)\]/i;
+const PATH_TAG_RE = /\[path:([^\]]*)\]/i;
 
 /** workspace cwd → projects 目录名；无 cwd 统一落到 global。 */
 export function workspaceHash(cwd) {
@@ -218,9 +219,9 @@ export async function currentBranch(cwd) {
   return primeBranch(cwd);
 }
 
-/* ------------------------------- 分支过滤 -------------------------------- */
+/* ---------------------------- 分支与路径过滤 ----------------------------- */
 
-/** 解析条目末尾的 `[branch:a,b]`；没有标签时 branches 为 null。 */
+/** 解析条目中的 `[branch:a,b]`；没有标签时 branches 为 null。 */
 export function parseBranchTag(entry) {
   const text = typeof entry === 'string' ? entry : String(entry ?? '');
   const match = BRANCH_TAG_RE.exec(text);
@@ -232,13 +233,70 @@ export function parseBranchTag(entry) {
   return { entry: text, branches };
 }
 
-/** 当前分支未知 → 全量返回；否则保留无标签条目与包含该分支的条目。 */
-export function filterKeyEntries(entries, branch) {
+/** 解析条目中的 `[path:src/auth/**,package.json]`；没有标签时 patterns 为 null。 */
+export function parsePathTag(entry) {
+  const text = typeof entry === 'string' ? entry : String(entry ?? '');
+  const match = PATH_TAG_RE.exec(text);
+  if (!match) return { entry: text, patterns: null };
+  const patterns = match[1]
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return { entry: text, patterns };
+}
+
+/** 轻量零依赖 glob 匹配（支持 *, **, ?；统一 POSIX 斜杠）。 */
+export function matchGlob(filePath, pattern) {
+  const normPath = String(filePath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const normPat = String(pattern ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normPath || !normPat) return false;
+  let regexStr = '^';
+  for (let i = 0; i < normPat.length; i += 1) {
+    const ch = normPat[i];
+    if (ch === '*') {
+      if (normPat[i + 1] === '*') {
+        if (normPat[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 2;
+        } else {
+          regexStr += '.*';
+          i += 1;
+        }
+      } else {
+        regexStr += '[^/]*';
+      }
+    } else if (ch === '?') {
+      regexStr += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+  }
+  regexStr += '$';
+  return new RegExp(regexStr, 'i').test(normPath);
+}
+
+/**
+ * 过滤 KEY 条目：
+ * - 分支未知 → 不按分支隐藏；否则保留无 branch 标签或包含当前分支的条目。
+ * - activePaths 为空/未传 → 不按路径隐藏；否则保留无 path 标签或命中任一路径的条目。
+ */
+export function filterKeyEntries(entries, branch, activePaths) {
   const list = Array.isArray(entries) ? entries : [];
-  if (!branch) return [...list];
+  const paths = Array.isArray(activePaths) ? activePaths.filter(Boolean) : [];
   return list.filter((entry) => {
-    const parsed = parseBranchTag(entry);
-    if (parsed.branches === null) return true;
-    return parsed.branches.includes(branch);
+    if (branch) {
+      const parsedBranch = parseBranchTag(entry);
+      if (parsedBranch.branches !== null && !parsedBranch.branches.includes(branch)) return false;
+    }
+    if (paths.length > 0) {
+      const parsedPath = parsePathTag(entry);
+      if (parsedPath.patterns !== null) {
+        const hit = paths.some((p) => parsedPath.patterns.some((pat) => matchGlob(p, pat)));
+        if (!hit) return false;
+      }
+    }
+    return true;
   });
 }

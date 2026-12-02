@@ -17,6 +17,8 @@ import path from 'node:path';
 import { MemoryStore } from './src/store.js';
 import { createPendingStore } from './src/pending.js';
 import { createCurator } from './src/curator.js';
+import { createMetaStore } from './src/meta.js';
+import { createSoulStore } from './src/soul.js';
 import { createNudgeScheduler } from './src/nudge.js';
 import { createReviewLog } from './src/review-log.js';
 import { loadReviewState, reviewStatus } from './src/review-state.js';
@@ -32,9 +34,19 @@ import {
   take as takeSuggestion,
 } from './src/suggestions.js';
 import { toolDefinition } from './src/tool.js';
+import { createHttpEmbedder } from './src/search.js';
 import { createTracks, primeBranch } from './src/tracks.js';
 import { registerWebPanel } from './src/web.js';
 import { createWriteLog } from './src/write-log.js';
+import { openMemoryDb } from './src/db.js';
+import { createEngineConfigStore } from './src/engine-config.js';
+import { createLocalHrrEmbedder, LOCAL_HRR_MODEL } from './src/local-embedder.js';
+import { createVectorStore } from './src/vector-store.js';
+import { createGraphRag } from './src/graph-rag.js';
+import { createPrefetcher } from './src/prefetch.js';
+import { createExtractor } from './src/extractor.js';
+import { createReflector } from './src/reflect.js';
+import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
 export const name = 'memory-notes';
 export const inject = ['tools', 'systemPrompt'];
@@ -128,6 +140,18 @@ export function apply(ctx, config = {}) {
 
   const writeLog = createWriteLog(resolved.dir);
   const reviewLog = createReviewLog(resolved.dir);
+  const meta = createMetaStore(resolved.dir);
+  const soul = createSoulStore(resolved.dir);
+  let memDb = null;
+  if (config.sqliteEnabled !== false) {
+    try {
+      memDb = openMemoryDb(resolved.dir);
+    } catch (err) {
+      console.warn(`[memory-notes] sqlite init failed, degrading gracefully: ${err?.message ?? err}`);
+    }
+  }
+  let vectorStore = null;
+  let scheduler;
   const store = new MemoryStore({
     dir: resolved.dir,
     ...tracks.limits,
@@ -138,7 +162,33 @@ export function apply(ctx, config = {}) {
     logEntryCharLimit: config.logEntryCharLimit ?? 600,
     addSimilarityLimit: config.addSimilarityLimit ?? 0.75,
     budgetGatePercent: config.budgetGatePercent ?? 85,
-    onWrite: (record) => writeLog.append(record),
+    cwd,
+    docDedupMode: config.docDedupMode ?? 'warn',
+    onWrite: (record) => {
+      writeLog.append(record);
+      try {
+        if (record?.action === 'add' && record.after) {
+          meta.recordAdd(record.target, record.after, { source: record.source });
+          if (memDb) {
+            const fid = memDb.upsertFact({ track: record.target, content: record.after, source: record.source || 'user' });
+            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
+          }
+        } else if ((record?.action === 'patch' || record?.action === 'replace') && record.before && record.after) {
+          meta.recordPatch(record.target, record.before, record.after, { source: record.source });
+          if (memDb) {
+            memDb.removeFact(record.target, record.before);
+            const fid = memDb.upsertFact({ track: record.target, content: record.after, source: record.source || 'user' });
+            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
+          }
+        } else if (record?.action === 'remove' && record.before) {
+          meta.recordRemove(record.target, record.before);
+          if (memDb) memDb.removeFact(record.target, record.before);
+        }
+      } catch {
+        /* 旁路元数据/SQLite 写失败不阻塞主流程 */
+      }
+      scheduler?.clearFlush?.();
+    },
   });
   if (cwd) void primeBranch(cwd);
 
@@ -158,8 +208,8 @@ export function apply(ctx, config = {}) {
   const reviewInterval = Math.max(1, Number(config.reviewInterval ?? config.nudgeInterval ?? 10) || 10);
   const reviewMode = config.reviewMode === 'auto' ? 'auto' : 'suggest';
 
-  // 0.7.0：review 不再起 fork；调度器只记回合数、到点捕获 before 快照、等 complete。
-  let scheduler;
+  // 0.7.0：review 不再起 fork；调度器只记回合数、到点捕获 before 快照、等 complete；
+  // 0.19.0：新增 Pre-Compaction Memory Flush 监听（压缩事件 / 上下文高水位）。
   if (config.reviewEnabled !== false) {
     scheduler = createNudgeScheduler({
       ctx,
@@ -170,12 +220,89 @@ export function apply(ctx, config = {}) {
         reviewInterval,
         reviewMode,
         noticeMode: config.noticeMode ?? 'on',
+        preCompactionFlush: config.preCompactionFlush !== false,
+        flushContextRatio: config.flushContextRatio,
         prompt: config.reviewPrompt,
         reviewLog,
       },
     });
     if (typeof ctx.effect === 'function') ctx.effect(() => () => scheduler.dispose());
   }
+
+  const engineConfig = createEngineConfigStore(resolved.dir, {
+    ...(config.embeddingEndpoint ? { embedMode: 'http', embeddingEndpoint: config.embeddingEndpoint } : {}),
+    ...(config.embeddingModel ? { embeddingModel: config.embeddingModel } : {}),
+    ...(config.embeddingApiKey ? { embeddingApiKey: config.embeddingApiKey } : {}),
+    ...(config.auxEndpoint ? { auxEndpoint: config.auxEndpoint } : {}),
+    ...(config.auxModel ? { auxModel: config.auxModel } : {}),
+    ...(config.auxApiKey ? { auxApiKey: config.auxApiKey } : {}),
+  });
+
+  const localHrrEmbedder = createLocalHrrEmbedder();
+  const resolveEmbedder = () => {
+    if (typeof config.embedder === 'function') return { fn: config.embedder, model: config.embeddingModel || 'custom' };
+    const cfg = engineConfig.getRaw();
+    if (cfg.embedMode === 'http' && cfg.embeddingEndpoint) {
+      return {
+        fn: createHttpEmbedder({
+          endpoint: cfg.embeddingEndpoint,
+          apiKey: cfg.embeddingApiKey,
+          model: cfg.embeddingModel,
+        }),
+        model: cfg.embeddingModel || 'http-embed',
+      };
+    }
+    return { fn: localHrrEmbedder, model: LOCAL_HRR_MODEL };
+  };
+  const resolvedEmb = resolveEmbedder();
+  const embedder = resolvedEmb.fn;
+
+  const graphRag = memDb ? createGraphRag({ db: memDb }) : null;
+  if (memDb) {
+    vectorStore = createVectorStore({
+      db: memDb,
+      embedder: (text) => resolveEmbedder().fn(text),
+      model: () => resolveEmbedder().model,
+    });
+  }
+  const prefetcher = memDb
+    ? createPrefetcher({
+        db: memDb,
+        vectorStore,
+        graphRag,
+        maxChars: config.prefetchMaxChars ?? 1200,
+        maxFacts: config.prefetchMaxFacts ?? 5,
+        maxSessions: config.prefetchMaxSessions ?? 2,
+      })
+    : null;
+  const extractor = createExtractor({
+    store,
+    db: memDb,
+    vectorStore,
+    graphRag,
+    engineConfig,
+  });
+  const reflector = createReflector({
+    db: memDb,
+    engineConfig,
+    suggestions,
+  });
+  const memoryManager = createMemoryManager({
+    provider: new LocalSqliteProvider({
+      db: memDb,
+      store,
+      meta,
+      prefetcher,
+      extractor,
+      vectorStore,
+      graphRag,
+      reflector,
+      engineConfig,
+      sessionsDir: config.sessionsDir,
+    }),
+  });
+  void memoryManager.initialize();
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => void memoryManager.shutdown());
 
   const toolDeps = {
     store,
@@ -184,9 +311,15 @@ export function apply(ctx, config = {}) {
     pendingDir,
     pending,
     suggestions,
+    meta,
+    memoryManager,
     config: {
       approvalMode: config.approvalMode ?? 'ask',
       searchEnabled: config.searchEnabled !== false,
+      searchHistoryDays: config.searchHistoryDays,
+      searchDecayHalfLifeDays: config.searchDecayHalfLifeDays,
+      sessionsDir: config.sessionsDir,
+      embedder,
     },
   };
   // 宿主服务一律懒取：apply 时 approval / agents 可能还没注册。
@@ -228,6 +361,9 @@ export function apply(ctx, config = {}) {
       reviewLog,
       writeLog,
       suggestions,
+      meta,
+      soul,
+      memoryManager,
       review: () => {
         if (!scheduler) return { due: false, turns_since: 0, interval: reviewInterval, mode: 'off' };
         const status = reviewStatus(loadReviewState(store.dir), reviewInterval);
@@ -256,10 +392,14 @@ export function apply(ctx, config = {}) {
           ctx,
           store,
           reviewLog,
+          meta,
+          pending,
+          reflector,
           config: {
             intervalHours: config.curatorIntervalHours ?? 168,
             staleAfterDays: config.curatorStaleAfterDays ?? 14,
             archiveAfterDays: config.curatorArchiveAfterDays ?? 30,
+            memoryArchiveAfterDays: config.memoryArchiveAfterDays ?? 60,
             keepSnapshots: config.curatorKeepSnapshots ?? 5,
             paused: config.curatorPaused === true,
             consolidate: config.curatorConsolidate ?? 'off',
@@ -296,16 +436,40 @@ export function apply(ctx, config = {}) {
     return { due: status.due, turns_since: status.turns_since, interval: status.interval };
   }
 
+  // 0.20.0：收集当前会话触及的文件相对路径（用于 KEY.md 的 [path:...] 条件注入）。
+  const activePathSet = new Set();
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() =>
+      ctx.on('session/event', (_session, event) => {
+        if (event?.type !== 'tool/call') return;
+        const args = event?.data?.args ?? event?.data?.input;
+        if (!args || typeof args !== 'object') return;
+        const raw = args.path ?? args.file_path ?? args.Path ?? args.TargetFile ?? args.filePath;
+        if (typeof raw !== 'string' || !raw.trim()) return;
+        const rel = cwd && path.isAbsolute(raw) ? path.relative(cwd, raw) : raw;
+        if (!rel || rel.startsWith('..')) return;
+        activePathSet.add(rel.replace(/\\/g, '/'));
+        if (activePathSet.size > 50) {
+          const oldest = activePathSet.values().next().value;
+          if (oldest) activePathSet.delete(oldest);
+        }
+      }),
+    );
+  }
+
   /** 每次 step 现算；任何异常都退化成空串，绝不让宿主步骤失败。 */
   function renderLive() {
     try {
       if (cwd) void primeBranch(cwd);
+      const activePaths = activePathSet.size ? [...activePathSet].sort() : undefined;
       return renderLiveSnapshot({
         store,
         layout: tracks,
+        activePaths,
         review: reviewView(),
         reviewMode,
         skillsHint,
+        flushDue: Boolean(scheduler?.isFlushDue?.()),
       });
     } catch (error) {
       console.warn(`[memory-notes] live snapshot failed: ${error?.message ?? error}`);
@@ -321,4 +485,101 @@ export function apply(ctx, config = {}) {
   // context 是 user-role 尾部消息，只在文本变化时追加；section 会改整个系统提示词。
   if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(snapshotContext);
   else ctx.systemPrompt.section(snapshotContext);
+
+  // 0.22.0：SOUL.md 人格灵魂注入（order 100 置顶；未启用或内容为空时返回空串，零开销）。
+  if (config.soulEnabled !== false) {
+    const soulSection = {
+      name: 'memory:soul',
+      order: config.soulOrder ?? 100,
+      text: () => {
+        try {
+          return soul.renderPrompt();
+        } catch {
+          return '';
+        }
+      },
+    };
+    if (typeof ctx.systemPrompt.section === 'function') ctx.systemPrompt.section(soulSection);
+    else if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(soulSection);
+  }
+
+  // 0.23.0 Hermes 对齐：三路 RRF 自动 Prefetch + L1/L2 事实抽取 + 两阶段准强一致压缩检查点（72% 水位提前落盘 + compact 差量补漏 + 压缩后首轮恢复锚点）。
+  if (config.autoPrefetch !== false && typeof ctx.on === 'function') {
+    const sessionHistory = new Map(); // sid -> [{ role, content }]
+    const sessionLastCpIdx = new Map(); // sid -> number
+    const proactiveRatio = Number(config.proactiveCheckpointRatio ?? 0.72);
+
+    ctx.effect(() =>
+      ctx.on('session/event', (session, event) => {
+        const sid = String(session?.id || session?.sessionId || 'default');
+        const type = event?.type || '';
+        const buf = sessionHistory.get(sid) || [];
+        if (!sessionHistory.has(sid)) sessionHistory.set(sid, buf);
+
+        if (type === 'turn/start' || type === 'user/message') {
+          const text =
+            typeof event?.data?.text === 'string'
+              ? event.data.text
+              : typeof event?.data?.content === 'string'
+                ? event.data.content
+                : typeof event?.content === 'string'
+                  ? event.content
+                  : '';
+          if (text) {
+            buf.push({ role: 'user', content: text });
+            if (buf.length > 24) {
+              buf.shift();
+              const prevIdx = sessionLastCpIdx.get(sid) || 0;
+              if (prevIdx > 0) sessionLastCpIdx.set(sid, prevIdx - 1);
+            }
+            void memoryManager.prefetch(text, { sessionId: sid });
+          }
+        } else if (type === 'turn/end') {
+          const lastUser = [...buf].reverse().find((m) => m.role === 'user')?.content || '';
+          const assistantText = typeof event?.data?.text === 'string' ? event.data.text : '';
+          if (assistantText) {
+            buf.push({ role: 'assistant', content: assistantText });
+            if (buf.length > 24) buf.shift();
+          }
+          if (config.autoExtract !== false && lastUser) {
+            setImmediate(() => {
+              void memoryManager.syncTurn({ sessionId: sid, userText: lastUser, assistantText });
+            });
+          }
+          // 阶段一（72% 上下文水位提前静默落盘，不依赖模型自觉）
+          const inputTokens = Number(event?.data?.usage?.inputTokens ?? event?.data?.inputTokens ?? 0);
+          const ctxWindow = Number(event?.data?.contextWindow ?? event?.data?.maxTokens ?? 0);
+          if (inputTokens > 0 && ctxWindow > 0 && inputTokens / ctxWindow >= proactiveRatio) {
+            const lastIdx = sessionLastCpIdx.get(sid) || 0;
+            const delta = buf.slice(lastIdx);
+            if (delta.length > 0) {
+              sessionLastCpIdx.set(sid, buf.length);
+              setImmediate(() => {
+                void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length });
+              });
+            }
+          }
+        } else if (type === 'compact' || type === 'context/compact' || type === 'compaction/start') {
+          // 阶段二（压缩事件二次差量补漏 + 写入压缩后首轮恢复锚点）
+          const lastIdx = sessionLastCpIdx.get(sid) || 0;
+          const delta = Array.isArray(event?.data?.messages) ? event.data.messages : buf.slice(lastIdx);
+          sessionLastCpIdx.set(sid, buf.length);
+          void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length });
+        }
+      }),
+    );
+
+    const recallContext = {
+      name: 'memory:recall',
+      order: config.recallOrder ?? 9100,
+      text: () => {
+        try {
+          return memoryManager.getLastRecall().text || '';
+        } catch {
+          return '';
+        }
+      },
+    };
+    if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(recallContext);
+  }
 }
