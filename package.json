@@ -1,9 +1,9 @@
 {
-  "name": "dsh-memory-notes",
-  "version": "0.23.0",
+  "name": "dsh-mnemosyne",
+  "version": "0.24.0",
   "private": true,
   "type": "module",
-  "description": "Hermes-style long-term memory for DeepSeek Harness: layered plain-text memory tracks, one memory tool, live runtime-context snapshot.",
+  "description": "Mnemosyne — Hermes-grade long-term memory engine for DeepSeek Harness: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic vectors, 1-hop Graph-RAG, session search, and Claude-style visual UI.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Memory Notes",
-    "description": "Hermes-style long-term memory: two plain-text stores injected as a frozen prompt snapshot, edited through one memory tool."
+    "title": "Mnemosyne · Memory",
+    "description": "Hermes-grade long-term memory engine: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic search, 1-hop Graph-RAG, and session recall."
   }
 }

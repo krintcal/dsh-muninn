@@ -1,4 +1,4 @@
 - insert:
     - id: memory-notes
-      name: dsh-memory-notes
+      name: dsh-mnemosyne
       config: {}

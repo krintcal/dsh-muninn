@@ -20,7 +20,7 @@ const repo = path.resolve(here, '..');
 
 const profileDir =
   process.env.DSH_MEMORY_PROFILE_PKG ??
-  path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules', 'dsh-memory-notes');
+  path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules', 'dsh-mnemosyne');
 
 if (!existsSync(profileDir)) {
   console.error(`profile copy not found: ${profileDir}`);
