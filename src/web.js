@@ -235,7 +235,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       const action = typeof input.action === 'string' ? input.action : 'save';
       try {
         if (action === 'reindex') {
-          const result = await memoryManager.reindex();
+          const result = await memoryManager.reindex({ syncSessions: true });
           return { ok: true, action, ...result, stats: memoryManager.provider?.db?.getStats?.() };
         }
         if (action === 'reflect') {
@@ -488,6 +488,10 @@ async function readJsonBody(req) {
   const raw = Buffer.concat(chunks).toString('utf8');
   if (!raw.trim()) return {};
   return JSON.parse(raw);
+}
+
+function isJsonContentType(value) {
+  return typeof value === 'string' && value.trim().toLowerCase().startsWith('application/json');
 }
 
 function handler(api, fn, method, authorize) {

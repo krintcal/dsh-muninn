@@ -63,8 +63,8 @@ export class LocalSqliteProvider extends MemoryProvider {
     }
   }
 
-  async reindex() {
-    if (!this.db) return { factsIndexed: 0, graphLinks: 0 };
+  async reindex({ syncSessions = false } = {}) {
+    if (!this.db) return { factsIndexed: 0, graphLinks: 0, sessionsIndexed: 0 };
     const facts = this.db.listFacts(500);
     let factsIndexed = 0;
     let graphLinks = 0;
@@ -77,7 +77,13 @@ export class LocalSqliteProvider extends MemoryProvider {
         graphLinks += this.graphRag.indexFactGraph(f.id, f.content, f.track);
       }
     }
-    return { factsIndexed, graphLinks };
+    let sessionsIndexed = 0;
+    if (syncSessions) {
+      const sessionSync = syncSessionIndex(this.db, { sessionsDir: this.sessionsDir });
+      this._lastSessionSync = Date.now();
+      sessionsIndexed = sessionSync.indexed;
+    }
+    return { factsIndexed, graphLinks, sessionsIndexed };
   }
 
   async prefetch(query, opts = {}) {
@@ -149,8 +155,8 @@ export function createMemoryManager({ provider }) {
     async initialize() {
       await provider.initialize();
     },
-    async reindex() {
-      return provider.reindex();
+    async reindex(opts) {
+      return provider.reindex(opts);
     },
     async prefetch(query, opts = {}) {
       if (opts.sessionId) abortSessionBackground(opts.sessionId);
