@@ -111,23 +111,23 @@ flowchart LR
 
 ---
 
-## 界面一览
+## 界面一览（v0.24 全新 Claude 风格面板）
+
+### 记忆思维脉络（浅色 / 深色双主题自适应）
 
 <p align="center">
-  <img src="./docs/panel-0.17.0.png" alt="Mnemosyne Panel Light" width="48%" />
+  <img src="./docs/v0.24-mindmap-light.png" alt="Mnemosyne Mind-Map Light" width="48.5%" />
   &nbsp;
-  <img src="./docs/panel-0.15.0-dark.png" alt="Mnemosyne Panel Dark" width="48%" />
+  <img src="./docs/v0.24-mindmap-dark.png" alt="Mnemosyne Mind-Map Dark" width="48.5%" />
 </p>
 
-<details>
-<summary>查看更多界面细节（诊断抽屉 &amp; 更多操作）</summary>
-<br/>
+### 记忆引擎控制台 & 五轨条目 / SOUL.md 人格编辑器
+
 <p align="center">
-  <img src="./docs/panel-0.16.0-drawer.png" alt="Diagnostic Drawer" width="48%" />
+  <img src="./docs/v0.24-entries-light.png" alt="Mnemosyne Engine & Tracks" width="48.5%" />
   &nbsp;
-  <img src="./docs/panel-0.17.0-more.png" alt="More Actions" width="48%" />
+  <img src="./docs/v0.24-soul-light.png" alt="Mnemosyne SOUL.md Editor" width="48.5%" />
 </p>
-</details>
 
 ---
 
