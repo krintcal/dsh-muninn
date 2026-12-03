@@ -13,11 +13,11 @@
 </p>
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.24.0-2D2A4A?style=flat-square" />
+  <a href="https://github.com/krintcal/dsh-mnemosyne/releases/tag/v0.24.0"><img alt="Version" src="https://img.shields.io/badge/version-0.24.0-2D2A4A?style=flat-square" /></a>
+  <a href="https://github.com/krintcal/dsh-mnemosyne/actions/workflows/test.yml"><img alt="CI" src="https://github.com/krintcal/dsh-mnemosyne/actions/workflows/test.yml/badge.svg" /></a>
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D22.5-C96442?style=flat-square&logo=node.js&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-zero%20native-7C6FA6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-245%20passing-2E7D32?style=flat-square" />
-  <img alt="SQLite" src="https://img.shields.io/badge/storage-SQLite%20WAL%20%2B%20FTS5-3B4252?style=flat-square&logo=sqlite&logoColor=white" />
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-2E7D32?style=flat-square" /></a>
 </p>
 
 <p>
@@ -138,10 +138,14 @@ flowchart LR
 ### 1. 安装到 DSH
 
 ```bash
-dsh plugin add <本仓库路径或 GitHub 地址>
+# 从 npm 安装（发布后可用）
+dsh plugin add dsh-mnemosyne
+
+# 或直接从 GitHub 安装
+dsh plugin add github:krintcal/dsh-mnemosyne
 ```
 
-`cordis.patch.yml` 会自动以 `dsh-mnemosyne` 挂载插件，默认零配置即可开箱运行。
+> **DSH 官方桌面端**：在插件市场搜索 `dsh-mnemosyne` 点击安装，或在本地克隆后执行 `npm run sync`。`cordis.patch.yml` 会自动挂载，默认零配置即可运行。
 
 ### 2. 开发同步与测试
 

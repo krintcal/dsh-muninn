@@ -1,14 +1,45 @@
 {
   "name": "dsh-mnemosyne",
   "version": "0.24.0",
-  "private": true,
-  "type": "module",
   "description": "Mnemosyne — Hermes-grade long-term memory engine for DeepSeek Harness: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic vectors, 1-hop Graph-RAG, session search, and Claude-style visual UI.",
+  "license": "MIT",
+  "author": "krintcal",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek",
+    "deepseek-harness",
+    "memory",
+    "long-term-memory",
+    "sqlite",
+    "fts5",
+    "graph-rag",
+    "hermes",
+    "soul"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/krintcal/dsh-mnemosyne.git"
+  },
+  "homepage": "https://github.com/krintcal/dsh-mnemosyne#readme",
+  "bugs": {
+    "url": "https://github.com/krintcal/dsh-mnemosyne/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "index.js",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -17,7 +48,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -34,6 +67,5 @@
   "scripts": {
     "test": "node --test tests/*.test.js",
     "sync": "node scripts/sync-to-profile.mjs"
-  },
-  "main": "index.js"
+  }
 }
