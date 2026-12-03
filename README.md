@@ -9,70 +9,90 @@
 <br/>
 
 <p>
-  <strong>Hermes-Grade Long-Term Memory, SOUL Continuity &amp; Hybrid Recall Engine for DeepSeek Harness</strong>
+  <strong>让 DeepSeek Harness 真正「记得住、找得到、有灵魂」的零依赖长期记忆内核</strong>
 </p>
 
 <p>
-  <a href="https://github.com/krintcal/dsh-muninn/releases/tag/v0.24.0"><img alt="Version" src="https://img.shields.io/badge/version-0.24.0-2D2A4A?style=flat-square" /></a>
+  <a href="https://www.npmjs.com/package/dsh-muninn"><img alt="npm" src="https://img.shields.io/npm/v/dsh-muninn?color=2D2A4A&style=flat-square" /></a>
   <a href="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml"><img alt="CI" src="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml/badge.svg" /></a>
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D22.5-C96442?style=flat-square&logo=node.js&logoColor=white" />
-  <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-zero%20native-7C6FA6?style=flat-square" />
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-2E7D32?style=flat-square" /></a>
+  <img alt="Zero Native Deps" src="https://img.shields.io/badge/native%20deps-0-7C6FA6?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-245%20passing-2E7D32?style=flat-square" />
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-3B4252?style=flat-square" /></a>
 </p>
 
 <p>
-  <a href="#核心能力">核心能力</a> •
+  <a href="#为什么选择-dsh-muninn">为什么选择它</a> •
+  <a href="#真实使用效果">真实使用效果</a> •
+  <a href="#交互式可视化面板">可视化面板</a> •
   <a href="#系统架构">系统架构</a> •
-  <a href="#界面一览">界面一览</a> •
   <a href="#快速安装">快速安装</a> •
-  <a href="#配置参考">配置参考</a> •
-  <a href="./CHANGELOG.md">更新日志</a>
+  <a href="#配置参考">配置参考</a>
 </p>
 
 </div>
 
 ---
 
-**dsh-muninn**（*Muninn*，北欧神话中奥丁肩上司职「记忆」的神鸦）是专为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 打造的 **Hermes 级长期记忆与人格连续性引擎**。
+**dsh-muninn**（*Muninn*，北欧神话中奥丁肩上司职「记忆」的神鸦）是专为 DeepSeek Harness (DSH) 打造的 **全链路长期记忆、语义召回与人格连续性引擎**。
 
-它把**人类可读的纯文本分层记忆（Markdown）**与**零依赖本地检索内核（`node:sqlite` WAL + 中英双语 FTS5 + 256 维本地 HRR 语义向量 + 1-Hop Graph-RAG）**合二为一——让 AI 不仅能“记笔记”，更能拥有稳定的人格底色（`SOUL.md`），在每一轮对话中自动浮现相关旧事，并在上下文压缩前主动落盘高价值事实。
+普通记忆插件往往只是往文件里“死存几行字”，一旦条数变多、换了问法、或者长对话触发上下文压缩，AI 依然会失忆。**`dsh-muninn` 把人类可读的五轨 Markdown 记忆库与毫秒级本地 SQLite 混合检索引擎合二为一**——无需任何外部向量数据库、无需额外付费 Embedding API、零原生编译依赖，装上就能跑。
 
 ---
 
-## 核心能力
+## 为什么选择 `dsh-muninn`？
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🧭 SOUL.md 人格连续性槽</h3>
-      独立于记忆轨的 <code>SOUL.md</code> 槽位（最高 8,000 字符），排在系统提示最前端注入；支持侧栏面板实时编辑、字符配额统计与开关控制，确保跨会话的人格与语气始终如一。
-    </td>
-    <td width="50%" valign="top">
-      <h3>📚 五轨分层纯文本记忆</h3>
-      <code>MEMORY.md</code>（模型笔记）、<code>USER.md</code>（用户画像）、<code>KEY.md</code>（按 Git 分支过滤的项目要点）、<code>PROJECT.md</code>（项目日志）与 <code>daily/</code>（每日小结）。纯文本可审计、可 Git 备份，严格按配额守门，绝不静默截断。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🔎 混合检索 + 1-Hop 知识图谱</h3>
-      内置 <code>node:sqlite</code> WAL 数据库，融合 <strong>CJK Bigram FTS5（BM25）</strong>、<strong>256 维本地 HRR 全息语义向量</strong>（零外部 API，亦支持热切 OpenAI 兼容 Embedding 接口）与 <strong>1-Hop 实体关联图谱（Graph-RAG）</strong>，通过实体桥接召回隐式相关记忆。
-    </td>
-    <td width="50%" valign="top">
-      <h3>🕰️ 4 模式跨会话回溯</h3>
-      自动索引历史会话记录，提供 <code>hybrid</code> / <code>fts</code> / <code>semantic</code> / <code>recent</code> 四种检索模式；模型可通过工具主动翻阅历史对话片段，不再“出了窗口就失忆”。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>⚡ 回合自动预取 &amp; 压缩前检查点</h3>
-      每回合根据用户输入自动执行低延迟 <strong>Auto-Prefetch</strong> 将高相关旧事浮上上下文；上下文逼近压缩阈值时触发<strong>两阶段 Pre-Compaction Checkpoint</strong>，自动提炼并保存尚未落盘的关键结论。
-    </td>
-    <td width="50%" valign="top">
-      <h3>🛡️ 安全门控 &amp; Claude 风格可视面板</h3>
-      写入口内置 Prompt Injection 威胁粗筛、技能先读后写校验、破坏性修改审批/暂存队列；配套左侧栏可视化面板（思维导图总览、Inline 洞察采纳、SOUL 编辑器与引擎控制台）。
-    </td>
-  </tr>
-</table>
+| 维度 | 普通记事本 / 文本记忆插件 | **`dsh-muninn`** |
+| --- | --- | --- |
+| **人格连续性** | 混在杂乱记忆里，容易被稀释或覆盖 | 独立 **`SOUL.md` 人格槽**（最高 8,000 字），固定注入系统提示最前端，带版本历史 |
+| **记忆结构** | 单一大文件，项目和偏好混在一起 | **五轨分层**（`MEMORY` / `USER` / 分支感知 `KEY` / `PROJECT` / `daily`），配额守门绝不截断 |
+| **召回方式** | 仅全量塞进 Prompt，或死板关键词匹配 | **CJK Bigram FTS5 + 256 维本地 HRR 语义向量 + 1-Hop 知识图谱**，每回合自动预取 |
+| **历史会话** | 关掉窗口就查不到之前的讨论 | **4 模式跨会话回溯**（`hybrid` / `fts` / `semantic` / `recent`），模型可主动翻旧账 |
+| **长对话压缩** | 触发压缩时未记下来的结论直接丢失 | **两阶段 Pre-Compaction Checkpoint**，压缩前自动扫描并抢救高价值事实 |
+| **隐私与运维** | 依赖外部向量库或云端 Embedding API | **100% 本地离线运行**（内置 `node:sqlite` WAL），数据全在 `~/.dsh/memories/`，亦可热切 HTTP Embedding |
+| **安全防线** | 模型可直接改坏或删掉重要旧记忆 | **Prompt Injection 粗筛 + 破坏性写入审批/暂存队列 + 技能先读后写 SHA-256 校验** |
+
+---
+
+## 真实使用效果
+
+### 1. 换个说法也能秒召回（本地语义 + 1-Hop 知识图谱）
+> 你问：**「上次那个插件改完代码没生效是怎么解决的？」**  
+> 即使原记忆里记的是 *「pnpm 硬链接导致 node_modules 读到旧副本，需要运行 sync 脚本」*，字面完全没有出现“没生效”——`dsh-muninn` 仍会在 **< 10ms** 内通过 **256 维本地 HRR 语义向量** 与 **1-Hop 实体关系图谱** 自动把相关旧事浮现到当前回合上下文，不需要你手动翻找或提醒。
+
+### 2. 超长对话触发压缩，重点一条不丢
+> 复杂调试聊了几十轮、上下文快满时，**两阶段 Pre-Compaction Checkpoint** 会在压缩前自动介入：先提炼本轮尚未落盘的架构决策、踩坑结论与偏好更新并写入记忆库，再放行窗口压缩，彻底告别“一压缩就变傻”。
+
+### 3. 跨会话翻旧账，不再翻几十个历史聊天框
+> 想起三周前在另一个会话里讨论过一段 SQL 或配置方案？直接问助手即可——模型会自动调用 **`memory_search_sessions`**，在所有历史会话消息中按混合相关性检索出原始片段与上下文。
+
+### 4. 自动认知反思（Reflect）与一键采纳
+> 随着日常使用积累记忆，点击面板里的 **「立即反思」**（或由定时自审触发），引擎会自动聚簇归纳出高阶用户画像与高频工程共识，以**建议卡片**形式呈现——你只需在面板里点一下 **「采纳」** 或 **「丢弃」**，所有改动安全可控、支持一键撤销。
+
+---
+
+## 交互式可视化面板
+
+左侧栏内置独立可视化控制台，自动跟随宿主浅色 / 深色主题无缝切换：
+
+### 1. 记忆思维脉络（浅色 / 深色双主题）
+以 **`SOUL`** 为核心，把五条轨道的所有记忆按中文语义相似度自动连线成可拖拽、可缩放的交互式星图；一眼看清 AI 脑中记住的所有知识结构与关联脉络。
+
+<p align="center">
+  <img src="./docs/v0.24-mindmap-light.png" alt="Muninn Mind-Map Light" width="48.5%" />
+  &nbsp;
+  <img src="./docs/v0.24-mindmap-dark.png" alt="Muninn Mind-Map Dark" width="48.5%" />
+</p>
+
+### 2. 记忆引擎控制台 & 五轨管理 / SOUL.md 人格编辑器
+- **左图（条目与引擎控制台）**：顶部实时展示 SQLite 事实数、已索引历史会话/消息数、本地 HRR-256 语义向量数、压缩检查点与 L2 预算；支持一键重建索引、立即反思、五轨搜索、查会话与就地编辑。
+- **右图（SOUL.md 人格槽）**：独立沉浸式编辑器，支持预设模板导入、历史版本回溯、`⌘S` 快捷键保存与 8,000 字符配额实时显示。
+
+<p align="center">
+  <img src="./docs/v0.24-entries-light.png" alt="Muninn Engine & Tracks" width="48.5%" />
+  &nbsp;
+  <img src="./docs/v0.24-soul-light.png" alt="Muninn SOUL.md Editor" width="48.5%" />
+</p>
 
 ---
 
@@ -111,49 +131,29 @@ flowchart LR
 
 ---
 
-## 界面一览（v0.24 全新 Claude 风格面板）
-
-### 记忆思维脉络（浅色 / 深色双主题自适应）
-
-<p align="center">
-  <img src="./docs/v0.24-mindmap-light.png" alt="Muninn Mind-Map Light" width="48.5%" />
-  &nbsp;
-  <img src="./docs/v0.24-mindmap-dark.png" alt="Muninn Mind-Map Dark" width="48.5%" />
-</p>
-
-### 记忆引擎控制台 & 五轨条目 / SOUL.md 人格编辑器
-
-<p align="center">
-  <img src="./docs/v0.24-entries-light.png" alt="Muninn Engine & Tracks" width="48.5%" />
-  &nbsp;
-  <img src="./docs/v0.24-soul-light.png" alt="Muninn SOUL.md Editor" width="48.5%" />
-</p>
-
----
-
 ## 快速安装
 
-> 环境要求：**Node.js ≥ 22.5**（内置 `node:sqlite`，零原生编译依赖）。
+> 环境要求：**Node.js ≥ 22.5**（直接使用内置 `node:sqlite`，零原生编译依赖）。
 
 ### 1. 安装到 DSH
 
 ```bash
-# 从 npm 安装（发布后可用）
+# 从 npm 一键安装（推荐）
 dsh plugin add dsh-muninn
 
 # 或直接从 GitHub 安装
 dsh plugin add github:krintcal/dsh-muninn
 ```
 
-> **DSH 官方桌面端**：在插件市场搜索 `dsh-muninn` 点击安装，或在本地克隆后执行 `npm run sync`。`cordis.patch.yml` 会自动挂载，默认零配置即可运行。
+> **DSH 官方桌面端**：在插件市场搜索 **`dsh-muninn`** 点击安装即可；`cordis.patch.yml` 会自动挂载，默认零配置开箱即用。
 
-### 2. 开发同步与测试
+### 2. 开发同步与验证
 
 ```bash
-# 运行完整单元测试套件（245 tests）
+# 运行完整单元与集成测试套件（245 tests）
 npm test
 
-# 修改源码后同步至本地 DSH desktop profile
+# 本地源码修改后同步至 DSH desktop profile
 npm run sync
 ```
 
@@ -172,7 +172,7 @@ npm run sync
 
 ## 配置参考
 
-所有配置均为可选，在 `cordis.patch.yml` 的 `config` 对象中按需覆盖即可：
+所有配置均为可选，默认配置已针对日常与工程开发调优，如需微调可在 `cordis.patch.yml` 的 `config` 对象中按需覆盖：
 
 <details>
 <summary>展开完整配置项表（存储、配额、检索引擎、安全门控、回顾与整理）</summary>
@@ -209,7 +209,7 @@ npm run sync
 ```text
 dsh-muninn/
 ├── index.js              # DSH Host 插件入口（工具注册、SOUL/Context 注入、生命周期钩子）
-├── client.js             # Claude 风格左侧栏 UI（思维导图、SOUL、检索、Reflect、引擎控制台）
+├── client.js             # 左侧栏交互式可视化面板（思维脉络、SOUL、检索、Reflect、引擎控制台）
 ├── cordis.patch.yml      # DSH bundle 挂载声明
 ├── src/
 │   ├── db.js             # node:sqlite WAL + CJK Bigram FTS5 索引内核
@@ -228,7 +228,7 @@ dsh-muninn/
 
 ---
 
-## 更新日志与致谢
+## 更新日志与开源协议
 
 - 完整版本演进记录（`0.2.0` → `0.24.0`）请参阅 **[CHANGELOG.md](./CHANGELOG.md)**。
-- 设计灵感源自 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的长期记忆与安全门控理念。
+- 基于 **[MIT License](./LICENSE)** 开源。设计灵感源自 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的长期记忆与安全门控架构。

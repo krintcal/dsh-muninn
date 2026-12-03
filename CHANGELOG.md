@@ -8,7 +8,7 @@ All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are document
 - Redesigned GitHub storefront with dual-theme (Light / Dark) editorial SVG banners, architecture diagram, and collapsible configuration reference.
 - Raised default entry & track budgets for lossless long-form memory migration while preserving full backward compatibility with `~/.dsh/memories/` and `/api/dsh-memory-notes/*`.
 
-## 0.23.0 — Hermes-Grade Memory Engine, SOUL & Claude UI
+## 0.23.0 — Hermes-Grade Memory Engine, SOUL & Visual Memory Console
 
 - **SQLite WAL + CJK Bigram FTS5**: Built on zero-dependency `node:sqlite` with bilingual CJK bigram + English tokenization and BM25 ranking.
 - **256-dim Local HRR Semantic Vectors**: Offline holographic reduced representation embeddings with optional OpenAI-compatible HTTP embedding endpoint hot-switching.
@@ -16,7 +16,7 @@ All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are document
 - **4-Mode Session Search**: Cross-session history indexing (`hybrid` / `fts` / `semantic` / `recent`) with `memory_search_sessions` tool.
 - **Per-Turn Auto-Prefetch & Two-Stage Pre-Compaction Checkpoint**: Proactive relevant memory surfacing each turn plus automatic durable fact flushing before context compaction.
 - **SOUL.md Persona Slot**: Dedicated first-position system prompt identity slot (up to 8,000 chars) with live in-panel editing.
-- **Claude-Style Visual Panel & Engine Console**: Mind-map constellation overview, inline Reflect insight accept/discard, unified search bar, and live SQLite / HRR / Graph-RAG telemetry console.
+- **Interactive Visual Panel & Engine Console**: Mind-map constellation overview, inline Reflect insight accept/discard, unified search bar, and live SQLite / HRR / Graph-RAG telemetry console.
 
 ---
 
