@@ -1,6 +1,6 @@
 {
   "name": "dsh-muninn",
-  "version": "0.24.0",
+  "version": "0.24.1",
   "description": "Muninn — Hermes-grade long-term memory & SOUL engine for DeepSeek Harness: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic vectors, 1-hop Graph-RAG, session search, and interactive visual memory console.",
   "license": "MIT",
   "author": "krintcal",
