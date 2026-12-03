@@ -23,10 +23,11 @@ jobs:
       - name: Run test suite
         run: npm test
 
-      - name: Publish to npm
+      - name: Ensure latest npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Publish to npm (Trusted Publishing OIDC)
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
