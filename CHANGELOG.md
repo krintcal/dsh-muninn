@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to **dsh-mnemosyne** (formerly `dsh-memory-notes`) are documented in this file.
+All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
-## 0.24.0 — Rebrand to `dsh-mnemosyne`
+## 0.24.0 — Rebrand to `dsh-muninn`
 
-- Renamed package & bundle to **`dsh-mnemosyne`** (*Mnemosyne · Hermes-Grade Long-Term Memory & SOUL Engine*).
+- Renamed package & bundle to **`dsh-muninn`** (*Muninn · Hermes-Grade Long-Term Memory & SOUL Engine*).
 - Redesigned GitHub storefront with dual-theme (Light / Dark) editorial SVG banners, architecture diagram, and collapsible configuration reference.
 - Raised default entry & track budgets for lossless long-form memory migration while preserving full backward compatibility with `~/.dsh/memories/` and `/api/dsh-memory-notes/*`.
 

@@ -1,7 +1,7 @@
 {
-  "name": "dsh-mnemosyne",
+  "name": "dsh-muninn",
   "version": "0.24.0",
-  "description": "Mnemosyne — Hermes-grade long-term memory engine for DeepSeek Harness: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic vectors, 1-hop Graph-RAG, session search, and Claude-style visual UI.",
+  "description": "Muninn — Hermes-grade long-term memory & SOUL engine for DeepSeek Harness: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic vectors, 1-hop Graph-RAG, session search, and Claude-style visual UI.",
   "license": "MIT",
   "author": "krintcal",
   "keywords": [
@@ -9,6 +9,7 @@
     "dsh-plugin",
     "deepseek",
     "deepseek-harness",
+    "muninn",
     "memory",
     "long-term-memory",
     "sqlite",
@@ -19,11 +20,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/krintcal/dsh-mnemosyne.git"
+    "url": "git+https://github.com/krintcal/dsh-muninn.git"
   },
-  "homepage": "https://github.com/krintcal/dsh-mnemosyne#readme",
+  "homepage": "https://github.com/krintcal/dsh-muninn#readme",
   "bugs": {
-    "url": "https://github.com/krintcal/dsh-mnemosyne/issues"
+    "url": "https://github.com/krintcal/dsh-muninn/issues"
   },
   "publishConfig": {
     "access": "public"

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Mnemosyne · 长期记忆",
+    "title": "Muninn · 长期记忆",
     "description": "Hermes 级长期记忆内核：SOUL 人格槽、五轨分层记忆、SQLite FTS5 + 本地 HRR 语义向量、1-Hop 知识图谱与跨会话检索。"
   }
 }

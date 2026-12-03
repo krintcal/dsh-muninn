@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Mnemosyne · Memory",
+    "title": "Muninn · Memory",
     "description": "Hermes-grade long-term memory engine: SOUL continuity, 5-track Markdown memory, SQLite FTS5 + local HRR semantic search, 1-hop Graph-RAG, and session recall."
   }
 }

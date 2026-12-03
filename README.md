@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./docs/banner-light.svg" />
-  <img alt="dsh-mnemosyne — Hermes-Grade Long-Term Memory & SOUL Engine" src="./docs/banner-light.svg" width="100%" />
+  <img alt="dsh-muninn — Hermes-Grade Long-Term Memory & SOUL Engine" src="./docs/banner-light.svg" width="100%" />
 </picture>
 
 <br/>
@@ -13,8 +13,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/krintcal/dsh-mnemosyne/releases/tag/v0.24.0"><img alt="Version" src="https://img.shields.io/badge/version-0.24.0-2D2A4A?style=flat-square" /></a>
-  <a href="https://github.com/krintcal/dsh-mnemosyne/actions/workflows/test.yml"><img alt="CI" src="https://github.com/krintcal/dsh-mnemosyne/actions/workflows/test.yml/badge.svg" /></a>
+  <a href="https://github.com/krintcal/dsh-muninn/releases/tag/v0.24.0"><img alt="Version" src="https://img.shields.io/badge/version-0.24.0-2D2A4A?style=flat-square" /></a>
+  <a href="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml"><img alt="CI" src="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml/badge.svg" /></a>
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D22.5-C96442?style=flat-square&logo=node.js&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-zero%20native-7C6FA6?style=flat-square" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-2E7D32?style=flat-square" /></a>
@@ -33,7 +33,7 @@
 
 ---
 
-**dsh-mnemosyne**（*Mnemosyne*，希腊神话中的记忆女神）是专为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 打造的 **Hermes 级长期记忆与人格连续性引擎**。
+**dsh-muninn**（*Muninn*，北欧神话中奥丁肩上司职「记忆」的神鸦）是专为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 打造的 **Hermes 级长期记忆与人格连续性引擎**。
 
 它把**人类可读的纯文本分层记忆（Markdown）**与**零依赖本地检索内核（`node:sqlite` WAL + 中英双语 FTS5 + 256 维本地 HRR 语义向量 + 1-Hop Graph-RAG）**合二为一——让 AI 不仅能“记笔记”，更能拥有稳定的人格底色（`SOUL.md`），在每一轮对话中自动浮现相关旧事，并在上下文压缩前主动落盘高价值事实。
 
@@ -116,17 +116,17 @@ flowchart LR
 ### 记忆思维脉络（浅色 / 深色双主题自适应）
 
 <p align="center">
-  <img src="./docs/v0.24-mindmap-light.png" alt="Mnemosyne Mind-Map Light" width="48.5%" />
+  <img src="./docs/v0.24-mindmap-light.png" alt="Muninn Mind-Map Light" width="48.5%" />
   &nbsp;
-  <img src="./docs/v0.24-mindmap-dark.png" alt="Mnemosyne Mind-Map Dark" width="48.5%" />
+  <img src="./docs/v0.24-mindmap-dark.png" alt="Muninn Mind-Map Dark" width="48.5%" />
 </p>
 
 ### 记忆引擎控制台 & 五轨条目 / SOUL.md 人格编辑器
 
 <p align="center">
-  <img src="./docs/v0.24-entries-light.png" alt="Mnemosyne Engine & Tracks" width="48.5%" />
+  <img src="./docs/v0.24-entries-light.png" alt="Muninn Engine & Tracks" width="48.5%" />
   &nbsp;
-  <img src="./docs/v0.24-soul-light.png" alt="Mnemosyne SOUL.md Editor" width="48.5%" />
+  <img src="./docs/v0.24-soul-light.png" alt="Muninn SOUL.md Editor" width="48.5%" />
 </p>
 
 ---
@@ -139,13 +139,13 @@ flowchart LR
 
 ```bash
 # 从 npm 安装（发布后可用）
-dsh plugin add dsh-mnemosyne
+dsh plugin add dsh-muninn
 
 # 或直接从 GitHub 安装
-dsh plugin add github:krintcal/dsh-mnemosyne
+dsh plugin add github:krintcal/dsh-muninn
 ```
 
-> **DSH 官方桌面端**：在插件市场搜索 `dsh-mnemosyne` 点击安装，或在本地克隆后执行 `npm run sync`。`cordis.patch.yml` 会自动挂载，默认零配置即可运行。
+> **DSH 官方桌面端**：在插件市场搜索 `dsh-muninn` 点击安装，或在本地克隆后执行 `npm run sync`。`cordis.patch.yml` 会自动挂载，默认零配置即可运行。
 
 ### 2. 开发同步与测试
 
@@ -207,7 +207,7 @@ npm run sync
 ## 目录结构
 
 ```text
-dsh-mnemosyne/
+dsh-muninn/
 ├── index.js              # DSH Host 插件入口（工具注册、SOUL/Context 注入、生命周期钩子）
 ├── client.js             # Claude 风格左侧栏 UI（思维导图、SOUL、检索、Reflect、引擎控制台）
 ├── cordis.patch.yml      # DSH bundle 挂载声明
