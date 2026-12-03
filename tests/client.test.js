@@ -78,7 +78,7 @@ function textOf(node) {
 
 test("client bundle registers panel and per-tool rows, and cleans them up", async () => {
 	const bundle = await loadBundle();
-	assert.equal(bundle.id, "dsh-memory-notes");
+	assert.equal(bundle.id, "dsh-muninn");
 
 	const exportsObject = bundle.factory(requireStub(fakeReact()));
 	assert.equal(exportsObject.inject[0], "slots");
