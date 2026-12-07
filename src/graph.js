@@ -33,10 +33,92 @@ function hashUnit(hex, offset = 0) {
   return Number.isFinite(val) ? (val % 10000) / 10000 : 0.5;
 }
 
-function clipLabel(text, max = 20) {
-  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+export function cleanNodeLabel(text, max = 18) {
+  let clean = String(text ?? '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .replace(/(?:^|\n)\s*#+\s*/g, ' ')
+    .replace(/(?:^|\n)\s*[-*+]\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '未命名记忆';
   if (clean.length <= max) return clean;
   return `${clean.slice(0, max - 1)}…`;
+}
+
+function clipLabel(text, max = 18) {
+  return cleanNodeLabel(text, max);
+}
+
+export function buildEntityGraph(db, { maxEntities = 36, maxEdges = 90 } = {}) {
+  const rawDb = db && db.db ? db.db : db;
+  if (!rawDb || typeof rawDb.prepare !== 'function') return { nodes: [], edges: [] };
+  try {
+    const entRows = rawDb.prepare('SELECT id, name, kind, summary FROM entities').all();
+    if (!entRows || entRows.length === 0) return { nodes: [], edges: [] };
+
+    const coRows = rawDb
+      .prepare("SELECT src_id, dst_id, weight FROM relations WHERE rel_type = 'co_occurs'")
+      .all();
+    const mentionRows = rawDb
+      .prepare("SELECT src_id, dst_id FROM relations WHERE rel_type = 'mentions'")
+      .all();
+
+    const degMap = new Map();
+    const factIdsByEnt = new Map();
+    for (const r of mentionRows) {
+      if (!String(r.src_id).startsWith('fact:')) continue;
+      const fid = String(r.src_id).slice(5);
+      const list = factIdsByEnt.get(r.dst_id) ?? [];
+      list.push(fid);
+      factIdsByEnt.set(r.dst_id, list);
+      degMap.set(r.dst_id, (degMap.get(r.dst_id) ?? 0) + 1);
+    }
+    for (const r of coRows) {
+      degMap.set(r.src_id, (degMap.get(r.src_id) ?? 0) + 1);
+      degMap.set(r.dst_id, (degMap.get(r.dst_id) ?? 0) + 1);
+    }
+
+    const sortedEnts = [...entRows]
+      .map((e) => ({ ...e, degree: degMap.get(e.id) ?? 0 }))
+      .sort((a, b) => b.degree - a.degree || a.name.localeCompare(b.name))
+      .slice(0, maxEntities);
+
+    const keepIds = new Set(sortedEnts.map((e) => e.id));
+    const getFact = rawDb.prepare('SELECT id, track, content FROM facts WHERE id = ? AND archived = 0');
+
+    const nodes = sortedEnts.map((e) => {
+      const fids = [...new Set(factIdsByEnt.get(e.id) ?? [])].slice(0, 6);
+      const facts = [];
+      for (const fid of fids) {
+        const row = getFact.get(fid);
+        if (row) facts.push({ id: row.id, track: row.track, content: row.content, label: cleanNodeLabel(row.content, 28) });
+      }
+      return {
+        id: e.id,
+        name: e.name,
+        kind: e.kind || 'concept',
+        degree: e.degree,
+        factCount: (factIdsByEnt.get(e.id) ?? []).length,
+        facts,
+      };
+    });
+
+    const seen = new Set();
+    const edges = [];
+    for (const r of coRows) {
+      if (!keepIds.has(r.src_id) || !keepIds.has(r.dst_id) || r.src_id === r.dst_id) continue;
+      const key = r.src_id < r.dst_id ? `${r.src_id}::${r.dst_id}` : `${r.dst_id}::${r.src_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ source: r.src_id, target: r.dst_id, weight: Number(r.weight) || 0.8 });
+      if (edges.length >= maxEdges) break;
+    }
+
+    return { nodes, edges };
+  } catch {
+    return { nodes: [], edges: [] };
+  }
 }
 
 function computeFreshness(rec, nowMs) {
@@ -55,12 +137,20 @@ export function buildConstellationGraph({
   store,
   meta,
   soul,
+  db,
   edgeThreshold = DEFAULT_EDGE_THRESHOLD,
   maxNodes = DEFAULT_MAX_NODES,
   maxEdges = DEFAULT_MAX_EDGES,
   now = new Date(),
 } = {}) {
-  if (!store) return { nodes: [], edges: [], stats: { nodeCount: 0, edgeCount: 0, pinnedCount: 0, hasSoul: false } };
+  if (!store) {
+    return {
+      nodes: [],
+      edges: [],
+      entityGraph: { nodes: [], edges: [] },
+      stats: { nodeCount: 0, edgeCount: 0, pinnedCount: 0, hasSoul: false },
+    };
+  }
   const nowMs = now.getTime();
   const targets = Array.isArray(store.targets) ? store.targets : ['memory', 'user'];
   const rawNodes = [];
@@ -209,12 +299,15 @@ export function buildConstellationGraph({
   }
 
   const pinnedCount = nodes.filter((n) => n.target !== 'soul' && n.pinned).length;
+  const entityGraph = buildEntityGraph(db);
   return {
     nodes,
     edges,
+    entityGraph,
     stats: {
       nodeCount: nodes.filter((n) => n.target !== 'soul').length,
       edgeCount: edges.filter((e) => e.kind !== 'soul').length,
+      entityCount: entityGraph.nodes.length,
       pinnedCount,
       hasSoul,
     },

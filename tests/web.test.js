@@ -6,6 +6,9 @@ import path from 'node:path';
 
 import { MemoryStore } from '../src/store.js';
 import { createPendingStore, PENDING_ID_RE } from '../src/pending.js';
+import { createSkillLibrary } from '../src/skills.js';
+import { createSettingsStore } from '../src/settings.js';
+import { cleanNodeLabel } from '../src/graph.js';
 import { createWebApi, isLoopbackRequest, buildRoutes, registerWebPanel } from '../src/web.js';
 import {
   count as countSuggestions,
@@ -273,17 +276,21 @@ test('registerWebPanel 通过 ctx.effect 注册路由，dispose 时调用每个 
 
   registerWebPanel(ctx, { store, pending });
   assert.match(String(effectLabel), /web routes/);
-  assert.equal(registered.length, 11);
+  assert.equal(registered.length, 15);
   assert.equal(disposed.length, 0);
 
   cleanup();
   assert.deepEqual(disposed.sort(), [
     '/api/dsh-memory-notes/engine',
+    '/api/dsh-memory-notes/gateway',
     '/api/dsh-memory-notes/graph',
+    '/api/dsh-memory-notes/heartbeat',
     '/api/dsh-memory-notes/import',
     '/api/dsh-memory-notes/pending',
     '/api/dsh-memory-notes/pin',
     '/api/dsh-memory-notes/search',
+    '/api/dsh-memory-notes/settings',
+    '/api/dsh-memory-notes/skills',
     '/api/dsh-memory-notes/soul',
     '/api/dsh-memory-notes/state',
     '/api/dsh-memory-notes/suggestions',
@@ -444,7 +451,7 @@ test('registerWebPanel 无 connection 服务时 fail-open（不阻断）', async
     },
   };
   registerWebPanel(ctx, { store, pending });
-  assert.equal(registered.length, 11);
+  assert.equal(registered.length, 15);
   const stateRoute = registered.find((route) => route.path.endsWith('/state'));
   const { res, payload } = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
   assert.equal(res.statusCode, 200);
@@ -576,4 +583,218 @@ test('GET /search 返回检索结果，POST 返回 405', async () => {
   assert.equal(rejected.res.statusCode, 405);
   assert.equal(rejected.payload.ok, false);
   assert.match(rejected.payload.error, /GET only/);
+});
+
+/* --------------------------- 技能面板路由 --------------------------- */
+
+function skillFixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-skills-'));
+  const store = new MemoryStore({ dir: path.join(dir, 'memories') });
+  const pending = createPendingStore(path.join(dir, 'pending'));
+  const library = createSkillLibrary({
+    dir: path.join(dir, 'skills'),
+    usageFile: path.join(dir, 'skill-usage.json'),
+    strictReadBeforeWrite: false,
+  });
+  const api = createWebApi({ store, pending, library });
+  return { dir, store, pending, library, api };
+}
+
+function skillsRoute(api, authorize) {
+  const routes = buildRoutes(api, { authorize }).filter((item) => item.path === '/api/dsh-memory-notes/skills');
+  assert.equal(routes.length, 1, 'skills 同路径只注册一条路由（按 method 分派）');
+  return routes[0];
+}
+
+function postSkills(route, body) {
+  return callRoute(
+    route,
+    rawRequest({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+test('GET /skills 返回技能列表、描述、用量与目录', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'alpha-skill', description: '第一个技能', body: 'alpha body' });
+  library.create({ name: 'beta-skill', description: '第二个技能', body: 'beta body' });
+  library.pin('beta-skill', true);
+  library.setUsage('alpha-skill', { use_count: 3, patch_count: 2 });
+
+  const { res, payload } = await callRoute(skillsRoute(api), rawRequest({ method: 'GET' }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.count, 2);
+  assert.equal(payload.dir, library.dir);
+
+  const alpha = payload.skills.find((skill) => skill.name === 'alpha-skill');
+  assert.equal(alpha.description, '第一个技能');
+  assert.equal(alpha.state, 'active');
+  assert.equal(alpha.pinned, false);
+  assert.equal(alpha.use_count, 3);
+  assert.equal(alpha.patch_count, 2);
+  assert.match(String(alpha.last_activity), /^\d{4}-\d{2}-\d{2}T/);
+  assert.match(alpha.path, /SKILL\.md$/);
+
+  const beta = payload.skills.find((skill) => skill.name === 'beta-skill');
+  assert.equal(beta.pinned, true);
+});
+
+test('GET /skills 在 library 缺省时返回 skills are disabled', async () => {
+  const { api } = fixture();
+  const { payload } = await callRoute(skillsRoute(api), rawRequest({ method: 'GET' }));
+  assert.deepEqual(payload, { ok: false, error: 'skills are disabled' });
+});
+
+test('POST /skills read 返回 SKILL.md 全文', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'deploy-check', description: '上线前自检', body: '## 步骤\n1. 跑测试' });
+
+  const { res, payload } = await postSkills(skillsRoute(api), { action: 'read', name: 'deploy-check' });
+  assert.equal(res.statusCode, 200);
+  assert.equal(payload.ok, true);
+  assert.match(payload.text, /^---/);
+  assert.match(payload.text, /## 步骤/);
+});
+
+test('POST /skills pin / unpin 写入 skill-usage.json 的 pinned', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'deploy-check', description: '上线前自检', body: 'x' });
+  const route = skillsRoute(api);
+
+  const pinned = await postSkills(route, { action: 'pin', name: 'deploy-check' });
+  assert.equal(pinned.payload.ok, true);
+  assert.equal(library.usage()['deploy-check'].pinned, true);
+
+  const unpinned = await postSkills(route, { action: 'unpin', name: 'deploy-check' });
+  assert.equal(unpinned.payload.ok, true);
+  assert.equal(library.usage()['deploy-check'].pinned, false);
+});
+
+test('POST /skills delete 缺 absorbed_into 时报错且不删技能', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'old-way', description: '老办法', body: 'x' });
+
+  const { payload } = await postSkills(skillsRoute(api), { action: 'delete', name: 'old-way' });
+  assert.equal(payload.ok, false);
+  assert.match(String(payload.error), /absorbed_into/);
+  assert.equal(fs.existsSync(path.join(library.dir, 'old-way')), true);
+});
+
+test('POST /skills delete 透传 absorbed_into 并删除技能', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'old-way', description: '老办法', body: 'x' });
+
+  const { payload } = await postSkills(skillsRoute(api), {
+    action: 'delete',
+    name: 'old-way',
+    absorbed_into: 'new-way',
+  });
+  assert.equal(payload.ok, true);
+  assert.equal(payload.absorbed_into, 'new-way');
+  assert.equal(fs.existsSync(path.join(library.dir, 'old-way')), false);
+});
+
+test('GET /skills 未通过鉴权时返回 401，PUT 返回 405', async () => {
+  const { api } = skillFixture();
+  const deny = (_req, res) => {
+    res.statusCode = 401;
+    res.end();
+    return true;
+  };
+  const denied = await callRoute(skillsRoute(api, deny), rawRequest({ method: 'GET' }));
+  assert.equal(denied.res.statusCode, 401);
+
+  const badMethod = await callRoute(skillsRoute(api), rawRequest({ method: 'PUT' }));
+  assert.equal(badMethod.res.statusCode, 405);
+});
+
+test('POST /skills disable / enable 走 .disabled/ 隔离且可恢复', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'temp-skill', description: '临时技能', body: 'hello' });
+  const route = skillsRoute(api);
+
+  const dis = await postSkills(route, { action: 'disable', name: 'temp-skill' });
+  assert.equal(dis.payload.ok, true);
+  assert.equal(dis.payload.disabled, true);
+  assert.equal(fs.existsSync(path.join(library.dir, 'temp-skill')), false);
+  assert.equal(fs.existsSync(path.join(library.dir, '.disabled', 'temp-skill', 'SKILL.md')), true);
+
+  const listAfterDis = await callRoute(route, rawRequest({ method: 'GET' }));
+  const item = listAfterDis.payload.skills.find((s) => s.name === 'temp-skill');
+  assert.equal(item.disabled, true);
+  assert.equal(item.state, 'disabled');
+
+  const en = await postSkills(route, { action: 'enable', name: 'temp-skill' });
+  assert.equal(en.payload.ok, true);
+  assert.equal(en.payload.disabled, false);
+  assert.equal(fs.existsSync(path.join(library.dir, 'temp-skill', 'SKILL.md')), true);
+});
+
+test('POST /skills save 自动存快照，restore 可回滚上一版', async () => {
+  const { library, api } = skillFixture();
+  library.create({ name: 'edit-me', description: '可编辑', body: 'v1 body' });
+  const route = skillsRoute(api);
+
+  const saved = await postSkills(route, {
+    action: 'save',
+    name: 'edit-me',
+    text: '---\nname: edit-me\ndescription: 可编辑\n---\n\nv2 body\n',
+  });
+  assert.equal(saved.payload.ok, true);
+  assert.equal(saved.payload.history.length, 1);
+
+  const snapId = saved.payload.history[0].id;
+  const restored = await postSkills(route, { action: 'restore', name: 'edit-me', history_id: snapId });
+  assert.equal(restored.payload.ok, true);
+  assert.match(restored.payload.text, /v1 body/);
+});
+
+test('GET/POST /settings 热配置落盘、边界钳制与恢复默认', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-settings-'));
+  const store = new MemoryStore({ dir: path.join(dir, 'memories') });
+  const pending = createPendingStore(path.join(dir, 'pending'));
+  let observed = null;
+  const settings = createSettingsStore(path.join(dir, 'memories'), { memoryCharLimit: 3200 }, { onChange: (n) => { observed = n; } });
+  const api = createWebApi({ store, pending, settings });
+  const route = buildRoutes(api).find((r) => r.path === '/api/dsh-memory-notes/settings');
+  assert.ok(route);
+
+  const got = await callRoute(route, rawRequest({ method: 'GET' }));
+  assert.equal(got.payload.ok, true);
+  assert.equal(got.payload.settings.memoryCharLimit, 3200);
+
+  const saved = await callRoute(
+    route,
+    rawRequest({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ settings: { memoryCharLimit: 4500, decayHalfLifeDays: 14, soulEnabled: false } }),
+    }),
+  );
+  assert.equal(saved.payload.ok, true);
+  assert.equal(saved.payload.settings.memoryCharLimit, 4500);
+  assert.equal(saved.payload.settings.decayHalfLifeDays, 14);
+  assert.equal(saved.payload.settings.soulEnabled, false);
+  assert.equal(observed.memoryCharLimit, 4500);
+
+  const reset = await callRoute(
+    route,
+    rawRequest({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' }),
+    }),
+  );
+  assert.equal(reset.payload.ok, true);
+  assert.equal(reset.payload.settings.memoryCharLimit, 3200);
+  assert.equal(reset.payload.settings.soulEnabled, true);
+});
+
+test('cleanNodeLabel 剥离 Markdown 符号并干净截断', () => {
+  assert.equal(cleanNodeLabel('**普瑞塞斯**档案已迁到 `E:\\dsh`', 20), '普瑞塞斯档案已迁到 E:\\dsh');
+  assert.equal(cleanNodeLabel('# 博士 - 称呼：**博士**', 18), '博士 - 称呼：博士');
 });

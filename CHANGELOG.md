@@ -2,6 +2,16 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.25.0 — Heartbeat Engine, Multi-Channel Gateway, Memory Temperature & UI Overhaul
+
+- **Zero-Dep Heartbeat Engine (`src/heartbeat/`)**: Built-in proactive follow-up ledger (`heart_followup_create`), active window & daily quota gates, exact-once receipt reconciliation, Focus Mode (`focus_until` timed pause with auto-resume), Active Cooldown (`cooldown_minutes`), and explicit session allowlist (`allowed_sessions`).
+- **Multi-Channel Gateway (`src/gateway/`) & Native Sidebar Channels**: Unified WeChat / Telegram / Feishu / DingTalk / WeCom / QQ Bot channel management with strict 1:1 platform ↔ window binding, real credential verification, and native single-line sidebar channel switching.
+- **Autonomous Rumination, Long-Entry Split & SOUL Dedup (`src/ruminate.js`)**: Cold-archive-first expiration metabolism (strictly gated on confirmed archive write), HRR + Jaccard semantic dedup proposals, one-click long-entry splitting (`§` / `## ` / `- **...**`) with SOUL duplicate filtering.
+- **SOUL Evolution Timeline & Unified Injection Gate (`src/soul.js`, `index.js`, `src/extractor.js`)**: Chronological `v1..vN` growth flowchart directly below the `SOUL.md` editor, unified `shouldInjectFor()` gate shared across `memory:soul` and `memory:recall` (subagent skip + hot toggles), and anti-echo boundary comments (`<!-- dsh-muninn:soul:start/end -->`).
+- **Memory Temperature Decay View (`src/meta.js`, `client.js`)**: 4-tier memory temperature (`热 / 暖 / 冷 / 淡`, pinned always hot) computed from existing hit/recency metadata with entry dots and instant temperature filter.
+- **Built-in Topbar Restart Helper (`src/restart/`)**: Integrated Windows DSH Desktop safe restart button (`Ctrl+Alt+R`, WMI detached relaunch helper, loopback-protected `/api/dsh-memory-notes/restart/*`, `BOOT_TOKEN` auto-reload).
+- **UI/UX Overhaul & Packaging Fix**: 5-tab top navigation (`记忆 · 技能 · 连接 · 心跳 · 设置`), default Constellation Graph (`图谱 | 总览`), unified design primitives & toast notifications, and fixed `package.json` `files` to pack `src/` subdirectories (`gateway`, `heartbeat`, `restart`).
+
 ## 0.24.0 — Rebrand to `dsh-muninn`
 
 - Renamed package & bundle to **`dsh-muninn`** (*Muninn · Hermes-Grade Long-Term Memory & SOUL Engine*).

@@ -82,9 +82,16 @@ function extractSimpleEntity(text) {
   return m ? m[1] : '';
 }
 
+const INJECTED_BLOCK_RE = /(?:<!--\s*dsh-muninn:[a-z0-9_-]+:start\s*-->[\s\S]*?<!--\s*dsh-muninn:[a-z0-9_-]+:end\s*-->|<soul>[\s\S]*?<\/soul>|<memory-snapshot>[\s\S]*?<\/memory-snapshot>|\[自动召回相关记忆\][\s\S]*?(?=\n\n|$)|\[plugin:[a-z0-9_-]+\][^\n]*)/gi;
+
+/** 剥离插件自身注入的 SOUL / 记忆快照 / 召回块，杜绝自我回声室二次蒸馏。 */
+export function stripInjectedBlocks(text) {
+  return String(text ?? '').replace(INJECTED_BLOCK_RE, ' ').trim();
+}
+
 /** L1 零成本规则抽取：从用户输入中提取 10 类高价值事实与约束。 */
 export function extractFactsL1(userText) {
-  const s = String(userText ?? '').trim();
+  const s = stripInjectedBlocks(userText);
   if (!s || s.length < 5) return [];
   const results = [];
   const seen = new Set();
@@ -115,7 +122,8 @@ export async function extractFactsL2(messages, { endpoint, apiKey, model = 'gpt-
   if (!endpoint || !Array.isArray(messages) || messages.length === 0) return { facts: [], relations: [] };
   const transcript = messages
     .slice(-8)
-    .map((m) => `${m.role || 'user'}: ${String(m.content || '').slice(0, 500)}`)
+    .map((m) => `${m.role || 'user'}: ${stripInjectedBlocks(m.content || '').slice(0, 500)}`)
+    .filter((line) => line.length > 8)
     .join('\n');
 
   const headers = { 'content-type': 'application/json' };

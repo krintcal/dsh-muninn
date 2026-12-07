@@ -9,15 +9,20 @@
  * Host 是回环、不是转发来的、浏览器同源标记正常）。GUI 的 token 由 web 服务自己
  * 兜住，这里只负责「不是本机浏览器就别进」。
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { MemoryError } from './store.js';
 import { applyRecord, pendingStaleness, summarizePending } from './pending.js';
 import { exportBundle, mergeBundle } from './sync.js';
 import { buildImportBundle } from './importers.js';
 import { findConflictGroups } from './conflicts.js';
 import { buildConstellationGraph } from './graph.js';
+import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
 import { searchMemory } from './search.js';
 import { searchSessions } from './session-search.js';
 import { querySessionIndex, syncSessionIndex } from './session-indexer.js';
+import { computeTemperature } from './meta.js';
 
 const ROUTES = {
   state: '/api/dsh-memory-notes/state',
@@ -31,6 +36,10 @@ const ROUTES = {
   graph: '/api/dsh-memory-notes/graph',
   soul: '/api/dsh-memory-notes/soul',
   engine: '/api/dsh-memory-notes/engine',
+  skills: '/api/dsh-memory-notes/skills',
+  settings: '/api/dsh-memory-notes/settings',
+  gateway: '/api/dsh-memory-notes/gateway',
+  heartbeat: '/api/dsh-memory-notes/heartbeat',
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -97,7 +106,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -166,19 +175,46 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
         }
       }
       const pinned = {};
+      const expiry = {};
+      const temperature = {};
+      const nowMs = Date.now();
+      const halfLifeDays = Number(settings?.get?.()?.decayHalfLifeDays) || 30;
       if (meta && typeof meta.isPinned === 'function') {
         for (const target of Object.keys(targets)) {
-          const list = (targets[target].entries ?? []).filter((e) => meta.isPinned(target, e));
+          const entries = targets[target].entries ?? [];
+          const list = entries.filter((e) => meta.isPinned(target, e));
           if (list.length) pinned[target] = list;
+          if (typeof meta.get === 'function') {
+            const expMap = {};
+            const tempMap = {};
+            for (const e of entries) {
+              const rec = meta.get(target, e);
+              const vt = Number(rec?.valid_to) || 0;
+              if (vt > 0) {
+                expMap[e] = {
+                  ttl_kind: rec?.ttl_kind || 'temporary',
+                  valid_to: vt,
+                  expired: !rec?.pinned && vt <= nowMs,
+                };
+              }
+              tempMap[e] = computeTemperature(rec, { halfLifeDays, now: nowMs });
+            }
+            if (Object.keys(expMap).length) expiry[target] = expMap;
+            if (Object.keys(tempMap).length) temperature[target] = tempMap;
+          }
         }
       }
       const recall = memoryManager?.getLastRecall?.();
       const engine = memoryManager?.provider?.db?.getStats?.();
+      const ruminate = ruminator?.getStatus?.() ?? null;
       return {
         ok: true,
         targets,
         conflicts,
         ...(Object.keys(pinned).length ? { pinned } : {}),
+        ...(Object.keys(expiry).length ? { expiry } : {}),
+        ...(Object.keys(temperature).length ? { temperature } : {}),
+        ...(ruminate ? { ruminate } : {}),
         ...(recall && recall.count > 0 ? { lastRecall: recall } : {}),
         ...(engine ? { engine: { provider: memoryManager.provider.name, ...engine } } : {}),
         pending: pendingItems(),
@@ -192,7 +228,8 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     graph({ threshold } = {}) {
       try {
         const edgeThreshold = threshold !== undefined && threshold !== '' ? Number(threshold) : undefined;
-        return { ok: true, ...buildConstellationGraph({ store, meta, soul, edgeThreshold }) };
+        const db = memoryManager?.provider?.db;
+        return { ok: true, ...buildConstellationGraph({ store, meta, soul, db, edgeThreshold }) };
       } catch (err) {
         return { ok: false, error: err?.message ?? String(err) };
       }
@@ -226,13 +263,31 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     engineGet() {
       const stats = memoryManager?.provider?.db?.getStats?.() ?? null;
       const configView = memoryManager?.provider?.engineConfig?.getPublic?.() ?? null;
-      return { ok: true, stats, config: configView, lastRecall: memoryManager?.getLastRecall?.() ?? null };
+      const ruminate = ruminator?.getStatus?.() ?? null;
+      return { ok: true, stats, config: configView, lastRecall: memoryManager?.getLastRecall?.() ?? null, ruminate };
     },
 
     async engineAction(body) {
-      if (!memoryManager) return { ok: false, error: 'memory engine is unavailable' };
       const input = body && typeof body === 'object' ? body : {};
       const action = typeof input.action === 'string' ? input.action : 'save';
+      if (action === 'ruminate_run') {
+        if (!ruminator) return { ok: false, error: 'ruminator is unavailable' };
+        const summary = await ruminator.run({ reason: 'manual' });
+        return { ok: true, action, summary, ruminate: ruminator.getStatus(), state: this.state() };
+      }
+      if (action === 'ruminate_cancel') {
+        if (!ruminator) return { ok: false, error: 'ruminator is unavailable' };
+        const res = ruminator.cancel();
+        return { ok: true, action, ...res, ruminate: ruminator.getStatus() };
+      }
+      if (action === 'split_dedup') {
+        if (!ruminator || typeof ruminator.splitAndDedup !== 'function') {
+          return { ok: false, error: 'ruminator split_dedup is unavailable' };
+        }
+        const summary = ruminator.splitAndDedup();
+        return { ok: true, action, summary, state: this.state() };
+      }
+      if (!memoryManager) return { ok: false, error: 'memory engine is unavailable' };
       try {
         if (action === 'reindex') {
           const result = await memoryManager.reindex({ syncSessions: true });
@@ -363,6 +418,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             return { ok: false, error: "content is required for 'add'" };
           }
           result = store.add(target, content);
+          if (meta && typeof meta.setExpiry === 'function' && (input.ttl_days !== undefined || input.valid_to !== undefined)) {
+            const rec = meta.setExpiry(target, content.trim(), { ttl_days: input.ttl_days, valid_to: input.valid_to });
+            memoryManager?.provider?.db?.updateFactExpiry?.(target, content.trim(), { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
+          }
         } else if (action === 'patch') {
           if (typeof content !== 'string' || !content.trim()) {
             return { ok: false, error: "content is required for 'patch'" };
@@ -371,6 +430,20 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             return { ok: false, error: "old_text is required for 'patch'" };
           }
           result = store.patch(target, oldText, content);
+          if (meta && typeof meta.setExpiry === 'function' && (input.ttl_days !== undefined || input.valid_to !== undefined)) {
+            const updatedEntry = result?.entry ?? content.trim();
+            const rec = meta.setExpiry(target, updatedEntry, { ttl_days: input.ttl_days, valid_to: input.valid_to });
+            memoryManager?.provider?.db?.updateFactExpiry?.(target, updatedEntry, { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
+          }
+        } else if (action === 'set_expiry') {
+          if (!meta || typeof meta.setExpiry !== 'function') {
+            return { ok: false, error: 'metadata store is unavailable' };
+          }
+          const entry = typeof input.entry === 'string' && input.entry.trim() ? input.entry : oldText;
+          if (!entry || !entry.trim()) return { ok: false, error: "entry is required for 'set_expiry'" };
+          const rec = meta.setExpiry(target, entry, { ttl_days: input.ttl_days, valid_to: input.valid_to });
+          memoryManager?.provider?.db?.updateFactExpiry?.(target, entry, { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
+          result = { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to };
         } else if (action === 'remove') {
           if (typeof oldText !== 'string' || !oldText.trim()) {
             return { ok: false, error: "old_text is required for 'remove'" };
@@ -460,6 +533,312 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           return { ok: false, error: err.message, ...err.detail, state: this.state() };
         }
         return { ok: false, error: err?.message ?? String(err), state: this.state() };
+      }
+    },
+
+    skills() {
+      if (!library) return { ok: false, error: 'skills are disabled' };
+      try {
+        const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+        const extraRoots = [path.join(dshHome, 'skills'), path.join(os.homedir(), '.agents', 'skills')].filter(
+          (r) => path.resolve(r) !== path.resolve(library.dir) && fs.existsSync(r),
+        );
+        const caseInsensitive = process.platform === 'win32';
+        const extraRootEntries = extraRoots.map((r) => {
+          let names = [];
+          try {
+            names = fs
+              .readdirSync(r, { withFileTypes: true })
+              .filter((d) => d.isDirectory() && fs.existsSync(path.join(r, d.name, 'SKILL.md')))
+              .map((d) => (caseInsensitive ? d.name.toLowerCase() : d.name));
+          } catch {
+            names = [];
+          }
+          return { root: r, names: new Set(names) };
+        });
+        const shadowsFor = (name) => {
+          const key = caseInsensitive ? String(name).toLowerCase() : String(name);
+          return extraRootEntries.filter((entry) => entry.names.has(key)).map((entry) => entry.root);
+        };
+        const inspectSkillFile = (filePath, skillName) => {
+          try {
+            const raw = filePath && fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+            return {
+              audit: auditSkillText(raw),
+              meta_chars: measureSkillMetadataBudget(raw, skillName).chars,
+            };
+          } catch {
+            return { audit: { level: 'clean', findings: [] }, meta_chars: String(skillName || '').length };
+          }
+        };
+
+        const descriptions = new Map((library.list() ?? []).map((skill) => [skill.name, skill.description ?? '']));
+        const active = (library.activity() ?? []).map((skill) => {
+          const inspected = inspectSkillFile(skill.path, skill.name);
+          return {
+            name: skill.name,
+            description: descriptions.get(skill.name) ?? '',
+            state: skill.state,
+            disabled: false,
+            pinned: skill.pinned === true,
+            use_count: skill.use_count ?? 0,
+            patch_count: skill.patch_count ?? 0,
+            last_activity: skill.lastActivity,
+            path: skill.path,
+            source_dir: library.dir,
+            shadows: shadowsFor(skill.name),
+            audit: inspected.audit,
+            meta_chars: inspected.meta_chars,
+          };
+        });
+        const disabled = (typeof library.listDisabled === 'function' ? library.listDisabled() : []).map((skill) => {
+          const inspected = inspectSkillFile(skill.path, skill.name);
+          return {
+            name: skill.name,
+            description: skill.description ?? '',
+            state: 'disabled',
+            disabled: true,
+            pinned: false,
+            use_count: skill.use_count ?? 0,
+            patch_count: skill.patch_count ?? 0,
+            last_activity: skill.lastActivity,
+            path: skill.path,
+            source_dir: path.join(library.dir, '.disabled'),
+            shadows: [],
+            audit: inspected.audit,
+            meta_chars: inspected.meta_chars,
+          };
+        });
+        const skills = [...active, ...disabled];
+        const enabledSkills = active.filter((s) => s.state !== 'archived');
+        const metadata_budget = {
+          used: enabledSkills.reduce((sum, s) => sum + (Number(s.meta_chars) || 0), 0),
+          limit: 4000,
+          enabled_count: enabledSkills.length,
+        };
+        return { ok: true, dir: library.dir, count: skills.length, metadata_budget, skills };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    skillAction(body) {
+      if (!library) return { ok: false, error: 'skills are disabled' };
+      const input = body && typeof body === 'object' ? body : {};
+      const name = typeof input.name === 'string' ? input.name : '';
+      try {
+        if (input.action === 'read') {
+          const skill = library.read(name);
+          if (!skill) return { ok: false, error: `skill ${name} not found` };
+          const history = typeof library.listHistory === 'function' ? library.listHistory(name) : [];
+          return { ok: true, name: skill.name, text: skill.text, path: skill.path, history };
+        }
+        if (input.action === 'pin' || input.action === 'unpin') {
+          const result = library.pin(name, input.action === 'pin');
+          return result?.success === false
+            ? { ok: false, error: result.error ?? 'pin failed' }
+            : { ok: true, name, pinned: result?.pinned === true };
+        }
+        if (input.action === 'disable' || input.action === 'enable') {
+          const fn = input.action === 'disable' ? library.disable : library.enable;
+          const result = typeof fn === 'function' ? fn(name) : { success: false, error: 'not supported' };
+          return result?.success === false
+            ? { ok: false, error: result.error ?? `${input.action} failed` }
+            : { ok: true, name, disabled: result?.disabled === true };
+        }
+        if (input.action === 'save') {
+          const result = typeof library.saveRaw === 'function' ? library.saveRaw(name, input.text) : { success: false, error: 'not supported' };
+          return result?.success === false
+            ? { ok: false, error: result.error ?? 'save failed' }
+            : { ok: true, name, text: result.text, history: result.history ?? [] };
+        }
+        if (input.action === 'restore') {
+          const result =
+            typeof library.restoreHistory === 'function'
+              ? library.restoreHistory(name, input.history_id)
+              : { success: false, error: 'not supported' };
+          return result?.success === false
+            ? { ok: false, error: result.error ?? 'restore failed' }
+            : { ok: true, name, text: result.text, history: result.history ?? [] };
+        }
+        if (input.action === 'delete') {
+          const result = library.remove({ name, absorbedInto: input.absorbed_into });
+          return result?.success === false
+            ? { ok: false, error: result.error ?? 'delete failed' }
+            : { ok: true, name, absorbed_into: result?.absorbed_into };
+        }
+        return {
+          ok: false,
+          error: `Unknown action '${String(input.action)}'. Use: read, pin, unpin, disable, enable, save, restore, delete`,
+        };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    settingsGet() {
+      if (!settings) return { ok: false, error: 'settings store is unavailable' };
+      return {
+        ok: true,
+        settings: settings.get(),
+        defaults: settings.defaults,
+        engine: memoryManager?.getEngineConfig?.() ?? null,
+      };
+    },
+
+    settingsSave(body) {
+      if (!settings) return { ok: false, error: 'settings store is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      try {
+        const next = input.action === 'reset' ? settings.reset() : settings.save(input.settings ?? input);
+        let engine = memoryManager?.getEngineConfig?.() ?? null;
+        if (input.engine && typeof memoryManager?.updateEngineConfig === 'function') {
+          engine = memoryManager.updateEngineConfig(input.engine);
+        }
+        return { ok: true, settings: next, engine, state: this.state() };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    gatewayGet() {
+      if (!gateway) return { ok: false, error: 'gateway is unavailable' };
+      return { ok: true, gateway: gateway.getStatus() };
+    },
+
+    async gatewayAction(body) {
+      if (!gateway) return { ok: false, error: 'gateway is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const action = typeof input.action === 'string' ? input.action : 'save_config';
+      try {
+        if (action === 'save_config') {
+          gateway.saveConfig(input.config ?? input);
+          return { ok: true, action, gateway: gateway.getStatus() };
+        }
+        if (action === 'start_qr') {
+          const pid = typeof input.platform === 'string' && input.platform.trim() ? input.platform.trim() : 'weixin';
+          return { ok: true, action, platform: pid, gateway: await gateway.startQrLogin(pid) };
+        }
+        if (action === 'reconnect') {
+          return { ok: true, action, gateway: await gateway.reconnect() };
+        }
+        if (action === 'disconnect') {
+          return { ok: true, action, gateway: await gateway.disconnect() };
+        }
+        if (action === 'logout') {
+          return { ok: true, action, gateway: await gateway.logout() };
+        }
+        if (action === 'reset_session') {
+          await gateway.resetSession(typeof input.chatId === 'string' ? input.chatId : undefined);
+          return { ok: true, action, gateway: gateway.getStatus() };
+        }
+        if (action === 'create_window') {
+          const win = await gateway.createWindow({
+            chatId: typeof input.chatId === 'string' ? input.chatId : '',
+            platform: typeof input.platform === 'string' ? input.platform : 'weixin',
+            title: typeof input.title === 'string' ? input.title : '',
+          });
+          return { ok: true, action, window: win, gateway: gateway.getStatus() };
+        }
+        if (action === 'switch_window') {
+          const res = await gateway.switchWindow(typeof input.sessionId === 'string' ? input.sessionId : '');
+          return res.ok ? { ok: true, action, gateway: gateway.getStatus() } : { ok: false, error: res.error };
+        }
+        if (action === 'rename_window') {
+          const res = gateway.renameWindow(typeof input.sessionId === 'string' ? input.sessionId : '', input.title);
+          return res.ok ? { ok: true, action, gateway: gateway.getStatus() } : { ok: false, error: res.error };
+        }
+        if (action === 'archive_window') {
+          const res = await gateway.archiveWindow(typeof input.sessionId === 'string' ? input.sessionId : '', input.archived !== false);
+          return res.ok ? { ok: true, action, gateway: gateway.getStatus() } : { ok: false, error: res.error };
+        }
+        if (action === 'delete_window') {
+          const res = await gateway.deleteWindow(typeof input.sessionId === 'string' ? input.sessionId : '');
+          return res.ok ? { ok: true, action, gateway: gateway.getStatus() } : { ok: false, error: res.error };
+        }
+        if (action === 'configure_platform') {
+          const pid = typeof input.platform === 'string' ? input.platform : '';
+          if (!pid) return { ok: false, error: 'platform is required' };
+          return { ok: true, action, gateway: gateway.configurePlatform(pid, input.patch ?? input) };
+        }
+        return { ok: false, error: `Unknown gateway action '${action}'` };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    heartbeatGet() {
+      if (!heartbeat) return { ok: false, error: 'heartbeat engine not initialized' };
+      try {
+        const hb = heartbeat.getStatus();
+        const gwSessions = gateway?.getStatus?.()?.sessions;
+        const available_sessions = Array.isArray(gwSessions)
+          ? gwSessions.map((s) => ({
+              id: s.sessionId,
+              title: s.title || s.sessionId.slice(0, 14),
+              platform: s.platform || 'im',
+              active: Boolean(s.active),
+            }))
+          : [];
+        return { ok: true, heartbeat: { ...hb, available_sessions } };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    },
+
+    async heartbeatAction(body) {
+      if (!heartbeat) return { ok: false, error: 'heartbeat engine not initialized' };
+      const input = body && typeof body === 'object' ? body : {};
+      const action = typeof input.action === 'string' ? input.action : '';
+      const withSessions = () => {
+        const hb = heartbeat.getStatus();
+        const gwSessions = gateway?.getStatus?.()?.sessions;
+        const available_sessions = Array.isArray(gwSessions)
+          ? gwSessions.map((s) => ({
+              id: s.sessionId,
+              title: s.title || s.sessionId.slice(0, 14),
+              platform: s.platform || 'im',
+              active: Boolean(s.active),
+            }))
+          : [];
+        return { ...hb, available_sessions };
+      };
+      try {
+        if (action === 'save_config') {
+          heartbeat.saveConfig(input.config ?? input);
+          return { ok: true, action, heartbeat: withSessions() };
+        }
+        if (action === 'poke') {
+          const res = heartbeat.setPoke(typeof input.text === 'string' ? input.text : '');
+          return { ok: true, action, ...res, heartbeat: withSessions() };
+        }
+        if (action === 'toggle_brake') {
+          const res = heartbeat.toggleBrake(typeof input.brake === 'boolean' ? input.brake : undefined);
+          return { ok: true, action, ...res, heartbeat: withSessions() };
+        }
+        if (action === 'set_focus') {
+          const res = heartbeat.setFocus(Number(input.minutes) || 0);
+          return { ok: true, action, ...res, heartbeat: withSessions() };
+        }
+        if (action === 'clear_waiting') {
+          const res = heartbeat.clearWaiting();
+          return { ok: true, action, ...res, heartbeat: withSessions() };
+        }
+        if (action === 'reset_today') {
+          const res = heartbeat.resetToday();
+          return { ok: true, action, ...res, heartbeat: withSessions() };
+        }
+        if (action === 'cancel_expect') {
+          const res = heartbeat.cancelExpect(typeof input.id === 'string' ? input.id : '');
+          return res.ok ? { ok: true, action, heartbeat: withSessions() } : { ok: false, error: res.reason || 'cancel failed' };
+        }
+        if (action === 'tick_now') {
+          const res = await heartbeat.tick();
+          return { ok: true, action, result: res, heartbeat: withSessions() };
+        }
+        return { ok: false, error: `Unknown heartbeat action '${action}'` };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
       }
     },
   };
@@ -649,6 +1028,126 @@ function engineRouteHandler(api, authorize) {
   };
 }
 
+/** 技能路由：GET 列技能，POST 做 read / pin / unpin / delete。 */
+function skillsRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.skills());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, api.skillAction(body));
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
+/** 热配置路由：GET 读取当前设置，POST 保存或恢复默认。 */
+function settingsRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.settingsGet());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, api.settingsSave(body));
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
+/** 网关路由：GET 读取微信网关状态与配置，POST 执行扫码/重连/断开/保存配置。 */
+function gatewayRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.gatewayGet());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, await api.gatewayAction(body));
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
+/** 心跳路由：GET 读取心跳门禁/期待点/14天历史（全脱敏），POST 执行配置/敲一次/刹车/解锁/取消。 */
+function heartbeatRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method === 'GET') {
+        writeJson(res, 200, api.heartbeatGet());
+        return;
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method GET or POST only' });
+        return;
+      }
+      if (!isJsonContentType(req.headers?.['content-type'])) {
+        writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      writeJson(res, 200, await api.heartbeatAction(body));
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
 /** 组装路由（形状同 webServer.register 契约：{kind:'exact', path, handler}）。 */
 export function buildRoutes(api, options = {}) {
   const { authorize } = options;
@@ -672,6 +1171,10 @@ export function buildRoutes(api, options = {}) {
     { kind: 'exact', path: ROUTES.graph, handler: handler(api, (a) => a.graph(), 'GET', authorize) },
     { kind: 'exact', path: ROUTES.soul, handler: soulRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.engine, handler: engineRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.skills, handler: skillsRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.settings, handler: settingsRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.gateway, handler: gatewayRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.heartbeat, handler: heartbeatRouteHandler(api, authorize) },
   ];
 }
 
@@ -683,9 +1186,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');

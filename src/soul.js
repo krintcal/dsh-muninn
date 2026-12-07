@@ -50,6 +50,76 @@ function atomicWrite(filePath, content) {
   fs.renameSync(tmp, filePath);
 }
 
+function extractSegments(text) {
+  return String(text ?? '')
+    .split(/\r?\n+/)
+    .map((line) => line.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').replace(/\*\*/g, '').trim())
+    .filter((line) => line.length >= 4);
+}
+
+function clipPoint(text, max = 64) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+export function buildEvolutionTimeline(historyNewestFirst, currentContent = '', updatedAt = null) {
+  const chrono = Array.isArray(historyNewestFirst) ? [...historyNewestFirst].reverse() : [];
+  const trimmedCurrent = String(currentContent ?? '').trim();
+  if (trimmedCurrent && (chrono.length === 0 || chrono[chrono.length - 1].content !== trimmedCurrent)) {
+    chrono.push({
+      id: 'current',
+      saved_at: updatedAt || new Date().toISOString(),
+      note: chrono.length === 0 ? 'initial' : 'current',
+      chars: trimmedCurrent.length,
+      content: trimmedCurrent,
+    });
+  }
+  return chrono.map((item, idx) => {
+    const segs = extractSegments(item.content);
+    const prev = idx > 0 ? chrono[idx - 1] : null;
+    const prevSegs = prev ? extractSegments(prev.content) : [];
+    const prevSet = new Set(prevSegs);
+    const curSet = new Set(segs);
+    const added = prev ? segs.filter((s) => !prevSet.has(s)) : segs.slice(0, 3);
+    const removed = prev ? prevSegs.filter((s) => !curSet.has(s)) : [];
+    const deltaChars = prev ? (item.chars || item.content.length) - (prev.chars || prev.content.length) : item.chars || item.content.length;
+    const note = String(item.note || 'save');
+    let stageLabel = '自我重塑';
+    if (idx === 0) stageLabel = note.startsWith('import:') ? '初始导入' : '初始塑造';
+    else if (note.startsWith('restore:')) stageLabel = '版本回滚';
+    else if (note.startsWith('import:')) stageLabel = '外部导入';
+
+    let growthSummary = '';
+    if (idx === 0) {
+      growthSummary = `确立初始人格基准（${item.chars || item.content.length} 字）`;
+    } else if (note.startsWith('restore:')) {
+      growthSummary = `回滚至历史版本（${deltaChars >= 0 ? `+${deltaChars}` : deltaChars} 字）`;
+    } else if (added.length > 0 && removed.length > 0) {
+      growthSummary = `新增 ${added.length} 项要点，调整 ${removed.length} 处原有表述`;
+    } else if (added.length > 0) {
+      growthSummary = `新增 ${added.length} 项成长要点（+${Math.max(0, deltaChars)} 字）`;
+    } else if (removed.length > 0) {
+      growthSummary = `精简 ${removed.length} 处旧表述（${deltaChars} 字）`;
+    } else {
+      growthSummary = '细节措辞微调';
+    }
+
+    return {
+      id: item.id,
+      version: `v${idx + 1}`,
+      saved_at: item.saved_at,
+      note,
+      stage_label: stageLabel,
+      chars: item.chars || item.content.length,
+      delta_chars: deltaChars,
+      added_points: added.slice(0, 3).map((s) => clipPoint(s, 68)),
+      removed_points: removed.slice(0, 2).map((s) => clipPoint(s, 68)),
+      growth_summary: growthSummary,
+      is_current: idx === chrono.length - 1,
+    };
+  });
+}
+
 export function createSoulStore(dir) {
   if (!dir) throw new Error('createSoulStore requires a dir');
   const soulPath = path.join(dir, SOUL_FILE);
@@ -132,6 +202,7 @@ export function createSoulStore(dir) {
     get() {
       const content = readContent();
       const st = readState();
+      const history = listHistory();
       const hermesPath = path.join(os.homedir(), '.hermes', 'SOUL.md');
       return {
         content,
@@ -139,19 +210,20 @@ export function createSoulStore(dir) {
         chars: content.length,
         limit: MAX_SOUL_CHARS,
         updated_at: st.updated_at,
-        history: listHistory(),
+        history,
+        evolution: buildEvolutionTimeline(history, content, st.updated_at),
         presets: SOUL_PRESETS,
         hermes_available: fs.existsSync(hermesPath),
       };
     },
 
-    /** 供系统提示词实时读取：未启用或空内容返回空串，保证逐字节稳定。 */
+    /** 供系统提示词实时读取：未启用或空内容返回空串，并附带防回声边界标记。 */
     renderPrompt() {
       const st = readState();
       if (!st.enabled) return '';
       const content = readContent().trim();
       if (!content) return '';
-      return `# SOUL (Persona & Principles)\n${content}`;
+      return `<!-- dsh-muninn:soul:start -->\n# SOUL (Persona & Principles)\n${content}\n<!-- dsh-muninn:soul:end -->`;
     },
 
     save(content, { enabled, note = 'save' } = {}) {

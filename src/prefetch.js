@@ -29,6 +29,8 @@ export function createPrefetcher({
   db,
   vectorStore,
   graphRag,
+  workspace = '',
+  getWorkspace,
   maxChars = 1200,
   maxFacts = 5,
   maxSessions = 2,
@@ -66,12 +68,28 @@ export function createPrefetcher({
     if (!query) return { text: '', items: [], count: 0, skipped: true };
     lastTopic = String(userText).trim().slice(0, 80);
 
+    const activeWorkspace = String(typeof getWorkspace === 'function' ? getWorkspace() : workspace || '').trim().toLowerCase();
+    const now = Date.now();
+    const isExpiredFact = (f) => {
+      if (!f || f.pinned) return false;
+      const vt = Number(f.valid_to) || 0;
+      return vt > 0 && vt <= now;
+    };
+    const workspaceFactor = (f) => {
+      if (!activeWorkspace || !f) return 1.0;
+      const track = f.track || f.target;
+      if (track !== 'key' && track !== 'project') return 1.0;
+      const ws = String(f.workspace || '').trim().toLowerCase();
+      if (!ws) return 1.0;
+      return ws === activeWorkspace ? 1.35 : 0.65;
+    };
+
     // 路 1 + 路 2：FTS5 BM25 + Float32 向量 RRF 混合检索
     let primaryFacts = [];
     try {
       primaryFacts = vectorStore && typeof vectorStore.hybridSearch === 'function'
         ? await vectorStore.hybridSearch(query, { limit: maxFacts * 2 })
-        : db.searchFactsFts(query, { limit: maxFacts * 2 });
+        : db.searchFactsFts(query, { limit: maxFacts * 2, includeExpired: false, workspace: activeWorkspace });
     } catch {
       primaryFacts = [];
     }
@@ -86,16 +104,18 @@ export function createPrefetcher({
       }
     }
 
-    // 三路统一 RRF 融合
+    // 三路统一 RRF 融合（过滤已过期临时记忆 + 工作区作用域加权）
     const rrfMap = new Map();
     const itemMap = new Map();
     primaryFacts.forEach((f, idx) => {
+      if (isExpiredFact(f)) return;
       if ((f.score ?? 1) < minFactScore) return;
-      rrfMap.set(f.id, (rrfMap.get(f.id) || 0) + 1 / (rrfK + idx + 1));
+      rrfMap.set(f.id, (rrfMap.get(f.id) || 0) + (1 / (rrfK + idx + 1)) * workspaceFactor(f));
       itemMap.set(f.id, f);
     });
     graphFacts.forEach((f, idx) => {
-      rrfMap.set(f.id, (rrfMap.get(f.id) || 0) + 0.85 / (rrfK + idx + 1));
+      if (isExpiredFact(f)) return;
+      rrfMap.set(f.id, (rrfMap.get(f.id) || 0) + (0.85 / (rrfK + idx + 1)) * workspaceFactor(f));
       if (!itemMap.has(f.id)) itemMap.set(f.id, f);
     });
 

@@ -49,7 +49,7 @@ function parametersFor(targets, { searchEnabled = true } = {}) {
     'add',
     'patch',
     'remove',
-    ...(searchEnabled ? ['search', 'search_sessions', 'reflect'] : []),
+    ...(searchEnabled ? ['search', 'search_sessions', 'reflect', 'graph_search', 'graph_expand'] : []),
     'suggest',
     'stage',
     'list_pending',
@@ -136,11 +136,33 @@ function parametersFor(targets, { searchEnabled = true } = {}) {
         type: 'string',
         description: "For action 'reflect': optional topic keyword to focus cognitive synthesis on.",
       },
+      entity_id: {
+        type: 'string',
+        description: "For action 'graph_expand': entity id (e.g. 'ent:...') or exact entity name to expand.",
+      },
+      depth: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 2,
+        description: "For action 'graph_expand': hop depth (1 or 2, default 1).",
+      },
       enqueue_suggestions: {
         type: 'boolean',
         description: "For action 'reflect': if true, enqueue synthesized insights into the user approval suggestions queue.",
       },
       new_text: { type: 'string', description: "Alias of 'content'." },
+      ttl_days: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 3650,
+        description:
+          "Optional TTL in days for temporary facts (e.g. 7 for a one-week task or outage). Pass 0 for permanent. Omit for default permanent.",
+      },
+      valid_to: {
+        type: 'string',
+        description:
+          "Optional expiration date (YYYY-MM-DD) for temporary facts. Overrides ttl_days; pass 'permanent' to clear expiry.",
+      },
       op: {
         type: 'string',
         enum: ['patch', 'remove', 'replace'],
@@ -248,6 +270,8 @@ export function toolDefinition({
   pending: sharedPending,
   suggestions,
   meta,
+  db,
+  graphRag,
   memoryManager,
   approval,
   getAgent,
@@ -465,7 +489,14 @@ export function toolDefinition({
     if (action === 'add') {
       const target = input.target;
       checkTarget(store, target);
-      return store.add(target, textOf(input));
+      const rawContent = textOf(input);
+      const res = store.add(target, rawContent);
+      if (meta && typeof meta.setExpiry === 'function' && (input.ttl_days !== undefined || input.valid_to !== undefined)) {
+        const entryText = String(rawContent ?? '').trim();
+        const rec = meta.setExpiry(target, entryText, { ttl_days: input.ttl_days, valid_to: input.valid_to });
+        db?.updateFactExpiry?.(target, entryText, { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
+      }
+      return res;
     }
     if (action === 'patch' || action === 'remove') {
       const target = input.target;
@@ -491,7 +522,13 @@ export function toolDefinition({
             { success: false, target },
           );
         }
-        return store.patch(target, oldText, content);
+        const res = store.patch(target, oldText, content);
+        if (meta && typeof meta.setExpiry === 'function' && (input.ttl_days !== undefined || input.valid_to !== undefined)) {
+          const entryText = res?.entry ?? String(content ?? '').trim();
+          const rec = meta.setExpiry(target, entryText, { ttl_days: input.ttl_days, valid_to: input.valid_to });
+          db?.updateFactExpiry?.(target, entryText, { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
+        }
+        return res;
       }
       return store.remove(target, oldText);
     }
@@ -699,6 +736,37 @@ export function toolDefinition({
         const action = input.action;
         if (action === 'search') return searchAction(input);
         if (action === 'search_sessions') return searchSessionsAction(input, exec);
+        if (action === 'graph_search') {
+          if (!searchEnabled) return { success: false, error: "action 'graph_search' is disabled in this profile" };
+          const gr = graphRag ?? memoryManager?.provider?.graphRag;
+          if (!gr || typeof gr.searchEntities !== 'function') {
+            return { success: false, error: 'entity graph engine is unavailable' };
+          }
+          const entities = gr.searchEntities(typeof input.query === 'string' ? input.query : '', {
+            limit: input.limit ?? 10,
+          });
+          return {
+            success: true,
+            query: typeof input.query === 'string' ? input.query.trim() : '',
+            count: entities.length,
+            entities,
+            note: entities.length
+              ? "Pass entity_id (or name) with action='graph_expand' to inspect linked facts and neighbors."
+              : 'No matching entity found in the knowledge graph.',
+          };
+        }
+        if (action === 'graph_expand') {
+          if (!searchEnabled) return { success: false, error: "action 'graph_expand' is disabled in this profile" };
+          const gr = graphRag ?? memoryManager?.provider?.graphRag;
+          if (!gr || typeof gr.expandEntity !== 'function') {
+            return { success: false, error: 'entity graph engine is unavailable' };
+          }
+          const key = typeof input.entity_id === 'string' && input.entity_id.trim() ? input.entity_id.trim() : String(input.query ?? '').trim();
+          if (!key) return { success: false, error: "action 'graph_expand' requires entity_id (or entity name in query)." };
+          const expanded = gr.expandEntity(key, { depth: input.depth ?? 1, limit: input.limit ?? 12 });
+          if (!expanded) return { success: false, error: `Entity '${key}' not found in knowledge graph.` };
+          return { success: true, ...expanded };
+        }
         if (action === 'reflect') {
           if (!memoryManager || typeof memoryManager.reflect !== 'function') {
             return { success: false, error: 'reflect engine is unavailable' };

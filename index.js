@@ -40,12 +40,18 @@ import { registerWebPanel } from './src/web.js';
 import { createWriteLog } from './src/write-log.js';
 import { openMemoryDb } from './src/db.js';
 import { createEngineConfigStore } from './src/engine-config.js';
+import { createSettingsStore } from './src/settings.js';
 import { createLocalHrrEmbedder, LOCAL_HRR_MODEL } from './src/local-embedder.js';
 import { createVectorStore } from './src/vector-store.js';
 import { createGraphRag } from './src/graph-rag.js';
 import { createPrefetcher } from './src/prefetch.js';
 import { createExtractor } from './src/extractor.js';
 import { createReflector } from './src/reflect.js';
+import { createRuminator } from './src/ruminate.js';
+import { createGatewayBridge } from './src/gateway/bridge.js';
+import { createHeartbeatEngine } from './src/heartbeat/wake.js';
+import { heartbeatToolDefinition } from './src/heartbeat/tool.js';
+import { registerTopbarRestart } from './src/restart/index.js';
 import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
 export const name = 'memory-notes';
@@ -125,14 +131,64 @@ export function apply(ctx, config = {}) {
   if (resolved.profileScoped) migrateLegacyMemories(resolved.dir);
 
   const cwd = resolveCwd(config, ctx);
+  let liveStore = null;
+  let liveToolConfig = null;
+  const settingsStore = createSettingsStore(
+    resolved.dir,
+    {
+      memoryCharLimit: config.memoryCharLimit ?? 3200,
+      userCharLimit: config.userCharLimit ?? 2000,
+      keyCharLimit: config.keyCharLimit ?? 2200,
+      entryCharLimit: config.entryCharLimit ?? 650,
+      budgetGatePercent: config.budgetGatePercent ?? 85,
+      approvalMode: config.approvalMode ?? 'ask',
+      autoPrefetch: config.autoPrefetch !== false,
+      autoExtract: config.autoExtract !== false,
+      prefetchMaxFacts: config.prefetchMaxFacts ?? 5,
+      prefetchMaxSessions: config.prefetchMaxSessions ?? 2,
+      prefetchMaxChars: config.prefetchMaxChars ?? 1200,
+      decayHalfLifeDays: config.searchDecayHalfLifeDays ?? 30,
+      skillsEnabled: config.skillsEnabled !== false,
+      strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
+      curatorEnabled: config.curatorEnabled !== false,
+      curatorPaused: config.curatorPaused === true,
+      curatorIntervalHours: config.curatorIntervalHours ?? 168,
+      curatorStaleAfterDays: config.curatorStaleAfterDays ?? 14,
+      curatorArchiveAfterDays: config.curatorArchiveAfterDays ?? 30,
+      ruminateEnabled: config.ruminateEnabled !== false,
+      ruminateIntervalHours: config.ruminateIntervalHours ?? 24,
+      expiredPolicy: config.expiredPolicy ?? 'auto-archive',
+      ruminateAutoReflect: config.ruminateAutoReflect !== false,
+      soulEnabled: config.soulEnabled !== false,
+      soulSkipSubagent: config.soulSkipSubagent !== false,
+    },
+    {
+      onChange: (next) => {
+        if (liveStore) {
+          if (liveStore.limits) {
+            liveStore.limits.memory = next.memoryCharLimit;
+            liveStore.limits.user = next.userCharLimit;
+            liveStore.limits.key = next.keyCharLimit;
+          }
+          liveStore.entryCharLimit = next.entryCharLimit;
+          liveStore.budgetGatePercent = next.budgetGatePercent;
+        }
+        if (liveToolConfig) {
+          liveToolConfig.approvalMode = next.approvalMode;
+          liveToolConfig.searchDecayHalfLifeDays = next.decayHalfLifeDays;
+        }
+      },
+    },
+  );
+  const eff = settingsStore.get();
   const tracks = createTracks({
     dir: resolved.dir,
     cwd,
     layered: config.layeredTargets !== false,
     limits: {
-      memoryCharLimit: config.memoryCharLimit ?? 3200,
-      userCharLimit: config.userCharLimit ?? 2000,
-      keyCharLimit: config.keyCharLimit ?? 2200,
+      memoryCharLimit: eff.memoryCharLimit,
+      userCharLimit: eff.userCharLimit,
+      keyCharLimit: eff.keyCharLimit,
       projectLogCharLimit: config.projectLogCharLimit ?? 8000,
       dailyLogCharLimit: config.dailyLogCharLimit ?? 6000,
     },
@@ -152,44 +208,62 @@ export function apply(ctx, config = {}) {
   }
   let vectorStore = null;
   let scheduler;
+  let ruminator = null;
+  const workspaceKey = cwd ? path.resolve(cwd) : '';
   const store = new MemoryStore({
     dir: resolved.dir,
     ...tracks.limits,
     files: tracks.files,
     targets: tracks.targets,
     threatScan: config.threatScan !== false,
-    entryCharLimit: config.entryCharLimit ?? 650,
+    entryCharLimit: eff.entryCharLimit,
     logEntryCharLimit: config.logEntryCharLimit ?? 650,
     addSimilarityLimit: config.addSimilarityLimit ?? 0.75,
-    budgetGatePercent: config.budgetGatePercent ?? 85,
+    budgetGatePercent: eff.budgetGatePercent,
     cwd,
     docDedupMode: config.docDedupMode ?? 'warn',
     onWrite: (record) => {
       writeLog.append(record);
       try {
         if (record?.action === 'add' && record.after) {
-          meta.recordAdd(record.target, record.after, { source: record.source });
+          const m = meta.recordAdd(record.target, record.after, { source: record.source });
           if (memDb) {
-            const fid = memDb.upsertFact({ track: record.target, content: record.after, source: record.source || 'user' });
+            const fid = memDb.upsertFact({
+              track: record.target,
+              content: record.after,
+              source: record.source || 'user',
+              ttl_kind: m?.ttl_kind,
+              valid_to: m?.valid_to,
+              workspace: record.target === 'key' || record.target === 'project' ? workspaceKey : '',
+            });
             if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
           }
         } else if ((record?.action === 'patch' || record?.action === 'replace') && record.before && record.after) {
-          meta.recordPatch(record.target, record.before, record.after, { source: record.source });
+          const m = meta.recordPatch(record.target, record.before, record.after, { source: record.source });
           if (memDb) {
             memDb.removeFact(record.target, record.before);
-            const fid = memDb.upsertFact({ track: record.target, content: record.after, source: record.source || 'user' });
+            const fid = memDb.upsertFact({
+              track: record.target,
+              content: record.after,
+              source: record.source || 'user',
+              ttl_kind: m?.ttl_kind,
+              valid_to: m?.valid_to,
+              workspace: record.target === 'key' || record.target === 'project' ? workspaceKey : '',
+            });
             if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
           }
         } else if (record?.action === 'remove' && record.before) {
           meta.recordRemove(record.target, record.before);
           if (memDb) memDb.removeFact(record.target, record.before);
         }
+        ruminator?.touchActivity?.();
       } catch {
         /* 旁路元数据/SQLite 写失败不阻塞主流程 */
       }
       scheduler?.clearFlush?.();
     },
   });
+  liveStore = store;
   if (cwd) void primeBranch(cwd);
 
   const pendingDir = config.pendingDir ?? path.join(store.dir, 'pending');
@@ -270,6 +344,7 @@ export function apply(ctx, config = {}) {
         db: memDb,
         vectorStore,
         graphRag,
+        workspace: workspaceKey,
         maxChars: config.prefetchMaxChars ?? 1200,
         maxFacts: config.prefetchMaxFacts ?? 5,
         maxSessions: config.prefetchMaxSessions ?? 2,
@@ -287,6 +362,105 @@ export function apply(ctx, config = {}) {
     engineConfig,
     suggestions,
   });
+  ruminator = createRuminator({
+    store,
+    meta,
+    db: memDb,
+    pending,
+    reflector,
+    settingsStore,
+    soul,
+    stateDir: store.dir,
+  });
+  if (config.ruminateTimer !== false) {
+    ruminator.startTimer();
+    if (typeof ctx.effect === 'function') ctx.effect(() => () => ruminator.stopTimer());
+  }
+
+  let heartbeat = null;
+  const gateway = createGatewayBridge({
+    ctx,
+    stateDir: store.dir,
+    cwd,
+    store,
+    meta,
+    db: memDb,
+    ruminator,
+    onUserMessage: () => {
+      heartbeat?.onUserMessage?.({ source: 'gateway', role: 'user' });
+    },
+  });
+  gateway.startIfEnabled();
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => void gateway.dispose());
+
+  // 0.25.0：迁移自 hermes-heartbeat 的零依赖心跳引擎（原生兼容 heart/ 目录契约）
+  const legacyHeartDir = path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'memories', 'heart');
+  const resolvedHeartDir =
+    resolved.profileScoped &&
+    !fs.existsSync(path.join(store.dir, 'heart')) &&
+    fs.existsSync(legacyHeartDir)
+      ? legacyHeartDir
+      : path.join(store.dir, 'heart');
+
+  async function injectHeartbeatToSession({ sessionKey, prompt, requestId }) {
+    try {
+      const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents;
+      if (!agents) return { accepted: false, reason: 'agents_unavailable' };
+      let agent = typeof agents.get === 'function' ? agents.get(sessionKey) : null;
+      if (!agent && typeof agents.resume === 'function') {
+        try {
+          const resumed = await agents.resume({ resumeSessionId: sessionKey });
+          agent = resumed?.agent || null;
+        } catch {
+          agent = null;
+        }
+      }
+      if (!agent) return { accepted: false, reason: 'session_unavailable' };
+      if (typeof agent.followup === 'function') {
+        await agent.followup({
+          id: requestId,
+          role: 'user',
+          content: [{ type: 'text', text: prompt }],
+          source: 'heartbeat',
+        });
+        return { accepted: true, deliveryStatus: 'pending' };
+      }
+      if (typeof agent.prompt === 'function') {
+        await agent.prompt(prompt);
+        return { accepted: true, deliveryStatus: 'pending' };
+      }
+      return { accepted: false, reason: 'agent_no_followup' };
+    } catch {
+      return { accepted: false, reason: 'inject_exception' };
+    }
+  }
+
+  heartbeat = createHeartbeatEngine({
+    dir: store.dir,
+    heartDir: resolvedHeartDir,
+    inject: injectHeartbeatToSession,
+  });
+  if (config.heartbeatTimer !== false) {
+    heartbeat.start();
+    if (typeof ctx.effect === 'function') ctx.effect(() => () => heartbeat.stop());
+  }
+
+  // 监听 DSH 会话中的真人消息，自动解除 waiting_reply 锁（排除 heartbeat/system/bot/internal）
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() =>
+      ctx.on('session/event', (_session, event) => {
+        if (event?.type !== 'user/message') return;
+        const d = event?.data || {};
+        heartbeat?.onUserMessage?.({
+          role: d.role || 'user',
+          source: d.source || '',
+          isBot: Boolean(d.isBot || d.bot),
+          isSelf: Boolean(d.isSelf || d.self),
+          isInternal: Boolean(d.isInternal || d.internal),
+        });
+      }),
+    );
+  }
   const memoryManager = createMemoryManager({
     provider: new LocalSqliteProvider({
       db: memDb,
@@ -312,12 +486,14 @@ export function apply(ctx, config = {}) {
     pending,
     suggestions,
     meta,
+    db: memDb,
+    graphRag,
     memoryManager,
     config: {
-      approvalMode: config.approvalMode ?? 'ask',
+      approvalMode: eff.approvalMode,
       searchEnabled: config.searchEnabled !== false,
       searchHistoryDays: config.searchHistoryDays,
-      searchDecayHalfLifeDays: config.searchDecayHalfLifeDays,
+      searchDecayHalfLifeDays: eff.decayHalfLifeDays,
       sessionsDir: config.sessionsDir,
       embedder,
     },
@@ -339,6 +515,7 @@ export function apply(ctx, config = {}) {
       }
     };
   }
+  liveToolConfig = toolDeps.config;
   ctx.tools.register(toolDefinition(toolDeps));
 
   if (scheduler) {
@@ -353,6 +530,17 @@ export function apply(ctx, config = {}) {
     );
   }
 
+  // Phase 3：技能写入（自我进化的「写」半边；读的技能索引仍由 DSH 自带 skills 提供方负责）。
+  // 提前创建以便左侧栏「记忆」面板的「技能」视图复用同一份 SkillLibrary 实例。
+  let library;
+  if (config.skillsEnabled !== false) {
+    library = createSkillLibrary({
+      dir: resolveSkillsDir(config),
+      usageFile: path.join(store.dir, 'skill-usage.json'),
+      strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
+    });
+  }
+
   // 左侧栏「记忆」面板的宿主半边（可选服务 webServer，CLI 宿主没有就自动跳过）。
   if (config.webPanelEnabled !== false) {
     registerWebPanel(ctx, {
@@ -364,6 +552,11 @@ export function apply(ctx, config = {}) {
       meta,
       soul,
       memoryManager,
+      library,
+      settings: settingsStore,
+      ruminator,
+      gateway,
+      heartbeat,
       review: () => {
         if (!scheduler) return { due: false, turns_since: 0, interval: reviewInterval, mode: 'off' };
         const status = reviewStatus(loadReviewState(store.dir), reviewInterval);
@@ -372,14 +565,9 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  // Phase 3：技能写入（自我进化的「写」半边；读的技能索引仍由 DSH 自带 skills 提供方负责）。
-  let library;
-  if (config.skillsEnabled !== false) {
-    library = createSkillLibrary({
-      dir: resolveSkillsDir(config),
-      usageFile: path.join(store.dir, 'skill-usage.json'),
-      strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
-    });
+  // 0.26.0：内置顶栏重启助手（合并优化自 dsh-topbar-restart，零路由冲突）
+  if (config.topbarRestartEnabled !== false) {
+    registerTopbarRestart(ctx);
   }
 
   // Phase 4：curator —— 每轮问一次「到点了吗」，到点才整理（14 天 stale / 30 天归档，
@@ -408,6 +596,7 @@ export function apply(ctx, config = {}) {
       : undefined;
 
   if (library) ctx.tools.register(skillToolDefinition({ library, curator }));
+  if (heartbeat) ctx.tools.register(heartbeatToolDefinition({ heartbeat }));
 
   if (curator && typeof ctx.on === 'function') {
     ctx.effect(() =>
@@ -486,13 +675,14 @@ export function apply(ctx, config = {}) {
   if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(snapshotContext);
   else ctx.systemPrompt.section(snapshotContext);
 
-  // 0.22.0：SOUL.md 人格灵魂注入（order 100 置顶；未启用或内容为空时返回空串，零开销）。
+  // 0.22.0：SOUL.md 人格灵魂注入（order 100 置顶；与 memory:recall 共用统一门禁，未启用/子代理直接返回空串）。
   if (config.soulEnabled !== false) {
     const soulSection = {
       name: 'memory:soul',
       order: config.soulOrder ?? 100,
-      text: () => {
+      text: (session) => {
         try {
+          if (!shouldInjectFor(session, { kind: 'soul', settings: settingsStore.get(), config })) return '';
           return soul.renderPrompt();
         } catch {
           return '';
@@ -532,7 +722,9 @@ export function apply(ctx, config = {}) {
               const prevIdx = sessionLastCpIdx.get(sid) || 0;
               if (prevIdx > 0) sessionLastCpIdx.set(sid, prevIdx - 1);
             }
-            void memoryManager.prefetch(text, { sessionId: sid });
+            if (shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) {
+              void memoryManager.prefetch(text, { sessionId: sid });
+            }
           }
         } else if (type === 'turn/end') {
           const lastUser = [...buf].reverse().find((m) => m.role === 'user')?.content || '';
@@ -572,8 +764,9 @@ export function apply(ctx, config = {}) {
     const recallContext = {
       name: 'memory:recall',
       order: config.recallOrder ?? 9100,
-      text: () => {
+      text: (session) => {
         try {
+          if (!shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) return '';
           return memoryManager.getLastRecall().text || '';
         } catch {
           return '';
@@ -582,4 +775,27 @@ export function apply(ctx, config = {}) {
     };
     if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(recallContext);
   }
+}
+
+/**
+ * 统一系统提示词注入门禁：memory:soul 与 memory:recall 共用同一套开关与子代理过滤规则。
+ */
+export function shouldInjectFor(session, { kind = 'soul', settings = {}, config = {} } = {}) {
+  if (kind === 'soul') {
+    if (config.soulEnabled === false || settings.soulEnabled === false) return false;
+  } else if (kind === 'recall') {
+    if (config.autoPrefetch === false || settings.autoPrefetch === false) return false;
+  }
+  const skipSub = settings.soulSkipSubagent !== false && config.soulSkipSubagent !== false;
+  if (skipSub && session && typeof session === 'object') {
+    if (
+      session.isSubagent === true ||
+      Boolean(session.parentSessionId) ||
+      Boolean(session.parentId) ||
+      session.role === 'subagent'
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

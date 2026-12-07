@@ -834,3 +834,160 @@ test("差分刷新判等", async () => {
 	assert.equal(exportsObject.__test.sameState({ a: 1 }, { a: 1 }), true);
 	assert.equal(exportsObject.__test.sameState({ a: 1 }, { a: 2 }), false);
 });
+
+/* --------------------------- 0.25.0：技能主视图 --------------------------- */
+
+test("顶栏导航包含五一级页签与记忆子视图", async () => {
+	const text = await renderPanel(panelState());
+	assert.match(text, /图谱/);
+	assert.match(text, /条目/);
+	assert.match(text, /SOUL/);
+	assert.match(text, /技能/);
+	assert.match(text, /连接/);
+	assert.match(text, /心跳/);
+	assert.match(text, /设置/);
+});
+
+test("SkillsView 渲染目录总数、截断描述、状态标签与操作按钮", async () => {
+	const bundle = await loadBundle();
+	const exportsObject = bundle.factory(requireStub(fakeReact()));
+	const { SkillsView, clipSkillDesc, formatRelativeTime } = exportsObject.__test;
+
+	const longDesc = "这是一段明显超过六十个字符长度的技能描述文本，用于专门验证前端自动截断功能并在鼠标悬停时通过 title 属性完整展示全部说明内容是否完全正常生效";
+	assert.equal(clipSkillDesc(longDesc, 60).length, 61);
+	assert.equal(formatRelativeTime("2026-12-06T03:00:00Z", Date.parse("2026-12-06T03:05:00Z")), "5 分钟前");
+	assert.equal(formatRelativeTime(""), "暂无活动");
+
+	const tree = SkillsView({
+		initialData: {
+			ok: true,
+			dir: "C:\\Users\\demo\\.agents\\skills",
+			count: 2,
+			skills: [
+				{
+					name: "alpha-skill",
+					description: longDesc,
+					state: "active",
+					pinned: true,
+					use_count: 4,
+					patch_count: 1,
+					last_activity: new Date().toISOString(),
+				},
+				{
+					name: "old-skill",
+					description: "旧技能说明",
+					state: "archived",
+					pinned: false,
+					use_count: 0,
+					patch_count: 0,
+					last_activity: "",
+				},
+			],
+		},
+	});
+	const out = textOf(tree);
+	assert.match(out, /2 个技能 · C:\\Users\\demo\\\.agents\\skills/);
+	assert.match(out, /alpha-skill/);
+	assert.match(out, /固定/);
+	assert.match(out, /取消固定/);
+	assert.match(out, /用了 4 次 · 改过 1 次/);
+	assert.match(out, /old-skill/);
+	assert.match(out, /已归档/);
+	assert.match(out, /⋯/);
+});
+
+test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按钮", async () => {
+	const bundle = await loadBundle();
+	const exportsObject = bundle.factory(requireStub(fakeReact()));
+	const { SettingsView } = exportsObject.__test;
+	const tree = SettingsView({
+		initialSettings: {
+			memoryCharLimit: 4000,
+			userCharLimit: 2400,
+			keyCharLimit: 4000,
+			entryCharLimit: 650,
+			budgetGatePercent: 85,
+			approvalMode: "ask",
+			autoPrefetch: true,
+			autoExtract: true,
+			prefetchMaxFacts: 5,
+			prefetchMaxSessions: 2,
+			prefetchMaxChars: 1200,
+			decayHalfLifeDays: 30,
+			strictReadBeforeWrite: true,
+			curatorEnabled: true,
+			curatorPaused: false,
+			curatorIntervalHours: 168,
+			curatorStaleAfterDays: 14,
+			curatorArchiveAfterDays: 30,
+			soulEnabled: true,
+			soulSkipSubagent: true,
+		},
+	});
+	const out = textOf(tree);
+	assert.match(out, /记忆配额与写入门控/);
+	assert.match(out, /召回与时效衰减/);
+	assert.match(out, /技能与 Curator 自动整理/);
+	assert.match(out, /SOUL 与注入闸门/);
+	assert.doesNotMatch(out, /最近 review/);
+	const findSync = (node) => {
+		if (!node || typeof node !== "object") return null;
+		if (typeof node.type === "function" && node.type.name === "SyncSection") return node;
+		if (Array.isArray(node.children)) {
+			for (const c of node.children) {
+				const hit = findSync(c);
+				if (hit) return hit;
+			}
+		}
+		return null;
+	};
+	const syncEl = findSync(tree);
+	assert.ok(syncEl, "SettingsView 应包含精简版 SyncSection");
+	const syncText = textOf(syncEl.type(syncEl.props));
+	assert.match(syncText, /导出 JSON/);
+	assert.match(syncText, /合并导入/);
+	assert.doesNotMatch(syncText, /导入 Hermes/);
+	assert.doesNotMatch(syncText, /导入 Claude Code/);
+});
+
+test("smartTitle 提取主题与副标题，runBidirectionalTreeLayout 双向水平排布零重叠", async () => {
+	const bundle = await loadBundle();
+	const { smartTitle, runBidirectionalTreeLayout } = bundle.factory(requireStub(fakeReact())).__test;
+
+	const t1 = smartTitle("**称呼**：叫**博士**（更亲昵时「预言家」）");
+	assert.equal(t1.topic, "称呼");
+	assert.match(t1.sub, /^叫博士/);
+
+	const nodes = [
+		{ id: "soul:core", target: "soul", label: "SOUL", entry: "SOUL" },
+		{ id: "m1", target: "memory", label: "m1", entry: "称呼：叫博士" },
+		{ id: "m2", target: "memory", label: "m2", entry: "城市：南宁" },
+		{ id: "u1", target: "user", label: "u1", entry: "偏好简短回复" },
+		...Array.from({ length: 10 }, (_, i) => ({ id: `k${i}`, target: "key", label: `k${i}`, entry: `关键规则 ${i}：详情` })),
+		...Array.from({ length: 12 }, (_, i) => ({ id: `p${i}`, target: "project", label: `p${i}`, entry: `项目日志 ${i}` })),
+	];
+	const layout = runBidirectionalTreeLayout(nodes, [], "", { project: false, daily: false }, {});
+	const soul = layout.simNodes.find((n) => n.isSoul);
+	assert.equal(soul.x, 0);
+	assert.equal(soul.y, 0);
+	// 项目日志默认折叠：可见叶子应只有 2 + 1 + 10 = 13 条
+	assert.equal(layout.visibleLeafCount, 13);
+	assert.deepEqual(layout.collapsedTracks, ["项目日志"]);
+
+	// 左右两侧都有枢纽
+	const hubs = layout.simNodes.filter((n) => n.isHub);
+	assert.ok(hubs.some((h) => h.side === -1), "左侧应有轨道枢纽");
+	assert.ok(hubs.some((h) => h.side === 1), "右侧应有轨道枢纽");
+
+	// 任意两片叶子矩形严格不重叠
+	const leaves = layout.simNodes.filter((n) => !n.isSoul && !n.isHub);
+	for (let i = 0; i < leaves.length; i += 1) {
+		for (let j = i + 1; j < leaves.length; j += 1) {
+			const a = leaves[i];
+			const b = leaves[j];
+			const overlapX = Math.abs(a.x - b.x) < (a.w + b.w) / 2;
+			const overlapY = Math.abs(a.y - b.y) < (a.h + b.h) / 2;
+			assert.equal(overlapX && overlapY, false, `叶子 ${a.id} 与 ${b.id} 不应重叠`);
+		}
+	}
+});

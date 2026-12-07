@@ -10,7 +10,7 @@
  *
  * 用法：node scripts/sync-to-profile.mjs
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +29,23 @@ if (!existsSync(profileDir)) {
 
 let copied = 0;
 let skipped = 0;
+let unlinked = 0;
 
 function copyOne(from, to) {
   try {
+    if (existsSync(to)) {
+      const fromSt = statSync(from);
+      const toSt = statSync(to);
+      // 若源与目标已是同一 inode，跳过；若目标是多硬链接（pnpm store 硬链接），先断链再写，避免污染 .pnpm-store。
+      if (fromSt.ino && toSt.ino && fromSt.ino === toSt.ino && fromSt.dev === toSt.dev) {
+        skipped += 1;
+        return;
+      }
+      if (toSt.nlink > 1) {
+        unlinkSync(to);
+        unlinked += 1;
+      }
+    }
     copyFileSync(from, to);
     copied += 1;
   } catch (error) {
@@ -64,4 +78,4 @@ for (const dir of ['src', 'locale', 'tests', 'scripts']) {
   if (existsSync(from)) syncTree(from, path.join(profileDir, dir));
 }
 
-console.log(`synced ${repo} -> ${profileDir} (copied ${copied}, hardlinked ${skipped})`);
+console.log(`synced ${repo} -> ${profileDir} (copied ${copied}, unlinked ${unlinked}, hardlinked ${skipped})`);

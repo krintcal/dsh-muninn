@@ -138,6 +138,9 @@ export function createGraphRag({ db } = {}) {
         trust_score: fact.trust_score,
         hit_count: fact.hit_count,
         pinned: Boolean(fact.pinned),
+        ttl_kind: fact.ttl_kind || 'permanent',
+        valid_to: Number(fact.valid_to) || 0,
+        workspace: fact.workspace || '',
         updated_at: fact.updated_at,
         score,
         via: 'graph-1hop',
@@ -147,5 +150,154 @@ export function createGraphRag({ db } = {}) {
     return results.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
-  return { indexFactGraph, rebuildAllFactGraphs, expandOneHopFacts, extractEntitiesFromText };
+  /** 按关键词搜索实体节点（供模型主动 graph_search 探索），返回关联事实数与邻居预览。 */
+  function searchEntities(query = '', { limit = 10 } = {}) {
+    if (!db || !db.db) return [];
+    const q = String(query ?? '').trim().toLowerCase();
+    const lim = Math.max(1, Math.min(20, Number(limit) || 10));
+    let rows;
+    try {
+      if (q) {
+        rows = db.db
+          .prepare(
+            `SELECT e.id, e.name, e.kind, e.summary,
+                    (SELECT COUNT(*) FROM relations r WHERE r.rel_type = 'mentions' AND r.dst_id = e.id) AS mentions
+             FROM entities e
+             WHERE LOWER(e.name) LIKE ?
+             ORDER BY mentions DESC, e.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(`%${q}%`, lim);
+      } else {
+        rows = db.db
+          .prepare(
+            `SELECT e.id, e.name, e.kind, e.summary,
+                    (SELECT COUNT(*) FROM relations r WHERE r.rel_type = 'mentions' AND r.dst_id = e.id) AS mentions
+             FROM entities e
+             ORDER BY mentions DESC, e.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(lim);
+      }
+    } catch {
+      return [];
+    }
+
+    const nbStmt = db.db.prepare(
+      `SELECT e.id, e.name, e.kind, r.weight
+       FROM relations r
+       JOIN entities e ON e.id = r.dst_id
+       WHERE r.rel_type = 'co_occurs' AND r.src_id = ?
+       ORDER BY r.weight DESC
+       LIMIT 6`,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      mentions: Number(row.mentions) || 0,
+      neighbors: nbStmt.all(row.id).map((n) => ({ id: n.id, name: n.name, kind: n.kind, weight: n.weight })),
+    }));
+  }
+
+  /** 展开指定实体节点（支持 entity id 或实体名），返回 1-Hop/2-Hop 邻居与关联事实正文。 */
+  function expandEntity(entityIdOrName, { depth = 1, limit = 12 } = {}) {
+    if (!db || !db.db) return null;
+    const key = String(entityIdOrName ?? '').trim();
+    if (!key) return null;
+    const maxDepth = Math.max(1, Math.min(2, Number(depth) || 1));
+    const lim = Math.max(1, Math.min(25, Number(limit) || 12));
+
+    let root = null;
+    try {
+      root =
+        db.db.prepare('SELECT id, name, kind, summary FROM entities WHERE id = ?').get(key) ||
+        db.db.prepare('SELECT id, name, kind, summary FROM entities WHERE LOWER(name) = ? LIMIT 1').get(key.toLowerCase());
+    } catch {
+      return null;
+    }
+    if (!root) return null;
+
+    const visited = new Map([[root.id, 0]]);
+    let frontier = [root.id];
+    const edges = [];
+
+    for (let d = 1; d <= maxDepth && frontier.length > 0; d += 1) {
+      const ph = frontier.map(() => '?').join(',');
+      let rows = [];
+      try {
+        rows = db.db
+          .prepare(
+            `SELECT r.src_id, r.dst_id, r.weight, e.name, e.kind
+             FROM relations r
+             JOIN entities e ON e.id = r.dst_id
+             WHERE r.rel_type = 'co_occurs' AND r.src_id IN (${ph})
+             ORDER BY r.weight DESC
+             LIMIT 30`,
+          )
+          .all(...frontier);
+      } catch {
+        rows = [];
+      }
+      const nextFrontier = [];
+      for (const r of rows) {
+        edges.push({ src: r.src_id, dst: r.dst_id, dst_name: r.name, dst_kind: r.kind, weight: r.weight, hop: d });
+        if (!visited.has(r.dst_id)) {
+          visited.set(r.dst_id, d);
+          nextFrontier.push(r.dst_id);
+        }
+      }
+      frontier = nextFrontier;
+    }
+
+    const entIds = [...visited.keys()];
+    const entPh = entIds.map(() => '?').join(',');
+    let mentionRows = [];
+    try {
+      mentionRows = db.db
+        .prepare(`SELECT DISTINCT src_id, dst_id FROM relations WHERE rel_type = 'mentions' AND dst_id IN (${entPh})`)
+        .all(...entIds);
+    } catch {
+      mentionRows = [];
+    }
+
+    const factBestHop = new Map();
+    for (const row of mentionRows) {
+      if (!String(row.src_id).startsWith('fact:')) continue;
+      const fid = String(row.src_id).slice(5);
+      const hop = visited.get(row.dst_id) ?? 2;
+      if (!factBestHop.has(fid) || hop < factBestHop.get(fid)) factBestHop.set(fid, hop);
+    }
+
+    const facts = [];
+    for (const [fid, hop] of factBestHop) {
+      const f = db.getFact(fid);
+      if (!f || f.archived) continue;
+      facts.push({
+        id: f.id,
+        track: f.track,
+        content: f.content,
+        pinned: Boolean(f.pinned),
+        hop,
+        valid_to: Number(f.valid_to) || 0,
+      });
+    }
+    facts.sort((a, b) => a.hop - b.hop || Number(b.pinned) - Number(a.pinned));
+
+    const neighborMap = new Map();
+    for (const e of edges) {
+      if (e.dst === root.id) continue;
+      if (!neighborMap.has(e.dst)) {
+        neighborMap.set(e.dst, { id: e.dst, name: e.dst_name, kind: e.dst_kind, hop: e.hop, weight: e.weight });
+      }
+    }
+
+    return {
+      entity: root,
+      neighbors: [...neighborMap.values()].slice(0, 16),
+      facts: facts.slice(0, lim),
+    };
+  }
+
+  return { indexFactGraph, rebuildAllFactGraphs, expandOneHopFacts, searchEntities, expandEntity, extractEntitiesFromText };
 }

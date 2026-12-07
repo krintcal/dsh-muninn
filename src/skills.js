@@ -198,12 +198,164 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     return entries;
   }
 
+  const disabledRoot = path.join(root, '.disabled');
+  const historyRoot = path.join(root, '.skill-history');
+
+  function disabledSkillDir(name) {
+    return inside(path.join(disabledRoot, name));
+  }
+
+  function listDisabled() {
+    if (!fs.existsSync(disabledRoot)) return [];
+    const results = [];
+    for (const entry of fs.readdirSync(disabledRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const file = path.join(disabledRoot, entry.name, 'SKILL.md');
+      if (!fs.existsSync(file)) continue;
+      let description = '';
+      try {
+        description = parseFrontmatter(fs.readFileSync(file, 'utf8')).meta.description ?? '';
+      } catch {
+        /* ignore */
+      }
+      let lastActivity = new Date(0).toISOString();
+      try {
+        lastActivity = fs.statSync(file).mtime.toISOString();
+      } catch {
+        /* ignore */
+      }
+      results.push({
+        name: entry.name,
+        description,
+        path: file,
+        dir: path.dirname(file),
+        disabled: true,
+        state: 'disabled',
+        pinned: false,
+        use_count: 0,
+        patch_count: 0,
+        lastActivity,
+      });
+    }
+    return results.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function disable(name) {
+    const srcDir = skillDir(name);
+    if (!fs.existsSync(path.join(srcDir, 'SKILL.md'))) {
+      return { success: false, error: `skill ${name} not found` };
+    }
+    const dstDir = disabledSkillDir(name);
+    if (fs.existsSync(dstDir)) {
+      return { success: false, error: `disabled copy of ${name} already exists` };
+    }
+    fs.mkdirSync(disabledRoot, { recursive: true });
+    try {
+      fs.renameSync(srcDir, dstDir);
+    } catch {
+      fs.cpSync(srcDir, dstDir, { recursive: true });
+      fs.rmSync(srcDir, { recursive: true, force: true });
+    }
+    reads.delete(name);
+    return { success: true, name, disabled: true };
+  }
+
+  function enable(name) {
+    const srcDir = disabledSkillDir(name);
+    if (!fs.existsSync(path.join(srcDir, 'SKILL.md'))) {
+      return { success: false, error: `disabled skill ${name} not found` };
+    }
+    const dstDir = skillDir(name);
+    if (fs.existsSync(dstDir)) {
+      return { success: false, error: `active skill ${name} already exists` };
+    }
+    fs.mkdirSync(root, { recursive: true });
+    try {
+      fs.renameSync(srcDir, dstDir);
+    } catch {
+      fs.cpSync(srcDir, dstDir, { recursive: true });
+      fs.rmSync(srcDir, { recursive: true, force: true });
+    }
+    return { success: true, name, disabled: false };
+  }
+
+  function historyFileFor(name) {
+    return inside(path.join(historyRoot, `${name}.jsonl`));
+  }
+
+  function listHistory(name) {
+    try {
+      const hf = historyFileFor(name);
+      if (!fs.existsSync(hf)) return [];
+      const items = [];
+      for (const line of fs.readFileSync(hf, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed.id === 'string' && typeof parsed.content === 'string') items.push(parsed);
+        } catch {
+          /* skip bad line */
+        }
+      }
+      return items.reverse();
+    } catch {
+      return [];
+    }
+  }
+
+  function appendHistory(name, content) {
+    const trimmed = String(content ?? '');
+    if (!trimmed.trim()) return;
+    const existing = listHistory(name).reverse();
+    if (existing.length && existing[existing.length - 1].content === trimmed) return;
+    existing.push({
+      id: createHash('sha256').update(`${Date.now()}:${trimmed.length}`).digest('hex').slice(0, 8),
+      saved_at: new Date().toISOString(),
+      chars: trimmed.length,
+      content: trimmed,
+    });
+    const bounded = existing.slice(-10);
+    const hf = historyFileFor(name);
+    fs.mkdirSync(path.dirname(hf), { recursive: true });
+    fs.writeFileSync(hf, `${bounded.map((it) => JSON.stringify(it)).join('\n')}\n`, 'utf8');
+  }
+
+  function saveRaw(name, text) {
+    const raw = String(text ?? '');
+    if (!raw.trim()) return { success: false, error: 'SKILL.md content cannot be empty' };
+    if (Buffer.byteLength(raw, 'utf8') > 1024 * 1024) return { success: false, error: 'SKILL.md exceeds 1 MiB' };
+    const activeFile = skillPath(name);
+    const disFile = path.join(disabledSkillDir(name), 'SKILL.md');
+    const file = fs.existsSync(activeFile) ? activeFile : fs.existsSync(disFile) ? disFile : null;
+    if (!file) return { success: false, error: `skill ${name} not found` };
+    const prev = fs.readFileSync(file, 'utf8');
+    if (prev !== raw) appendHistory(name, prev);
+    fs.writeFileSync(file, raw, 'utf8');
+    if (file === activeFile) {
+      reads.set(name, digestOf(file));
+      bumpUsage(name, 'patch_count');
+    }
+    return { success: true, name, path: file, text: raw, history: listHistory(name) };
+  }
+
+  function restoreHistory(name, historyId) {
+    const target = listHistory(name).find((item) => item.id === historyId);
+    if (!target) return { success: false, error: `history snapshot '${String(historyId)}' not found` };
+    return saveRaw(name, target.content);
+  }
+
   function read(name) {
-    const file = skillPath(name);
-    if (!fs.existsSync(file)) return undefined;
-    bumpUsage(name, 'view_count');
-    reads.set(name, digestOf(file));
-    return { name, path: file, text: fs.readFileSync(file, 'utf8') };
+    const activeFile = skillPath(name);
+    if (fs.existsSync(activeFile)) {
+      bumpUsage(name, 'view_count');
+      reads.set(name, digestOf(activeFile));
+      return { name, path: activeFile, text: fs.readFileSync(activeFile, 'utf8') };
+    }
+    const disFile = path.join(disabledSkillDir(name), 'SKILL.md');
+    if (fs.existsSync(disFile)) {
+      return { name, path: disFile, disabled: true, text: fs.readFileSync(disFile, 'utf8') };
+    }
+    return undefined;
   }
 
   function create({ name, description, body }) {
@@ -286,12 +438,18 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
   return {
     dir: root,
     list,
+    listDisabled,
     read,
     create,
     patch,
     remove,
     writeFile,
     pin,
+    disable,
+    enable,
+    saveRaw,
+    listHistory,
+    restoreHistory,
     activity,
     usage: readUsage,
     setUsage: patchUsage,

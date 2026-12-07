@@ -81,7 +81,10 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       last_hit_at INTEGER NOT NULL DEFAULT 0,
-      archived INTEGER NOT NULL DEFAULT 0
+      archived INTEGER NOT NULL DEFAULT 0,
+      ttl_kind TEXT NOT NULL DEFAULT 'permanent',
+      valid_to INTEGER NOT NULL DEFAULT 0,
+      workspace TEXT NOT NULL DEFAULT ''
     );
 
     CREATE INDEX IF NOT EXISTS idx_facts_track ON facts(track, archived);
@@ -164,10 +167,16 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
     );
   `);
 
+  // 幂等列迁移：老库升级自动补齐 ttl_kind / valid_to / workspace
+  const factCols = new Set(db.prepare('PRAGMA table_info(facts)').all().map((c) => c.name));
+  if (!factCols.has('ttl_kind')) db.exec("ALTER TABLE facts ADD COLUMN ttl_kind TEXT NOT NULL DEFAULT 'permanent'");
+  if (!factCols.has('valid_to')) db.exec('ALTER TABLE facts ADD COLUMN valid_to INTEGER NOT NULL DEFAULT 0');
+  if (!factCols.has('workspace')) db.exec("ALTER TABLE facts ADD COLUMN workspace TEXT NOT NULL DEFAULT ''");
+
   const stmts = {
     upsertFact: db.prepare(`
-      INSERT INTO facts (id, track, category, content, content_tokenized, entity, trust_score, hit_count, pinned, supersedes_id, source, created_at, updated_at, last_hit_at, archived)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO facts (id, track, category, content, content_tokenized, entity, trust_score, hit_count, pinned, supersedes_id, source, created_at, updated_at, last_hit_at, archived, ttl_kind, valid_to, workspace)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         category = excluded.category,
         content = excluded.content,
@@ -180,8 +189,12 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
         source = excluded.source,
         updated_at = excluded.updated_at,
         last_hit_at = MAX(facts.last_hit_at, excluded.last_hit_at),
-        archived = excluded.archived
+        archived = excluded.archived,
+        ttl_kind = excluded.ttl_kind,
+        valid_to = excluded.valid_to,
+        workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE facts.workspace END
     `),
+    updateFactExpiry: db.prepare('UPDATE facts SET ttl_kind = ?, valid_to = ?, updated_at = ? WHERE id = ?'),
     deleteFactFts: db.prepare('DELETE FROM facts_fts WHERE fact_id = ?'),
     insertFactFts: db.prepare('INSERT INTO facts_fts (fact_id, track, content_tokenized) VALUES (?, ?, ?)'),
     deleteFact: db.prepare('DELETE FROM facts WHERE id = ?'),
@@ -259,6 +272,9 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
       Number.isFinite(record.updated_at) ? record.updated_at : now,
       Number.isFinite(record.last_hit_at) ? record.last_hit_at : 0,
       record.archived ? 1 : 0,
+      record.ttl_kind === 'temporary' && Number(record.valid_to) > 0 ? 'temporary' : 'permanent',
+      Number.isFinite(Number(record.valid_to)) && Number(record.valid_to) > 0 ? Math.round(Number(record.valid_to)) : 0,
+      String(record.workspace || ''),
     );
     stmts.deleteFactFts.run(id);
     if (tokenized) stmts.insertFactFts.run(id, track, tokenized);
@@ -277,7 +293,15 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
     stmts.hitFact.run(Date.now(), id);
   }
 
-  function searchFactsFts(query, { track, limit = 10, halfLifeDays = 30 } = {}) {
+  function updateFactExpiry(track, content, { ttl_kind = 'permanent', valid_to = 0 } = {}) {
+    const id = contentHash(track, content);
+    const vt = Number.isFinite(Number(valid_to)) && Number(valid_to) > 0 ? Math.round(Number(valid_to)) : 0;
+    const kind = ttl_kind === 'temporary' && vt > 0 ? 'temporary' : 'permanent';
+    stmts.updateFactExpiry.run(kind, vt, Date.now(), id);
+    return id;
+  }
+
+  function searchFactsFts(query, { track, limit = 10, halfLifeDays = 30, includeExpired = true, workspace = '' } = {}) {
     const match = buildFtsMatch(query);
     if (!match) return [];
     const scanLimit = Math.max(limit * 3, 24);
@@ -291,14 +315,22 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
     }
     const now = Date.now();
     const halfLifeMs = Math.max(1, halfLifeDays) * 86400_000;
+    const ws = String(workspace || '').trim().toLowerCase();
     return rows
       .map((row) => {
+        const expired = !row.pinned && Number(row.valid_to) > 0 && Number(row.valid_to) <= now;
+        if (expired && !includeExpired) return null;
         const ageMs = Math.max(0, now - (row.updated_at || now));
         const recency = row.pinned ? 1.0 : Math.pow(0.5, ageMs / halfLifeMs);
         const bm25 = Math.max(0.01, Number(row.bm25_score) || 0.1);
         const trust = Math.max(0.2, Number(row.trust_score) || 0.8);
         const pinBoost = row.pinned ? 1.25 : 1.0;
-        const score = bm25 * trust * (0.65 + 0.35 * recency) * pinBoost;
+        const expiryPenalty = expired ? 0.35 : 1.0;
+        let wsWeight = 1.0;
+        if (ws && (row.track === 'key' || row.track === 'project') && row.workspace) {
+          wsWeight = String(row.workspace).toLowerCase() === ws ? 1.35 : 0.65;
+        }
+        const score = bm25 * trust * (0.65 + 0.35 * recency) * pinBoost * expiryPenalty * wsWeight;
         return {
           id: row.id,
           track: row.track,
@@ -310,16 +342,21 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
           trust_score: row.trust_score,
           hit_count: row.hit_count,
           pinned: Boolean(row.pinned),
+          ttl_kind: row.ttl_kind || 'permanent',
+          valid_to: Number(row.valid_to) || 0,
+          expired,
+          workspace: row.workspace || '',
           updated_at: row.updated_at,
           score,
         };
       })
+      .filter(Boolean)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
   }
 
   /** 将现有五轨 Markdown + memory-meta.json 镜像同步到 SQLite facts 表。 */
-  function syncFromStore(store, meta) {
+  function syncFromStore(store, meta, { workspace = '' } = {}) {
     if (!store) return { synced: 0 };
     const targets = Array.isArray(store.targets) ? store.targets : ['memory', 'user'];
     let synced = 0;
@@ -344,12 +381,33 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
           created_at: (m && m.created_at) || Date.now(),
           updated_at: (m && m.updated_at) || Date.now(),
           last_hit_at: (m && m.last_hit_at) || 0,
+          ttl_kind: m?.ttl_kind || 'permanent',
+          valid_to: Number(m?.valid_to) || 0,
+          workspace: target === 'key' || target === 'project' ? workspace : '',
           source: 'markdown-sync',
         });
         synced += 1;
       }
     }
     return { synced };
+  }
+
+  function pruneOrphanEntities() {
+    try {
+      const delRel = db.prepare(`
+        DELETE FROM relations
+        WHERE (src_id LIKE 'fact:%' AND substr(src_id, 6) NOT IN (SELECT id FROM facts WHERE archived = 0))
+           OR (dst_id LIKE 'fact:%' AND substr(dst_id, 6) NOT IN (SELECT id FROM facts WHERE archived = 0))
+      `).run();
+      const delEnt = db.prepare(`
+        DELETE FROM entities
+        WHERE id NOT IN (SELECT src_id FROM relations)
+          AND id NOT IN (SELECT dst_id FROM relations)
+      `).run();
+      return { relationsRemoved: delRel?.changes ?? 0, entitiesRemoved: delEnt?.changes ?? 0 };
+    } catch {
+      return { relationsRemoved: 0, entitiesRemoved: 0 };
+    }
   }
 
   function upsertEmbedding(ownerType, ownerId, model, vector) {
@@ -402,12 +460,14 @@ export function openMemoryDb(dir, { filename = 'memory.db' } = {}) {
     db,
     dbPath,
     upsertFact,
+    updateFactExpiry,
     removeFact,
     recordFactHit,
     getFact: (id) => stmts.getFact.get(id),
     listFacts: (limit = 200, track) => (track ? stmts.listFactsByTrack.all(track, limit) : stmts.listFacts.all(limit)),
     searchFactsFts,
     syncFromStore,
+    pruneOrphanEntities,
     upsertEmbedding,
     getEmbeddings,
     upsertEntity,
