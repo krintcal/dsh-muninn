@@ -2,6 +2,11 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.25.1 — IM Proactive Delivery & Outbound Reply Fix
+
+- **Bound-Session Automatic IM Delivery (`src/gateway/bridge.js`)**: Fixed outbound forwarding so every non-archived WeChat/Telegram window automatically delivers assistant replies regardless of whether the turn was triggered from WeChat, DSH Desktop UI, Heartbeat, or scheduled tasks; eliminated queued-turn drop races and added `NO_REPLY` silent-turn suppression & tool-call interim filtering.
+- **New `im_send` Tool (`src/gateway/tool.js`)**: Added proactive IM reporting tool so assistants in any workspace session, heartbeat wake, or cron job can actively message/report to the user's connected WeChat or Telegram account (respecting quiet hours unless `urgent: true`).
+
 ## 0.25.0 — Heartbeat Engine, Multi-Channel Gateway, Memory Temperature & UI Overhaul
 
 - **Zero-Dep Heartbeat Engine (`src/heartbeat/`)**: Built-in proactive follow-up ledger (`heart_followup_create`), active window & daily quota gates, exact-once receipt reconciliation, Focus Mode (`focus_until` timed pause with auto-resume), Active Cooldown (`cooldown_minutes`), and explicit session allowlist (`allowed_sessions`).

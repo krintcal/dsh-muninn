@@ -105,8 +105,11 @@ function atomicWriteJson(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
+const SILENT_REPLY_RE = /^\s*(?:<<<)?NO_REPLY(?:>>>)?\s*$/i;
+const TRAILING_SILENT_RE = /\s+(?:<<<)?NO_REPLY(?:>>>)?\s*$/i;
+
 function extractAssistantMessageText(event) {
-  if (!event || typeof event !== 'object') return '';
+  if (!event || typeof event !== 'object') return { text: '', silent: false, interim: false };
   const data = event.data ?? event;
   // DSH 标准结构：event.data.message.content (Array<{ type, text }>)
   const content = data?.message?.content ?? data?.content;
@@ -117,14 +120,24 @@ function extractAssistantMessageText(event) {
       .map((p) => p.text)
       .join('\n')
       .trim();
-    if (!raw) return '';
-    // 工具调用前的简短过渡语不吞掉也不提前发，等最终结论
-    if (hasToolCall && raw.length < 32 && !raw.includes('\n')) return '';
-    return raw;
+    if (!raw) return { text: '', silent: false, interim: hasToolCall };
+    if (!hasToolCall && SILENT_REPLY_RE.test(raw)) return { text: '', silent: true, interim: false };
+    const cleaned = raw.replace(TRAILING_SILENT_RE, '').trim();
+    // 伴随工具调用的过渡叙述不作为最终回复，等待真正的终态回复
+    if (hasToolCall) return { text: '', silent: false, interim: true };
+    return { text: cleaned, silent: false, interim: false };
   }
-  if (typeof content === 'string') return content.trim();
-  if (typeof data?.text === 'string') return data.text.trim();
-  return '';
+  if (typeof content === 'string') {
+    const raw = content.trim();
+    if (SILENT_REPLY_RE.test(raw)) return { text: '', silent: true, interim: false };
+    return { text: raw.replace(TRAILING_SILENT_RE, '').trim(), silent: false, interim: false };
+  }
+  if (typeof data?.text === 'string') {
+    const raw = data.text.trim();
+    if (SILENT_REPLY_RE.test(raw)) return { text: '', silent: true, interim: false };
+    return { text: raw.replace(TRAILING_SILENT_RE, '').trim(), silent: false, interim: false };
+  }
+  return { text: '', silent: false, interim: false };
 }
 
 export function createGatewayBridge({
@@ -148,7 +161,8 @@ export function createGatewayBridge({
   let sessionState = loadSessions(); // { version: 2, activeByChat: { [chatId]: sessionId }, windows: [...] }
   let extraPlatforms = loadExtraPlatforms();
   const liveHandles = new Map(); // sessionId -> { sessionId, agent, dispose }
-  const activeReplies = new Map(); // sessionId -> { chatId, chunks: string[], typingTimer }
+  const activeReplies = new Map(); // sessionId -> { chatId, typingTimer, inboundTriggered }
+  const turnBuffers = new Map(); // sessionId -> { finalText, deltaChunks, silent, hasAssistantMsg }
   const seenIds = new Set();
 
   function loadExtraPlatforms() {
@@ -312,6 +326,14 @@ export function createGatewayBridge({
       if (found) return found;
     }
     return sessionState.windows.find((w) => w.chatId === chatId && !w.archived) || null;
+  }
+
+  function bindingForSession(sessionId) {
+    if (!sessionId) return null;
+    const win = sessionState.windows.find((w) => w.sessionId === sessionId && !w.archived && w.chatId);
+    if (!win) return null;
+    if (win.platform !== 'weixin' && win.platform !== 'telegram') return null;
+    return win;
   }
 
   function getService(name) {
@@ -612,7 +634,7 @@ export function createGatewayBridge({
 
       const prevTrack = activeReplies.get(sessionId);
       if (prevTrack?.typingTimer) clearInterval(prevTrack.typingTimer);
-      activeReplies.set(sessionId, { chatId, finalText: '', deltaChunks: [], typingTimer });
+      activeReplies.set(sessionId, { chatId, typingTimer, inboundTriggered: true });
 
       const requestId = `muninn-gw-${crypto.randomUUID()}`;
       const controller = getService('sessionController');
@@ -692,36 +714,125 @@ export function createGatewayBridge({
     },
   });
 
-  // 监听宿主 session/event 把助手最终回复送回对应 IM 渠道
+  // 监听宿主 session/event：所有已绑定的未归档 IM 会话（无论由微信触发、桌面端发送、还是心跳/定时任务主动唤醒）均自动把助手回复送回对应 IM 渠道
   let disposeSessionListener = null;
   if (typeof ctx?.on === 'function') {
     disposeSessionListener = ctx.on('session/event', (session, event) => {
-      const sid = session?.id ?? session?.header?.id;
+      const sid = session?.id ?? session?.header?.id ?? session?.sessionId;
       if (!sid) return;
+      const binding = bindingForSession(sid);
       const track = activeReplies.get(sid);
-      if (!track) return;
+      const targetChatId = track?.chatId || binding?.chatId;
+      if (!targetChatId) return;
+
       const type = String(event?.type ?? '');
+      if (type === 'turn/start') {
+        turnBuffers.set(sid, { finalText: '', deltaChunks: [], silent: false, hasAssistantMsg: false });
+        return;
+      }
+
+      const ensureBuf = () => {
+        let buf = turnBuffers.get(sid);
+        if (!buf) {
+          buf = { finalText: '', deltaChunks: [], silent: false, hasAssistantMsg: false };
+          turnBuffers.set(sid, buf);
+        }
+        return buf;
+      };
+
       if (type === 'assistant/message') {
-        const t = extractAssistantMessageText(event);
-        if (t) track.finalText = t;
+        const buf = ensureBuf();
+        const extracted = extractAssistantMessageText(event);
+        if (extracted.silent) {
+          buf.silent = true;
+          buf.finalText = '';
+          buf.hasAssistantMsg = true;
+        } else if (extracted.text) {
+          buf.silent = false;
+          buf.finalText = extracted.text;
+          buf.hasAssistantMsg = true;
+        }
       } else if (type === 'assistant/chunk' || type === 'assistant/text' || type === 'message/delta') {
         const d = event?.data;
         const t = typeof d?.delta === 'string' ? d.delta : typeof d?.text === 'string' ? d.text : '';
-        if (t) track.deltaChunks.push(t);
+        if (t) ensureBuf().deltaChunks.push(t);
       } else if (type === 'turn/end' || type === 'turn/error' || type === 'turn/abort') {
-        clearInterval(track.typingTimer);
+        if (track?.typingTimer) clearInterval(track.typingTimer);
+        const wasInbound = Boolean(track?.inboundTriggered);
         activeReplies.delete(sid);
-        const ch = channelFor(track.chatId);
-        void ch.sendTyping(track.chatId, 2);
-        const reply = (track.finalText || track.deltaChunks.join('')).trim();
-        if (reply) {
-          void deliverReply(track.chatId, reply).catch((err) => {
-            console.warn(`[dsh-muninn:gateway] 回复发送失败: ${err?.message ?? err}`);
-            log(`[gateway:bridge] 回复发送失败: ${err?.message ?? err}`);
-          });
+        const buf = turnBuffers.get(sid);
+        turnBuffers.delete(sid);
+
+        const ch = channelFor(targetChatId);
+        if (wasInbound) void ch.sendTyping(targetChatId, 2);
+
+        const rawReply = buf?.silent
+          ? ''
+          : (buf?.finalText || (buf?.deltaChunks ? buf.deltaChunks.join('') : '')).trim();
+        const reply = SILENT_REPLY_RE.test(rawReply) ? '' : rawReply.replace(TRAILING_SILENT_RE, '').trim();
+        if (!reply) return;
+
+        // 免打扰时段门禁：主动推送（桌面端/心跳/定时任务）在免打扰期间静默；完全免打扰时全部静默
+        if (config.quietHoursEnabled && isInQuietHours(config)) {
+          if (config.quietMode === 'mute-all' || !wasInbound) {
+            log(`[gateway:bridge] 免打扰时段跳过出站推送 (${sid})`);
+            return;
+          }
         }
+
+        if (binding) {
+          binding.lastActiveAt = new Date().toISOString();
+          saveSessions();
+        }
+        void deliverReply(targetChatId, reply).catch((err) => {
+          console.warn(`[dsh-muninn:gateway] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
+          log(`[gateway:bridge] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
+        });
       }
     });
+  }
+
+  /**
+   * 主动向已连接的微信 / Telegram 账号发送消息或汇报（供 im_send 工具及心跳/定时任务调用）。
+   */
+  async function sendProactive({ text, platform = 'weixin', chatId = '', urgent = false } = {}) {
+    const clean = String(text ?? '').trim();
+    if (!clean) return { ok: false, error: '消息内容不能为空' };
+
+    if (!urgent && config.quietHoursEnabled && isInQuietHours(config)) {
+      return { ok: false, muted: true, error: `当前处于夜间免打扰时段（${config.quietStart}–${config.quietEnd}），已静默拦截` };
+    }
+
+    const plat = String(platform || 'weixin').toLowerCase();
+    let targetChatId = String(chatId || '').trim();
+    if (!targetChatId) {
+      if (plat === 'telegram') {
+        targetChatId = sessionState.windows.find((w) => w.platform === 'telegram' && !w.archived && w.chatId)?.chatId || '';
+      } else {
+        targetChatId =
+          channel.getStatus().allowedUserId ||
+          sessionState.windows.find((w) => w.platform === 'weixin' && !w.archived && w.chatId)?.chatId ||
+          '';
+      }
+    }
+    if (!targetChatId) {
+      return { ok: false, error: `未找到已绑定的 ${plat} 接收账号，请先在「连接」页完成扫码登录或配置` };
+    }
+
+    const ch = channelFor(targetChatId);
+    const st = ch.getStatus?.() || {};
+    if (st.hasToken === false) {
+      return { ok: false, error: `${plat} 尚未登录或未配置 Token，无法主动发送` };
+    }
+    try {
+      await deliverReply(targetChatId, clean);
+      return { ok: true, delivered: true, platform: plat, chatId: targetChatId, length: clean.length };
+    } catch (err) {
+      const msg = err?.message ?? String(err);
+      console.warn(`[dsh-muninn:gateway] 主动发送失败 (${targetChatId}): ${msg}`);
+      log(`[gateway:bridge] 主动发送失败 (${targetChatId}): ${msg}`);
+      return { ok: false, error: msg };
+    }
   }
 
   async function createWindow({ chatId = '', platform = 'weixin', title = '' } = {}) {
@@ -842,6 +953,7 @@ export function createGatewayBridge({
     debouncer.dispose();
     for (const track of activeReplies.values()) clearInterval(track.typingTimer);
     activeReplies.clear();
+    turnBuffers.clear();
     if (typeof disposeSessionListener === 'function') {
       try {
         disposeSessionListener();
@@ -961,6 +1073,7 @@ export function createGatewayBridge({
       return getStatus();
     },
     resetSession,
+    sendProactive,
     onInboundMessage,
     dispose,
   };

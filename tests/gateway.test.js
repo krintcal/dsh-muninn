@@ -9,6 +9,7 @@ import { createMetaStore } from '../src/meta.js';
 import { createWebApi } from '../src/web.js';
 import { createSlidingDebouncer } from '../src/gateway/debounce.js';
 import { createGatewayBridge, isInQuietHours, splitNaturalSegments } from '../src/gateway/bridge.js';
+import { gatewayToolDefinition } from '../src/gateway/tool.js';
 import { encodeQrSvgPath } from '../src/gateway/qr.js';
 
 function tmpDir(prefix = 'muninn-gw-') {
@@ -189,6 +190,101 @@ test('Gateway: 端到端对齐 DSH agents.create / followup / assistant/message 
   assert.equal(followMsg.role, 'user');
   assert.equal(followMsg.content[0].text, '测试回复');
   assert.ok(sent.some((s) => s.to === 'u1' && s.text === '收到啦，博士！'));
+
+  await bridge.dispose();
+});
+
+test('gateway bridge: 桌面端/心跳主动回合自动投递微信 + NO_REPLY 静默 + im_send 工具主动汇报', async () => {
+  const dir = tmpDir('muninn-gw-proactive-');
+  const sent = [];
+  const listeners = [];
+  const mockCtx = {
+    on(event, fn) {
+      if (event === 'session/event') listeners.push(fn);
+      return () => {};
+    },
+    get() {
+      return undefined;
+    },
+  };
+
+  const bridge = createGatewayBridge({
+    ctx: mockCtx,
+    stateDir: dir,
+    cwd: dir,
+    channelFactory: () => ({
+      start: () => {},
+      stop: async () => {},
+      startQrLogin: async () => {},
+      logout: async () => {},
+      sendText: async (to, text) => sent.push({ to, text }),
+      sendTyping: async () => {},
+      getStatus: () => ({
+        status: 'connected',
+        statusMessage: '微信已连接',
+        connected: true,
+        hasToken: true,
+        allowedUserId: 'wx-user-1',
+        qrUrl: '',
+        qrSvg: null,
+        lastError: '',
+      }),
+    }),
+  });
+
+  // 1) 创建一个绑定的微信窗口（未收到微信入站消息，模拟桌面端直接对话或心跳唤醒）
+  const win = await bridge.createWindow({ chatId: 'wx-user-1', platform: 'weixin', title: '主动汇报测试' });
+
+  // 2) 模拟工具调用过渡语 + 最终正文 + turn/end
+  for (const fn of listeners) {
+    fn({ id: win.sessionId }, { type: 'turn/start', data: { turn: 1 } });
+    fn({ id: win.sessionId }, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '我先查一下' }, { type: 'tool-call', name: 'check' }] } },
+    });
+    fn({ id: win.sessionId }, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '构建已完成，全部测试通过。' }] } },
+    });
+    fn({ id: win.sessionId }, { type: 'turn/end', data: { turn: 1 } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, 'wx-user-1');
+  assert.equal(sent[0].text, '构建已完成，全部测试通过。');
+
+  // 3) 模拟连续第二回合（无 activeReplies，检验不丢消息）
+  for (const fn of listeners) {
+    fn({ id: win.sessionId }, { type: 'turn/start', data: { turn: 2 } });
+    fn({ id: win.sessionId }, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '第二条主动汇报。' }] } },
+    });
+    fn({ id: win.sessionId }, { type: 'turn/end', data: { turn: 2 } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].text, '第二条主动汇报。');
+
+  // 4) 模拟 NO_REPLY 静默协议：不应发送
+  for (const fn of listeners) {
+    fn({ id: win.sessionId }, { type: 'turn/start', data: { turn: 3 } });
+    fn({ id: win.sessionId }, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'NO_REPLY' }] } },
+    });
+    fn({ id: win.sessionId }, { type: 'turn/end', data: { turn: 3 } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sent.length, 2);
+
+  // 5) 测试 im_send 工具主动发消息
+  const imTool = gatewayToolDefinition({ gateway: bridge });
+  const toolRes = await imTool.execute({ text: '定时任务汇报：晚报已就绪' });
+  assert.equal(toolRes.success, true);
+  assert.equal(toolRes.chatId, 'wx-user-1');
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].text, '定时任务汇报：晚报已就绪');
 
   await bridge.dispose();
 });

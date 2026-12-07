@@ -479,6 +479,9 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
   }
 
   async function sendText(toUserId, text) {
+    if (!state.botToken) {
+      throw new Error('微信尚未扫码登录，无法发送消息');
+    }
     const chunks = splitLongText(text);
     for (const chunk of chunks) {
       await enqueueOutbound(toUserId, async () => {

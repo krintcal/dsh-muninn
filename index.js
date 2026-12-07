@@ -49,6 +49,7 @@ import { createExtractor } from './src/extractor.js';
 import { createReflector } from './src/reflect.js';
 import { createRuminator } from './src/ruminate.js';
 import { createGatewayBridge } from './src/gateway/bridge.js';
+import { gatewayToolDefinition } from './src/gateway/tool.js';
 import { createHeartbeatEngine } from './src/heartbeat/wake.js';
 import { heartbeatToolDefinition } from './src/heartbeat/tool.js';
 import { registerTopbarRestart } from './src/restart/index.js';
@@ -597,6 +598,7 @@ export function apply(ctx, config = {}) {
 
   if (library) ctx.tools.register(skillToolDefinition({ library, curator }));
   if (heartbeat) ctx.tools.register(heartbeatToolDefinition({ heartbeat }));
+  if (gateway) ctx.tools.register(gatewayToolDefinition({ gateway }));
 
   if (curator && typeof ctx.on === 'function') {
     ctx.effect(() =>
