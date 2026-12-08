@@ -237,7 +237,7 @@ export function apply(ctx, config = {}) {
               valid_to: m?.valid_to,
               workspace: record.target === 'key' || record.target === 'project' ? workspaceKey : '',
             });
-            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
+            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after).catch(() => undefined);
           }
         } else if ((record?.action === 'patch' || record?.action === 'replace') && record.before && record.after) {
           const m = meta.recordPatch(record.target, record.before, record.after, { source: record.source });
@@ -251,7 +251,7 @@ export function apply(ctx, config = {}) {
               valid_to: m?.valid_to,
               workspace: record.target === 'key' || record.target === 'project' ? workspaceKey : '',
             });
-            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after);
+            if (fid && vectorStore) void vectorStore.indexFact(fid, record.after).catch(() => undefined);
           }
         } else if (record?.action === 'remove' && record.before) {
           meta.recordRemove(record.target, record.before);
@@ -265,7 +265,7 @@ export function apply(ctx, config = {}) {
     },
   });
   liveStore = store;
-  if (cwd) void primeBranch(cwd);
+  if (cwd) void primeBranch(cwd).catch(() => undefined);
 
   const pendingDir = config.pendingDir ?? path.join(store.dir, 'pending');
   // tool 与面板共用同一个待确认队列：面板里看到的就是工具列表里的那批记录。
@@ -392,7 +392,7 @@ export function apply(ctx, config = {}) {
     },
   });
   gateway.startIfEnabled();
-  if (typeof ctx.effect === 'function') ctx.effect(() => () => void gateway.dispose());
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => void gateway.dispose().catch(() => undefined));
 
   // 0.25.0：迁移自 hermes-heartbeat 的零依赖心跳引擎（原生兼容 heart/ 目录契约）
   const legacyHeartDir = path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'memories', 'heart');
@@ -476,8 +476,8 @@ export function apply(ctx, config = {}) {
       sessionsDir: config.sessionsDir,
     }),
   });
-  void memoryManager.initialize();
-  if (typeof ctx.effect === 'function') ctx.effect(() => () => void memoryManager.shutdown());
+  void memoryManager.initialize().catch(() => undefined);
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => void memoryManager.shutdown().catch(() => undefined));
 
   const toolDeps = {
     store,
@@ -651,7 +651,7 @@ export function apply(ctx, config = {}) {
   /** 每次 step 现算；任何异常都退化成空串，绝不让宿主步骤失败。 */
   function renderLive() {
     try {
-      if (cwd) void primeBranch(cwd);
+      if (cwd) void primeBranch(cwd).catch(() => undefined);
       const activePaths = activePathSet.size ? [...activePathSet].sort() : undefined;
       return renderLiveSnapshot({
         store,
@@ -725,7 +725,7 @@ export function apply(ctx, config = {}) {
               if (prevIdx > 0) sessionLastCpIdx.set(sid, prevIdx - 1);
             }
             if (shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) {
-              void memoryManager.prefetch(text, { sessionId: sid });
+              void memoryManager.prefetch(text, { sessionId: sid }).catch(() => undefined);
             }
           }
         } else if (type === 'turn/end') {
@@ -737,7 +737,7 @@ export function apply(ctx, config = {}) {
           }
           if (config.autoExtract !== false && lastUser) {
             setImmediate(() => {
-              void memoryManager.syncTurn({ sessionId: sid, userText: lastUser, assistantText });
+              void memoryManager.syncTurn({ sessionId: sid, userText: lastUser, assistantText }).catch(() => undefined);
             });
           }
           // 阶段一（72% 上下文水位提前静默落盘，不依赖模型自觉）
@@ -749,7 +749,7 @@ export function apply(ctx, config = {}) {
             if (delta.length > 0) {
               sessionLastCpIdx.set(sid, buf.length);
               setImmediate(() => {
-                void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length });
+                void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length }).catch(() => undefined);
               });
             }
           }
@@ -758,7 +758,7 @@ export function apply(ctx, config = {}) {
           const lastIdx = sessionLastCpIdx.get(sid) || 0;
           const delta = Array.isArray(event?.data?.messages) ? event.data.messages : buf.slice(lastIdx);
           sessionLastCpIdx.set(sid, buf.length);
-          void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length });
+          void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length }).catch(() => undefined);
         }
       }),
     );

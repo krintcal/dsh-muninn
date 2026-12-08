@@ -2,6 +2,13 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.25.2 — IM Approval/Question Bridge, Auto-Start Daemon, Daily Rumination & Node 24 Crash Hardening
+
+- **IM Approval & Interactive Question Bridge (`src/gateway/interactions.js`, `src/gateway/bridge.js`)**: Forward `approval/request` (with cached `tool/call` args) and multi-step `user-questions/request` (single/multi-select & custom text) directly to WeChat/Telegram with per-`chatId` serialization, token-scoped handles, abort-raced delivery, and instant debounce-bypassed replies.
+- **Gateway Daemon Auto-Start Toggle (`src/gateway/daemon.js`, `src/gateway/gateway-daemon.ps1`)**: Windows Task Scheduler auto-start switch in `连接 → 对话节奏与静默窗口` using zero-interpolation env-passed static PowerShell + COM numeric status queries + `.ps1`/`.cmd`/`.exe` shim dispatch.
+- **Daily Scheduled Rumination (`src/settings.js`, `src/ruminate.js`)**: Added `ruminateDailyTime` (`HH:MM`) time picker in `设置 → 自主定时记忆整理` with midnight-crossover catch-up.
+- **Sliding Debounce & Node 24 Stability Hardening (`src/gateway/debounce.js`, `src/gateway/weixin.js`, `index.js`)**: Monotonic `performance.now()` refreshable silence window; fixed Node 24 unhandled promise rejection crash in `weixin.js` `enqueueOutbound` `.finally()` + `ret=-2` retry; guarded all 21 background async calls across `index.js` and `src/`; scoped Telegram dedup by `chatId` and fixed slash command channel routing.
+
 ## 0.25.1 — IM Proactive Delivery & Outbound Reply Fix
 
 - **Bound-Session Automatic IM Delivery (`src/gateway/bridge.js`)**: Fixed outbound forwarding so every non-archived WeChat/Telegram window automatically delivers assistant replies regardless of whether the turn was triggered from WeChat, DSH Desktop UI, Heartbeat, or scheduled tasks; eliminated queued-turn drop races and added `NO_REPLY` silent-turn suppression & tool-call interim filtering.

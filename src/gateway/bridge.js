@@ -12,6 +12,14 @@ import { createSlidingDebouncer } from './debounce.js';
 import { createWeixinChannel } from './weixin.js';
 import { createTelegramChannel } from './telegram.js';
 import { createMultiPlatformQrHub } from './qr-pairing.js';
+import { createDaemonController } from './daemon.js';
+import {
+  createInteractionHub,
+  formatApprovalPrompt,
+  formatUserQuestion,
+  raceWithAbort,
+  validUserQuestion,
+} from './interactions.js';
 
 const IM_SESSION_PREFIX = 'dsh-im-session-';
 const IM_SESSION_PREFIX_LEGACY = 'im:';
@@ -163,6 +171,8 @@ export function createGatewayBridge({
   const liveHandles = new Map(); // sessionId -> { sessionId, agent, dispose }
   const activeReplies = new Map(); // sessionId -> { chatId, typingTimer, inboundTriggered }
   const turnBuffers = new Map(); // sessionId -> { finalText, deltaChunks, silent, hasAssistantMsg }
+  const recentToolCalls = new Map(); // callId -> arguments (供审批卡片展示操作参数)
+  const interactions = createInteractionHub();
   const seenIds = new Set();
 
   function loadExtraPlatforms() {
@@ -210,7 +220,7 @@ export function createGatewayBridge({
     if (config.enabled) {
       channel.start();
     } else {
-      void channel.stop();
+      void channel.stop().catch(() => undefined);
     }
     return config;
   }
@@ -370,6 +380,7 @@ export function createGatewayBridge({
   }
 
   async function handleSlashCommand(chatId, text) {
+    const ch = channelFor(chatId);
     const trimmed = text.trim();
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
@@ -377,16 +388,16 @@ export function createGatewayBridge({
 
     if (cmd === '/debounce') {
       if (!rest) {
-        await channel.sendText(chatId, `当前滑动静默窗口：${config.debounceSecs} 秒（用法：/debounce 6，设 0 即时发送）`);
+        await ch.sendText(chatId, `当前滑动静默窗口：${config.debounceSecs} 秒（用法：/debounce 6，设 0 即时发送）`);
         return true;
       }
       const n = Number(rest.replace(/s$/i, ''));
       if (!Number.isFinite(n) || n < 0 || n > 60) {
-        await channel.sendText(chatId, '请输入 0–60 之间的秒数，例如 /debounce 6');
+        await ch.sendText(chatId, '请输入 0–60 之间的秒数，例如 /debounce 6');
         return true;
       }
       saveConfig({ debounceSecs: Math.round(n) });
-      await channel.sendText(
+      await ch.sendText(
         chatId,
         config.debounceSecs === 0
           ? '已关闭静默窗口（每条消息立即触发）。'
@@ -399,7 +410,7 @@ export function createGatewayBridge({
       if (rest === 'on' || rest === 'off') {
         saveConfig({ quietHoursEnabled: rest === 'on' });
       }
-      await channel.sendText(
+      await ch.sendText(
         chatId,
         `夜间免打扰：${config.quietHoursEnabled ? `已开启（${config.quietStart}–${config.quietEnd}）` : '已关闭'}`,
       );
@@ -408,7 +419,7 @@ export function createGatewayBridge({
 
     if (cmd === '/remember') {
       if (!rest || !store) {
-        await channel.sendText(chatId, '用法：/remember 要记住的内容 [7d]');
+        await ch.sendText(chatId, '用法：/remember 要记住的内容 [7d]');
         return true;
       }
       let content = rest;
@@ -419,38 +430,38 @@ export function createGatewayBridge({
         content = rest.slice(0, ttlMatch.index).trim();
       }
       if (!content) {
-        await channel.sendText(chatId, '内容不能为空。');
+        await ch.sendText(chatId, '内容不能为空。');
         return true;
       }
       try {
-        store.lastSource = 'weixin';
+        store.lastSource = String(chatId).startsWith('tg:') ? 'telegram' : 'weixin';
         store.add('memory', content);
         if (ttlDays > 0 && meta?.setExpiry) {
           const rec = meta.setExpiry('memory', content, { ttl_days: ttlDays });
           db?.updateFactExpiry?.('memory', content, { ttl_kind: rec.ttl_kind, valid_to: rec.valid_to });
         }
-        await channel.sendText(
+        await ch.sendText(
           chatId,
           ttlDays > 0 ? `已记住（临时 ${ttlDays} 天后自动归档）：${content}` : `已永久记住：${content}`,
         );
       } catch (err) {
-        await channel.sendText(chatId, `写入记忆失败：${err?.message ?? err}`);
+        await ch.sendText(chatId, `写入记忆失败：${err?.message ?? err}`);
       }
       return true;
     }
 
     if (cmd === '/ruminate') {
       if (!ruminator) {
-        await channel.sendText(chatId, '自主整理引擎暂不可用。');
+        await ch.sendText(chatId, '自主整理引擎暂不可用。');
         return true;
       }
-      await channel.sendText(chatId, '开始整理记忆…');
-      const s = await ruminator.run({ reason: 'weixin' });
+      await ch.sendText(chatId, '开始整理记忆…');
+      const s = await ruminator.run({ reason: String(chatId).startsWith('tg:') ? 'telegram' : 'weixin' });
       const arch = Array.isArray(s.expired_archived) ? s.expired_archived.length : 0;
       const staged =
         (Array.isArray(s.expired_staged) ? s.expired_staged.length : 0) +
         (Array.isArray(s.duplicates_staged) ? s.duplicates_staged.length : 0);
-      await channel.sendText(
+      await ch.sendText(
         chatId,
         `整理完成：过期归档 ${arch} 条 · 去重/待审提案 ${staged} 条 · 新洞察 ${s.insights_enqueued ?? 0} 条。`,
       );
@@ -459,13 +470,14 @@ export function createGatewayBridge({
 
     if (cmd === '/new') {
       await resetSession(chatId);
-      await channel.sendText(chatId, '已开启全新会话。');
+      await ch.sendText(chatId, '已开启全新会话。');
       return true;
     }
 
     if (cmd === '/stop') {
       debouncer.cancel(chatId);
       const activeWin = activeWindowFor(chatId);
+      if (activeWin?.sessionId) interactions.cancelSession(activeWin.sessionId);
       const handle = activeWin ? liveHandles.get(activeWin.sessionId) : undefined;
       if (handle?.agent && typeof handle.agent.abort === 'function') {
         try {
@@ -474,14 +486,14 @@ export function createGatewayBridge({
           /* ignore */
         }
       }
-      await channelFor(chatId).sendText(chatId, '已取消当前缓冲/生成。');
+      await ch.sendText(chatId, '已取消当前缓冲/生成。');
       return true;
     }
 
     if (cmd === '/status') {
       const memCount = store ? (store.targets || []).reduce((sum, t) => sum + (store.entries(t)?.length || 0), 0) : 0;
-      const st = channel.getStatus();
-      await channel.sendText(
+      const st = ch.getStatus();
+      await ch.sendText(
         chatId,
         [
           `状态：${st.statusMessage}`,
@@ -625,10 +637,10 @@ export function createGatewayBridge({
     try {
       const handle = await ensureAgent(chatId);
       const sessionId = handle.sessionId;
-      void ch.sendTyping(chatId, 1);
+      void ch.sendTyping(chatId, 1).catch(() => undefined);
 
       const typingTimer = setInterval(() => {
-        void ch.sendTyping(chatId, 1);
+        void ch.sendTyping(chatId, 1).catch(() => undefined);
       }, 4500);
       if (typeof typingTimer.unref === 'function') typingTimer.unref();
 
@@ -670,15 +682,18 @@ export function createGatewayBridge({
   const debouncer = createSlidingDebouncer({
     timeoutMs: config.debounceSecs * 1000,
     onFlush: (chatId, payload) => {
-      void dispatchBatchedMessage(chatId, payload);
+      void dispatchBatchedMessage(chatId, payload).catch((err) => {
+        console.warn(`[dsh-muninn:gateway] 缓冲消息派发异常: ${err?.message ?? err}`);
+      });
     },
   });
 
   async function onInboundMessage(msg) {
     if (!msg || !msg.chatId) return;
     if (msg.messageId) {
-      if (seenIds.has(msg.messageId)) return;
-      seenIds.add(msg.messageId);
+      const dedupKey = `${msg.chatId}\0${msg.messageId}`;
+      if (seenIds.has(dedupKey)) return;
+      seenIds.add(dedupKey);
       if (seenIds.size > 500) {
         const first = seenIds.values().next().value;
         if (first) seenIds.delete(first);
@@ -696,6 +711,37 @@ export function createGatewayBridge({
       if (handled) return;
     }
 
+    // 优先拦截待处理的审批与交互提问回复（绕过静默窗口，立即响应宿主）
+    if (text && (!msg.media || msg.media.length === 0)) {
+      const ch = channelFor(msg.chatId);
+      const appRes = interactions.answerApprovalByChat(msg.chatId, text);
+      if (appRes.matched) {
+        if (appRes.pendingNotReady) {
+          await ch.sendText(msg.chatId, '审批详情仍在发送，请稍后再回复。').catch(() => undefined);
+        } else {
+          await ch.sendText(msg.chatId, appRes.allow ? '已批准。' : '已拒绝。').catch(() => undefined);
+        }
+        return;
+      }
+
+      const qRes = interactions.answerQuestionByChat(msg.chatId, text);
+      if (qRes.matched) {
+        if (qRes.pendingNotReady) {
+          await ch.sendText(msg.chatId, '问题仍在发送，请稍后再回复。').catch(() => undefined);
+        } else if (!qRes.done && qRes.nextQuestion) {
+          try {
+            await ch.sendText(msg.chatId, formatUserQuestion(qRes.nextQuestion, qRes.nextIndex, qRes.total));
+            qRes.activateNext?.();
+          } catch (err) {
+            qRes.failNext?.(new Error(`后续问题发送失败：${err?.message ?? err}`));
+          }
+        } else {
+          await ch.sendText(msg.chatId, '已收到回答，继续处理中…').catch(() => undefined);
+        }
+        return;
+      }
+    }
+
     const res = debouncer.ingest(msg.chatId, msg);
     if (res.kind === 'flushed') {
       await dispatchBatchedMessage(msg.chatId, res);
@@ -708,6 +754,7 @@ export function createGatewayBridge({
       : createWeixinChannel({ stateDir: gwDir, onMessage: onInboundMessage, log });
 
   const telegramChannel = createTelegramChannel({ stateDir: gwDir, onMessage: onInboundMessage, log });
+  const daemonCtrl = createDaemonController();
   const qrHub = createMultiPlatformQrHub({
     onPaired: (platformId, creds) => {
       saveExtraPlatform(platformId, { enabled: true, ...creds });
@@ -726,6 +773,17 @@ export function createGatewayBridge({
       if (!targetChatId) return;
 
       const type = String(event?.type ?? '');
+      if (type === 'tool/call') {
+        const callId = event?.data?.callId || event?.data?.id;
+        if (callId) {
+          recentToolCalls.set(String(callId), event?.data?.arguments ?? event?.data?.args);
+          if (recentToolCalls.size > 64) {
+            const oldest = recentToolCalls.keys().next().value;
+            if (oldest) recentToolCalls.delete(oldest);
+          }
+        }
+        return;
+      }
       if (type === 'turn/start') {
         turnBuffers.set(sid, { finalText: '', deltaChunks: [], silent: false, hasAssistantMsg: false });
         return;
@@ -764,7 +822,7 @@ export function createGatewayBridge({
         turnBuffers.delete(sid);
 
         const ch = channelFor(targetChatId);
-        if (wasInbound) void ch.sendTyping(targetChatId, 2);
+        if (wasInbound) void ch.sendTyping(targetChatId, 2).catch(() => undefined);
 
         const rawReply = buf?.silent
           ? ''
@@ -789,6 +847,105 @@ export function createGatewayBridge({
           log(`[gateway:bridge] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
         });
       }
+    });
+  }
+
+  // 监听宿主 approval/request：按 chatId 串行转发至微信/Telegram，发送与中止竞速，仅操作原请求 token
+  let disposeApprovalListener = null;
+  if (typeof ctx?.on === 'function') {
+    disposeApprovalListener = ctx.on('approval/request', async (req, next) => {
+      const currentContract = req?.agent !== undefined;
+      const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
+      const sessionId = rawSid ? String(rawSid) : '';
+      const binding = bindingForSession(sessionId);
+      if (!sessionId || !binding) {
+        return typeof next === 'function' ? next() : undefined;
+      }
+      const refused = currentContract ? 'rejected' : { behavior: 'reject' };
+      const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' };
+      if (req?.signal?.aborted) return cancelled;
+
+      return interactions.runSerialized(
+        binding.chatId,
+        async () => {
+          if (req?.signal?.aborted) return cancelled;
+          const ch = channelFor(binding.chatId);
+          const handle = interactions.createApprovalHandle(sessionId, { chatId: binding.chatId, signal: req?.signal });
+          if (!handle) return refused;
+
+          const callId = req?.callId ? String(req.callId) : '';
+          const prompt = formatApprovalPrompt(req, {
+            toolArgs: callId && recentToolCalls.has(callId) ? recentToolCalls.get(callId) : undefined,
+          });
+          const sendRes = await raceWithAbort(ch.sendText(binding.chatId, prompt), { signal: req?.signal, timeoutMs: 20_000 });
+          if (sendRes.status === 'aborted' || req?.signal?.aborted) {
+            handle.cancel('cancelled');
+            return cancelled;
+          }
+          if (sendRes.status !== 'sent') {
+            handle.cancel('cancelled');
+            log(`[gateway:bridge] 审批请求发送失败 (${binding.chatId}): ${sendRes.error?.message ?? sendRes.status}`);
+            return refused;
+          }
+          handle.activate();
+          const verdict = await handle.promise;
+          if (verdict === 'allow') return currentContract ? 'allowed-once' : { behavior: 'allow' };
+          if (verdict === 'reject') return currentContract ? 'rejected' : { behavior: 'reject' };
+          if (verdict === 'timeout') {
+            await ch.sendText(binding.chatId, '审批已超时自动取消，本次未执行。').catch(() => undefined);
+          }
+          return cancelled;
+        },
+        { signal: req?.signal, onAborted: () => cancelled },
+      );
+    });
+  }
+
+  // 监听宿主 user-questions/request：按 chatId 串行转发至微信/Telegram，发送与中止竞速，仅操作原请求 token
+  let disposeQuestionsListener = null;
+  if (typeof ctx?.on === 'function') {
+    disposeQuestionsListener = ctx.on('user-questions/request', async (req, next) => {
+      const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
+      const sessionId = rawSid ? String(rawSid) : '';
+      const binding = bindingForSession(sessionId);
+      if (!sessionId || !binding) {
+        return typeof next === 'function' ? next() : undefined;
+      }
+      const list = Array.isArray(req?.questions) ? req.questions : [];
+      if (list.length === 0 || list.some((q) => !validUserQuestion(q))) {
+        throw new Error('无法在当前 IM 聊天展示这个问题');
+      }
+      if (req?.signal?.aborted) {
+        throw req.signal.reason ?? new Error('Aborted');
+      }
+
+      return interactions.runSerialized(
+        binding.chatId,
+        async () => {
+          if (req?.signal?.aborted) throw req.signal.reason ?? new Error('Aborted');
+          const ch = channelFor(binding.chatId);
+          const handle = interactions.createQuestionHandle(sessionId, list, { chatId: binding.chatId, signal: req?.signal });
+          if (!handle) throw new Error('当前聊天已有未完成的问题');
+          void handle.promise.catch(() => undefined);
+
+          const sendRes = await raceWithAbort(ch.sendText(binding.chatId, formatUserQuestion(list[0], 0, list.length)), {
+            signal: req?.signal,
+            timeoutMs: 20_000,
+          });
+          if (sendRes.status === 'aborted' || req?.signal?.aborted) {
+            handle.cancel(req?.signal?.reason ?? new Error('Aborted'));
+            throw req?.signal?.reason ?? new Error('Aborted');
+          }
+          if (sendRes.status !== 'sent') {
+            const err = sendRes.error instanceof Error ? sendRes.error : new Error('交互问题未能发送到 IM 聊天');
+            handle.cancel(err);
+            throw err;
+          }
+          handle.activate();
+          return await handle.promise;
+        },
+        { signal: req?.signal },
+      );
     });
   }
 
@@ -954,11 +1111,15 @@ export function createGatewayBridge({
     for (const track of activeReplies.values()) clearInterval(track.typingTimer);
     activeReplies.clear();
     turnBuffers.clear();
-    if (typeof disposeSessionListener === 'function') {
-      try {
-        disposeSessionListener();
-      } catch {
-        /* ignore */
+    recentToolCalls.clear();
+    interactions.dispose();
+    for (const fn of [disposeSessionListener, disposeApprovalListener, disposeQuestionsListener]) {
+      if (typeof fn === 'function') {
+        try {
+          fn();
+        } catch {
+          /* ignore */
+        }
       }
     }
     await channel.stop();
@@ -1018,9 +1179,11 @@ export function createGatewayBridge({
       config: { ...config },
       weixin: wx,
       telegram: tg,
+      daemon: daemonCtrl.getStatus(),
       platforms,
       inQuietHours: isInQuietHours(config),
       pendingBuffers: debouncer.pendingCount(),
+      pendingBufferDetails: debouncer.getPendingDetails ? debouncer.getPendingDetails() : [],
       sessions: activeWindows,
       groups: [...groupMap.values()],
     };
@@ -1074,6 +1237,8 @@ export function createGatewayBridge({
     },
     resetSession,
     sendProactive,
+    setDaemonAutoStart: (enabled) => daemonCtrl.setAutoStart(enabled),
+    getDaemonStatus: () => daemonCtrl.getStatus(),
     onInboundMessage,
     dispose,
   };

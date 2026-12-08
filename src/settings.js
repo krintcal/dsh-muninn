@@ -35,6 +35,7 @@ export const DEFAULT_SETTINGS = {
   curatorArchiveAfterDays: 30,
   ruminateEnabled: true,
   ruminateIntervalHours: 24,
+  ruminateDailyTime: '', // '' = 按小时周期；'HH:MM' = 每天固定时间自动整理
   expiredPolicy: 'auto-archive', // 'auto-archive' | 'ask'
   ruminateAutoReflect: true,
 
@@ -89,6 +90,12 @@ function sanitizePatch(raw) {
   }
   if (raw.expiredPolicy === 'auto-archive' || raw.expiredPolicy === 'ask') {
     out.expiredPolicy = raw.expiredPolicy;
+  }
+  if (typeof raw.ruminateDailyTime === 'string') {
+    const t = raw.ruminateDailyTime.trim();
+    if (t === '' || /^([01]\d|2[0-3]):([0-5]\d)$/.test(t)) {
+      out.ruminateDailyTime = t;
+    }
   }
   return out;
 }

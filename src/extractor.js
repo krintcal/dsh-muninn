@@ -212,7 +212,7 @@ export function createExtractor({ store, db, vectorStore, graphRag, engineConfig
           db.upsertEntity(f.entity, 'concept');
         }
         if (id && vectorStore && typeof vectorStore.indexFact === 'function') {
-          void vectorStore.indexFact(id, f.content);
+          void vectorStore.indexFact(id, f.content).catch(() => undefined);
         }
         added += 1;
       } else if (persisted) {

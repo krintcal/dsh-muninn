@@ -715,6 +715,11 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           gateway.saveConfig(input.config ?? input);
           return { ok: true, action, gateway: gateway.getStatus() };
         }
+        if (action === 'set_autostart') {
+          const res = gateway.setDaemonAutoStart(Boolean(input.enabled));
+          if (!res?.ok) return { ok: false, action, error: res?.error || '开机自启设置失败', gateway: gateway.getStatus() };
+          return { ok: true, action, enabled: Boolean(res.enabled), gateway: gateway.getStatus() };
+        }
         if (action === 'start_qr') {
           const pid = typeof input.platform === 'string' && input.platform.trim() ? input.platform.trim() : 'weixin';
           return { ok: true, action, platform: pid, gateway: await gateway.startQrLogin(pid) };

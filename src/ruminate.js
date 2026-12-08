@@ -18,6 +18,36 @@ import { contentHash, toFtsTokens } from './db.js';
 import { LOCAL_HRR_MODEL } from './local-embedder.js';
 
 const HOUR_MS = 60 * 60 * 1000;
+const DAILY_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function parseDailyTime(value) {
+  const m = DAILY_TIME_RE.exec(String(value ?? '').trim());
+  if (!m) return null;
+  return { hour: Number(m[1]), minute: Number(m[2]), label: `${m[1]}:${m[2]}` };
+}
+
+export function computeDailySlot(dailyTime, lastRunMs = 0, now = Date.now()) {
+  const parsed = parseDailyTime(dailyTime);
+  if (!parsed) return null;
+  const d = new Date(now);
+  const todaySlot = new Date(d.getFullYear(), d.getMonth(), d.getDate(), parsed.hour, parsed.minute, 0, 0).getTime();
+  const yesterdaySlot = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1, parsed.hour, parsed.minute, 0, 0).getTime();
+  const latestSlot = now >= todaySlot ? todaySlot : yesterdaySlot;
+  const validLast = Number.isFinite(lastRunMs) && lastRunMs > 0 ? lastRunMs : 0;
+
+  // 若最近一次不晚于 now 的本地日历时点尚未执行：
+  //  - 已有历史运行记录且上次早于 latestSlot（含 23:59 跨零点到 00:02 的补跑）→ due: true
+  //  - 首次运行：今天已到点，或刚刚跨过昨晚设定时间 1 小时内 → due: true
+  const missedRecentSlot = validLast > 0 ? validLast < latestSlot : now >= todaySlot || now - latestSlot <= HOUR_MS;
+  if (missedRecentSlot) {
+    return { due: true, nextRunAt: new Date(latestSlot).toISOString(), slotMs: latestSlot };
+  }
+  const nextSlot =
+    now < todaySlot
+      ? todaySlot
+      : new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, parsed.hour, parsed.minute, 0, 0).getTime();
+  return { due: false, nextRunAt: new Date(nextSlot).toISOString(), slotMs: nextSlot };
+}
 
 function cosine(a, b) {
   if (!a || !b || a.length !== b.length || a.length === 0) return 0;
@@ -153,9 +183,11 @@ export function createRuminator({
 
   function getConfig() {
     const s = typeof settingsStore?.get === 'function' ? settingsStore.get() : {};
+    const dailyTime = parseDailyTime(s.ruminateDailyTime)?.label || '';
     return {
       enabled: s.ruminateEnabled !== false,
       intervalHours: Number(s.ruminateIntervalHours) > 0 ? Number(s.ruminateIntervalHours) : 24,
+      dailyTime,
       expiredPolicy: s.expiredPolicy === 'ask' ? 'ask' : 'auto-archive',
       dedupThreshold:
         Number(s.ruminateDedupThreshold) >= 0.6 && Number(s.ruminateDedupThreshold) <= 0.99
@@ -214,8 +246,15 @@ export function createRuminator({
     if (!cfg.enabled) return false;
     const st = readState();
     const lastMs = st.last_run_at ? Date.parse(st.last_run_at) : 0;
-    if (!lastMs || Number.isNaN(lastMs)) return true;
-    if (now - lastMs >= cfg.intervalHours * HOUR_MS) return true;
+
+    // 若设置了每日固定整理时间（HH:MM），优先按每天到点执行一次
+    if (cfg.dailyTime) {
+      const slot = computeDailySlot(cfg.dailyTime, Number.isNaN(lastMs) ? 0 : lastMs, now);
+      if (slot?.due) return true;
+    } else {
+      if (!lastMs || Number.isNaN(lastMs)) return true;
+      if (now - lastMs >= cfg.intervalHours * HOUR_MS) return true;
+    }
 
     // 阈值触发：至少间隔 1 小时防抖
     if (now - lastMs >= HOUR_MS) {
@@ -245,10 +284,14 @@ export function createRuminator({
     const st = readState();
     const cfg = getConfig();
     const lastMs = st.last_run_at ? Date.parse(st.last_run_at) : 0;
-    const nextRunAt =
-      cfg.enabled && lastMs && !Number.isNaN(lastMs)
-        ? new Date(lastMs + cfg.intervalHours * HOUR_MS).toISOString()
-        : null;
+    let nextRunAt = null;
+    if (cfg.enabled) {
+      if (cfg.dailyTime) {
+        nextRunAt = computeDailySlot(cfg.dailyTime, Number.isNaN(lastMs) ? 0 : lastMs)?.nextRunAt ?? null;
+      } else if (lastMs && !Number.isNaN(lastMs)) {
+        nextRunAt = new Date(lastMs + cfg.intervalHours * HOUR_MS).toISOString();
+      }
+    }
     return {
       status,
       running: status === 'running',
@@ -461,7 +504,7 @@ export function createRuminator({
       if (status === 'running') return;
       if (lastActivityAt > 0 && now - lastActivityAt < idleDebounceMs) return;
       if (!due(now)) return;
-      void run({ reason: 'scheduled', now });
+      void run({ reason: 'scheduled', now }).catch(() => undefined);
     }, tickMs);
     if (typeof timer.unref === 'function') timer.unref();
   }

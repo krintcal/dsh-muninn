@@ -354,12 +354,14 @@ export function registerTopbarRestart(ctx) {
             void (async () => {
               const started = await startHelper(target, dryRun, servingPort(req));
               if (started.helperPid === null) {
-                restarting = false;
-                restartFailed = String(started.error);
+                if (!dryRun) {
+                  restarting = false;
+                  restartFailed = String(started.error);
+                }
                 sendJson(res, 500, { ok: false, error: `启动重启助手失败：${String(started.error)}。DSH 未被关闭。` });
                 return;
               }
-              watchHelper(started.helperPid);
+              if (!dryRun) watchHelper(started.helperPid);
               sendJson(res, 200, {
                 ok: true,
                 dryRun,
@@ -368,7 +370,7 @@ export function registerTopbarRestart(ctx) {
                 token: BOOT_TOKEN,
               });
             })().catch((error) => {
-              restarting = false;
+              if (!dryRun) restarting = false;
               if (!res.headersSent) {
                 sendJson(res, 500, { ok: false, error: `重启失败：${String(error)}。DSH 未被关闭。` });
               } else {

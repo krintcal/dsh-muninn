@@ -5654,6 +5654,44 @@ window.__ModuleLoader__.load({
 										h(
 											"label",
 											{ style: fieldBox },
+											h("span", { style: labelStyle }, "每日定时整理时间（可选）"),
+											h(
+												"div",
+												{ style: { display: "flex", alignItems: "center", gap: T.space[2] } },
+												h(
+													"input",
+													withFocus({
+														type: "time",
+														"aria-label": "每日定时整理时间",
+														value: form.ruminateDailyTime || "",
+														style: { ...numInput, flex: 1 },
+														onChange: (e) => updateField("ruminateDailyTime", e.target.value),
+													}),
+												),
+												form.ruminateDailyTime
+													? h(
+															"button",
+															withFocus({
+																type: "button",
+																className: "dmn-ghost",
+																style: { ...ghostBtn, padding: `${T.space[1]} ${T.space[3]}` },
+																onClick: () => updateField("ruminateDailyTime", ""),
+															}),
+															"清空",
+														)
+													: null,
+											),
+											h(
+												"span",
+												{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
+												form.ruminateDailyTime
+													? `已开启每日 ${form.ruminateDailyTime} 自动整理`
+													: "留空则按左侧小时周期；设为如 03:00 则每天到点整理",
+											),
+										),
+										h(
+											"label",
+											{ style: fieldBox },
 											h("span", { style: labelStyle }, "过期临时记忆处理策略"),
 											h(
 												"select",
@@ -6662,6 +6700,7 @@ window.__ModuleLoader__.load({
 						}
 					}
 					else if (action === "configure_platform") notify.success("平台配置已保存");
+					else if (action === "set_autostart") notify.success(data.enabled ? "已开启网关守护进程开机自启动" : "已关闭网关守护进程开机自启动");
 					else if (action === "reconnect") notify.info("正在重连微信网关…");
 					else if (action === "disconnect") notify.info("已断开微信连接");
 					else if (action === "logout") notify.info("已退出微信登录");
@@ -7247,6 +7286,17 @@ window.__ModuleLoader__.load({
 											defaultOpen: false,
 										},
 										renderSwitch("enabled", "启用内置微信网关", "开启后随 DSH 自动维持长连接收发消息"),
+										gw && gw.daemon
+											? h(UiSwitch, {
+													checked: Boolean(gw.daemon.enabled),
+													disabled: Boolean(working) || !gw.daemon.supported,
+													label: "网关守护进程开机自启动",
+													desc: gw.daemon.supported
+														? `Windows 登录时无窗后台自启网关守护（计划任务 ${gw.daemon.taskName || "DSH-Muninn-Gateway"}，无需管理员权限）`
+														: gw.daemon.reason || "当前系统暂不支持计划任务开机自启",
+													onChange: (next) => void runAction("set_autostart", { enabled: next }),
+												})
+											: null,
 										h(
 											"div",
 											{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
@@ -7293,7 +7343,7 @@ window.__ModuleLoader__.load({
 											h(
 												"span",
 												{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-												"连发多条文字、图片或语音时自动重置倒计时并合并为一轮；末尾加 !! 可强制立即发送，加 .. 可加倍等待。",
+												"静默窗口内一次性收集完连续消息（文字、图片、语音）再合并发送；每发一条新消息都会自动刷新等待倒计时（末尾加 !! 立即发送，加 .. 本轮加倍等待）。",
 											),
 										),
 										h(

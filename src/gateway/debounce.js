@@ -43,6 +43,7 @@ export function createSlidingDebouncer({ timeoutMs = 6000, onFlush } = {}) {
       text: entry.texts.filter(Boolean).join('\n').trim(),
       media: entry.media.slice(),
       count: entry.count,
+      refreshCount: entry.refreshCount || 0,
       messages: entry.messages.slice(),
     };
   }
@@ -72,16 +73,33 @@ export function createSlidingDebouncer({ timeoutMs = 6000, onFlush } = {}) {
       return { kind: 'ignored' };
     }
 
+    const now = performance.now();
     let entry = buffers.get(key);
+    const isRefresh = Boolean(entry);
     if (!entry) {
-      entry = { texts: [], media: [], messages: [], count: 0, timer: null };
+      entry = {
+        texts: [],
+        media: [],
+        messages: [],
+        count: 0,
+        refreshCount: 0,
+        extended: false,
+        createdAt: now,
+        lastMessageAt: now,
+        expiresAt: now,
+        timer: null,
+      };
       buffers.set(key, entry);
+    } else {
+      entry.refreshCount += 1;
+      entry.lastMessageAt = now;
     }
 
     if (text) entry.texts.push(text);
     if (media.length > 0) entry.media.push(...media);
     entry.messages.push(msg);
     entry.count += 1;
+    if (control === 'extend') entry.extended = true;
 
     // 显式 !! 或静默窗口为 0 → 立即合并提交
     if (control === 'commit' || currentTimeoutMs <= 0) {
@@ -89,9 +107,10 @@ export function createSlidingDebouncer({ timeoutMs = 6000, onFlush } = {}) {
       return { kind: 'flushed', ...payload };
     }
 
-    // 重置滑动倒计时（`..` 加倍等待，方便长段构思）
+    // 每来新消息都重置滑动倒计时，一次性收集完对话再统一发送（`..` 在本窗口内保持加倍等待）
     clearTimer(entry);
-    const delay = control === 'extend' ? Math.min(120_000, currentTimeoutMs * 2) : currentTimeoutMs;
+    const delay = entry.extended ? Math.min(120_000, currentTimeoutMs * 2) : currentTimeoutMs;
+    entry.expiresAt = now + delay;
     entry.timer = setTimeout(() => {
       const payload = flush(key);
       if (payload && typeof onFlush === 'function') {
@@ -104,7 +123,21 @@ export function createSlidingDebouncer({ timeoutMs = 6000, onFlush } = {}) {
     }, delay);
     if (typeof entry.timer.unref === 'function') entry.timer.unref();
 
-    return { kind: 'buffered', count: entry.count, waitMs: delay };
+    return { kind: 'buffered', count: entry.count, refreshed: isRefresh, refreshCount: entry.refreshCount, waitMs: delay };
+  }
+
+  function getPendingDetails() {
+    const now = performance.now();
+    const out = [];
+    for (const [key, entry] of buffers.entries()) {
+      out.push({
+        key,
+        count: entry.count,
+        refreshCount: entry.refreshCount,
+        remainingMs: Math.max(0, Math.round(entry.expiresAt - now)),
+      });
+    }
+    return out;
   }
 
   function has(key) {
@@ -126,6 +159,7 @@ export function createSlidingDebouncer({ timeoutMs = 6000, onFlush } = {}) {
     cancel,
     has,
     pendingCount,
+    getPendingDetails,
     setTimeoutMs,
     getTimeoutMs,
     dispose,

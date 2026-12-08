@@ -127,7 +127,7 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
               userId,
               text,
               media: [],
-              messageId: `tg:${m.message_id}`,
+              messageId: `tg:${m.chat.id}:${m.message_id}`,
             });
           } catch (err) {
             log(`[gateway:telegram] 处理消息异常: ${err?.message ?? err}`);
@@ -151,7 +151,7 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
     }
     flushState();
     if (state.enabled && state.botToken) start();
-    else void stop();
+    else void stop().catch(() => undefined);
     return getStatus();
   }
 

@@ -57,8 +57,19 @@ try {
     $errLog = Join-Path $logDir "dsh-web-$today.err.log"
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $dshCmd.Source
-    $psi.Arguments = "web --profile $ProfileName --port $Port --no-open"
+    $dshSrc = $dshCmd.Source
+    $dshExt = [System.IO.Path]::GetExtension($dshSrc).ToLowerInvariant()
+    $dshArgs = "web --profile $ProfileName --port $Port --no-open"
+    if ($dshExt -eq ".ps1") {
+      $psi.FileName = Join-Path $PSHOME "powershell.exe"
+      $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$dshSrc`" $dshArgs"
+    } elseif ($dshExt -eq ".cmd" -or $dshExt -eq ".bat") {
+      $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "C:\Windows\System32\cmd.exe" }
+      $psi.Arguments = "/d /c `"`"$dshSrc`" $dshArgs`""
+    } else {
+      $psi.FileName = $dshSrc
+      $psi.Arguments = $dshArgs
+    }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true

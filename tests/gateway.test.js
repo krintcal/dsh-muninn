@@ -9,6 +9,7 @@ import { createMetaStore } from '../src/meta.js';
 import { createWebApi } from '../src/web.js';
 import { createSlidingDebouncer } from '../src/gateway/debounce.js';
 import { createGatewayBridge, isInQuietHours, splitNaturalSegments } from '../src/gateway/bridge.js';
+import { createDaemonController } from '../src/gateway/daemon.js';
 import { gatewayToolDefinition } from '../src/gateway/tool.js';
 import { encodeQrSvgPath } from '../src/gateway/qr.js';
 
@@ -285,6 +286,205 @@ test('gateway bridge: 桌面端/心跳主动回合自动投递微信 + NO_REPLY 
   assert.equal(toolRes.chatId, 'wx-user-1');
   assert.equal(sent.length, 3);
   assert.equal(sent[2].text, '定时任务汇报：晚报已就绪');
+
+  await bridge.dispose();
+});
+
+test('gateway daemon: Windows 开机自启开关注册/查询/移除与非 Windows 降级', () => {
+  let installed = false;
+  const envLog = [];
+  const ctrl = createDaemonController({
+    platform: 'win32',
+    profileName: 'desktop',
+    port: 9072,
+    dshHome: "C:\\mock-dsh\\user's’dir",
+    runner: (_bin, args, extraEnv) => {
+      envLog.push({ args, extraEnv });
+      const script = String(args[args.length - 1] || '');
+      if (script.includes('STATE:')) {
+        return { status: 0, stdout: installed ? 'STATE:3\n' : 'MISSING\n', stderr: '' };
+      }
+      if (script.includes('Register-ScheduledTask')) {
+        // 确认路径通过环境变量传入，未拼接进 -Command
+        assert.equal(extraEnv.MUNINN_DSH_HOME, "C:\\mock-dsh\\user's’dir");
+        assert.ok(!script.includes("user's"));
+        installed = true;
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (script.includes('DeleteTask')) {
+        const was = installed;
+        installed = false;
+        return { status: 0, stdout: was ? 'DELETED\n' : 'MISSING\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unknown' };
+    },
+  });
+
+  assert.equal(ctrl.getStatus().supported, true);
+  assert.equal(ctrl.getStatus().enabled, false);
+
+  const onRes = ctrl.setAutoStart(true);
+  assert.equal(onRes.ok, true);
+  assert.equal(onRes.enabled, true);
+  assert.equal(ctrl.refreshStatus().enabled, true);
+
+  const offRes = ctrl.setAutoStart(false);
+  assert.equal(offRes.ok, true);
+  assert.equal(offRes.enabled, false);
+  assert.equal(ctrl.refreshStatus().enabled, false);
+
+  const linuxCtrl = createDaemonController({ platform: 'linux' });
+  assert.equal(linuxCtrl.getStatus().supported, false);
+  assert.equal(linuxCtrl.setAutoStart(true).ok, false);
+});
+
+test('sliding debouncer: 连续消息每次刷新等待时间并在静默结束后一次性合并发送', async () => {
+  const flushed = [];
+  const deb = createSlidingDebouncer({
+    timeoutMs: 80,
+    onFlush: (key, payload) => flushed.push({ key, payload }),
+  });
+
+  const r1 = deb.ingest('c1', { text: '第一句' });
+  assert.equal(r1.kind, 'buffered');
+  assert.equal(r1.refreshed, false);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(flushed.length, 0);
+
+  // 新消息刷新倒计时
+  const r2 = deb.ingest('c1', { text: '第二句' });
+  assert.equal(r2.kind, 'buffered');
+  assert.equal(r2.refreshed, true);
+  assert.equal(r2.refreshCount, 1);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(flushed.length, 0);
+
+  // 第三条再次刷新倒计时
+  const r3 = deb.ingest('c1', { text: '第三句' });
+  assert.equal(r3.refreshCount, 2);
+  assert.equal(deb.getPendingDetails()[0].count, 3);
+
+  // 等待完整静默窗口结束 -> 一次性合并发送 1 次
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].payload.count, 3);
+  assert.equal(flushed[0].payload.refreshCount, 2);
+  assert.equal(flushed[0].payload.text, '第一句\n第二句\n第三句');
+  deb.dispose();
+});
+
+test('gateway interactions: 审批请求与多题交互提问转发至微信并即时回填宿主（绕过静默窗口）', async () => {
+  const dir = tmpDir('muninn-gw-interact-');
+  const sent = [];
+  const handlers = {};
+  const mockCtx = {
+    on(event, fn) {
+      handlers[event] = handlers[event] || [];
+      handlers[event].push(fn);
+      return () => {};
+    },
+    get() {
+      return undefined;
+    },
+  };
+
+  const bridge = createGatewayBridge({
+    ctx: mockCtx,
+    stateDir: dir,
+    cwd: dir,
+    channelFactory: () => ({
+      start: () => {},
+      stop: async () => {},
+      startQrLogin: async () => {},
+      logout: async () => {},
+      sendText: async (to, text) => sent.push({ to, text }),
+      sendTyping: async () => {},
+      getStatus: () => ({
+        status: 'connected',
+        statusMessage: '微信已连接',
+        connected: true,
+        hasToken: true,
+        allowedUserId: 'wx-u1',
+        qrUrl: '',
+        qrSvg: null,
+        lastError: '',
+      }),
+    }),
+  });
+
+  // 故意开 30s 静默窗口，验证审批/提问回复必须绕过静默窗口立即生效
+  bridge.saveConfig({ debounceSecs: 30 });
+  const win = await bridge.createWindow({ chatId: 'wx-u1', platform: 'weixin', title: '交互测试' });
+
+  // 1) 非 IM 会话的 approval/request 必须直接透传 next()
+  let nextCalled = false;
+  const nonImRes = await handlers['approval/request'][0](
+    { agent: { session: { id: 'desktop-session-1' } }, toolName: 'bash' },
+    () => {
+      nextCalled = true;
+      return 'fallback-desktop';
+    },
+  );
+  assert.equal(nextCalled, true);
+  assert.equal(nonImRes, 'fallback-desktop');
+
+  // 2) IM 会话的 approval/request：先记录 tool/call 参数，再触发审批并从微信回复「批准」
+  handlers['session/event'][0](
+    { id: win.sessionId },
+    { type: 'tool/call', data: { callId: 'call-1', arguments: { command: 'npm test' } } },
+  );
+  const approvalPromise = handlers['approval/request'][0](
+    { agent: { session: { id: win.sessionId } }, toolName: 'run_shell', callId: 'call-1', reason: '运行单元测试' },
+    () => 'should-not-call-next',
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /需要你的审批/);
+  assert.match(sent[0].text, /npm test/);
+
+  await bridge.onInboundMessage({ chatId: 'wx-u1', userId: 'wx-u1', text: '批准', messageId: 'app-1' });
+  const approvalVerdict = await approvalPromise;
+  assert.equal(approvalVerdict, 'allowed-once');
+  assert.equal(sent[sent.length - 1].text, '已批准。');
+
+  // 3) IM 会话的 user-questions/request：2 道题（单选 + 多选），从微信依次回复序号
+  const qPromise = handlers['user-questions/request'][0](
+    {
+      agent: { session: { id: win.sessionId } },
+      questions: [
+        {
+          id: 'q1',
+          header: '部署环境',
+          question: '要发布到哪个环境？',
+          options: [
+            { label: '测试环境', description: 'staging' },
+            { label: '生产环境', description: 'prod' },
+          ],
+        },
+        {
+          id: 'q2',
+          question: '同时开启哪些选项？',
+          multiSelect: true,
+          options: [{ label: '自动备份' }, { label: '发送通知' }, { label: '清理缓存' }],
+        },
+      ],
+    },
+    () => 'should-not-call-next',
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(sent[sent.length - 1].text, /1\/2/);
+  assert.match(sent[sent.length - 1].text, /2\. 生产环境/);
+
+  await bridge.onInboundMessage({ chatId: 'wx-u1', userId: 'wx-u1', text: '2', messageId: 'q-ans-1' });
+  assert.match(sent[sent.length - 1].text, /2\/2/);
+
+  await bridge.onInboundMessage({ chatId: 'wx-u1', userId: 'wx-u1', text: '1,3', messageId: 'q-ans-2' });
+  const answers = await qPromise;
+  assert.deepEqual(answers, [
+    { id: 'q1', selected: ['生产环境'] },
+    { id: 'q2', selected: ['自动备份', '清理缓存'] },
+  ]);
+  assert.equal(sent[sent.length - 1].text, '已收到回答，继续处理中…');
 
   await bridge.dispose();
 });

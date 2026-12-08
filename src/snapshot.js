@@ -65,7 +65,7 @@ export function renderLiveSnapshot({ store, layout, branch, activePaths, review,
   if (effectiveBranch === undefined && cwd) {
     effectiveBranch = cachedBranch(cwd);
     // 缓存过期就后台刷新；本 step 先用旧值（没有旧值就先不显示分支行）。
-    void primeBranch(cwd);
+    void primeBranch(cwd).catch(() => undefined);
   }
 
   const blocks = [];

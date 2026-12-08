@@ -10,7 +10,7 @@ import { shouldInjectFor } from '../index.js';
 import { openMemoryDb } from '../src/db.js';
 import { createPendingStore, applyRecord } from '../src/pending.js';
 import { createSettingsStore } from '../src/settings.js';
-import { createRuminator, splitLongEntry } from '../src/ruminate.js';
+import { createRuminator, splitLongEntry, computeDailySlot } from '../src/ruminate.js';
 import { createSoulStore } from '../src/soul.js';
 import { createGraphRag } from '../src/graph-rag.js';
 import { createPrefetcher } from '../src/prefetch.js';
@@ -251,4 +251,32 @@ test('生态增强：记忆温度四档衰减计算 + pinned 恒热 + 统一注�
   assert.match(prompt, /<!-- dsh-muninn:soul:end -->/);
   const stripped = stripInjectedBlocks(`${prompt}\n\n今天天气不错`);
   assert.equal(stripped, '今天天气不错');
+});
+
+test('每日定时记忆整理：ruminateDailyTime 配置校验与每日到点触发判定', () => {
+  const dir = tmpDir('muninn-daily-ruminate-');
+  const settingsStore = createSettingsStore(dir);
+  settingsStore.save({ ruminateDailyTime: '03:30' });
+  assert.equal(settingsStore.get().ruminateDailyTime, '03:30');
+  // 非法格式被忽略，保持原值
+  settingsStore.save({ ruminateDailyTime: '99:99' });
+  assert.equal(settingsStore.get().ruminateDailyTime, '03:30');
+
+  const baseDay = new Date(2026, 6, 10, 3, 0, 0, 0).getTime(); // 03:00
+  const at0335 = new Date(2026, 6, 10, 3, 35, 0, 0).getTime(); // 03:35
+  const at0340 = new Date(2026, 6, 10, 3, 40, 0, 0).getTime(); // 03:40
+
+  // 03:00 尚未到 03:30
+  assert.equal(computeDailySlot('03:30', 0, baseDay).due, false);
+  // 03:35 已到点且今日未跑过 -> due: true
+  assert.equal(computeDailySlot('03:30', 0, at0335).due, true);
+  // 03:36 跑完一次后，03:40 不再重复触发，下次预约明天 03:30
+  const after = computeDailySlot('03:30', at0335 + 60_000, at0340);
+  assert.equal(after.due, false);
+  assert.equal(new Date(after.nextRunAt).getDate(), 11);
+
+  // 跨零点补跑：设为 23:59，次日 00:02 轮询时若昨晚未跑应补跑一次
+  const afterMidnight = new Date(2026, 6, 11, 0, 2, 0, 0).getTime();
+  const prevDayNoon = new Date(2026, 6, 10, 12, 0, 0, 0).getTime();
+  assert.equal(computeDailySlot('23:59', prevDayNoon, afterMidnight).due, true);
 });

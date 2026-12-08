@@ -472,9 +472,12 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     const prev = outboundChains.get(toUserId) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(fn);
     outboundChains.set(toUserId, next);
-    next.finally(() => {
-      if (outboundChains.get(toUserId) === next) outboundChains.delete(toUserId);
-    });
+    // Node 24 下 .finally() 会返回新的拒绝态 Promise，必须挂 .catch 防止未捕获拒绝导致宿主崩溃
+    next
+      .finally(() => {
+        if (outboundChains.get(toUserId) === next) outboundChains.delete(toUserId);
+      })
+      .catch(() => undefined);
     return next;
   }
 
@@ -485,19 +488,38 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     const chunks = splitLongText(text);
     for (const chunk of chunks) {
       await enqueueOutbound(toUserId, async () => {
+        const postChunk = (contextToken) =>
+          request('/ilink/bot/sendmessage', {
+            msg: {
+              from_user_id: '',
+              to_user_id: toUserId,
+              client_id: `muninn-gw:${Date.now()}:${Math.floor(Math.random() * 1e6)}`,
+              message_type: 2,
+              message_state: 2,
+              context_token: contextToken,
+              item_list: [{ type: ITEM_TEXT, text_item: { text: chunk } }],
+            },
+            base_info: { channel_version: '1.0.0' },
+          });
+
         const contextToken = state.contextTokens[toUserId] ?? '';
-        await request('/ilink/bot/sendmessage', {
-          msg: {
-            from_user_id: '',
-            to_user_id: toUserId,
-            client_id: `muninn-gw:${Date.now()}:${Math.floor(Math.random() * 1e6)}`,
-            message_type: 2,
-            message_state: 2,
-            context_token: contextToken,
-            item_list: [{ type: ITEM_TEXT, text_item: { text: chunk } }],
-          },
-          base_info: { channel_version: '1.0.0' },
-        });
+        try {
+          await postChunk(contextToken);
+        } catch (err) {
+          // iLink ret=-2 (prepare failed) 常因 context_token 过期或瞬时抖动：清掉旧 token 或短暂退避后重试一次
+          if (err?.ret === -2) {
+            if (contextToken) {
+              delete state.contextTokens[toUserId];
+              flushState();
+              await postChunk('');
+              return;
+            }
+            await sleep(600, lifecycle?.signal);
+            await postChunk('');
+            return;
+          }
+          throw err;
+        }
       });
     }
   }

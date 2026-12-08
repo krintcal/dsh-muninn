@@ -529,7 +529,7 @@ export function createHeartbeatEngine({
     if (timer) return;
     const ms = Math.max(5_000, Number(pollIntervalMs) || DEFAULT_POLL_MS);
     timer = setInterval(() => {
-      void tick();
+      void tick().catch(() => undefined);
     }, ms);
     if (typeof timer.unref === 'function') timer.unref();
   }
