@@ -108,17 +108,44 @@ export function computeTemperature(rec, { halfLifeDays = 30, now = Date.now() } 
 export function createMetaStore(dir) {
   if (!dir) throw new Error('createMetaStore requires a dir');
   const filePath = path.join(dir, META_FILE);
+  let cached = null;
+  let cachedMtimeMs = -1;
+  let cachedSize = -1;
+  let cachedExists = false;
 
   function load() {
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch {
+      if (cached && !cachedExists) return cached;
+      cached = { version: 1, entries: {} };
+      cachedExists = false;
+      cachedMtimeMs = -1;
+      cachedSize = -1;
+      return cached;
+    }
+    if (cached && cachedExists && st.mtimeMs === cachedMtimeMs && st.size === cachedSize) {
+      return cached;
+    }
+    let next = { version: 1, entries: {} };
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') {
-        return parsed;
+        next = parsed;
       }
     } catch {
       /* 缺失或损坏按空索引处理 */
     }
-    return { version: 1, entries: {} };
+    cached = next;
+    cachedExists = true;
+    cachedMtimeMs = st.mtimeMs;
+    cachedSize = st.size;
+    return cached;
+  }
+
+  function loadMutable() {
+    return structuredClone(load());
   }
 
   function save(data) {
@@ -127,6 +154,16 @@ export function createMetaStore(dir) {
       const tmp = `${filePath}.tmp`;
       fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
       fs.renameSync(tmp, filePath);
+      cached = structuredClone(data);
+      cachedExists = true;
+      try {
+        const st = fs.statSync(filePath);
+        cachedMtimeMs = st.mtimeMs;
+        cachedSize = st.size;
+      } catch {
+        cachedMtimeMs = -1;
+        cachedSize = -1;
+      }
     } catch {
       /* 元数据写失败绝不阻塞真实记忆写入 */
     }
@@ -141,11 +178,11 @@ export function createMetaStore(dir) {
     },
 
     all() {
-      return load().entries;
+      return { ...load().entries };
     },
 
     recordAdd(target, entry, { source = 'tool', now = new Date(), ttl_days, valid_to } = {}) {
-      const data = load();
+      const data = loadMutable();
       const key = entryKey(target, entry);
       const iso = now.toISOString();
       const prev = data.entries[key];
@@ -167,7 +204,7 @@ export function createMetaStore(dir) {
     },
 
     recordPatch(target, beforeEntry, afterEntry, { source = 'tool', now = new Date(), ttl_days, valid_to } = {}) {
-      const data = load();
+      const data = loadMutable();
       const oldKey = entryKey(target, beforeEntry);
       const newKey = entryKey(target, afterEntry);
       const prev = data.entries[oldKey];
@@ -191,7 +228,7 @@ export function createMetaStore(dir) {
     },
 
     recordRemove(target, entry) {
-      const data = load();
+      const data = loadMutable();
       const key = entryKey(target, entry);
       if (data.entries[key]) {
         delete data.entries[key];
@@ -201,7 +238,7 @@ export function createMetaStore(dir) {
 
     recordHits(hits, { now = new Date() } = {}) {
       if (!Array.isArray(hits) || hits.length === 0) return;
-      const data = load();
+      const data = loadMutable();
       const iso = now.toISOString();
       let changed = false;
       for (const hit of hits) {
@@ -226,7 +263,7 @@ export function createMetaStore(dir) {
     },
 
     setPinned(target, entry, pinned) {
-      const data = load();
+      const data = loadMutable();
       const key = entryKey(target, entry);
       const now = new Date().toISOString();
       const prev = data.entries[key] ?? {
@@ -251,7 +288,7 @@ export function createMetaStore(dir) {
     },
 
     setExpiry(target, entry, { ttl_days, valid_to, now = new Date() } = {}) {
-      const data = load();
+      const data = loadMutable();
       const key = entryKey(target, entry);
       const iso = now.toISOString();
       const prev = data.entries[key] ?? {

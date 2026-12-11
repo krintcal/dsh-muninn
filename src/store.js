@@ -17,6 +17,7 @@ import path from 'node:path';
 
 import { extractTerms, jaccardSimilarity } from './tokenizer.js';
 import { findDocOverlap } from './doc-dedup.js';
+import { computeTemperature, entryKey } from './meta.js';
 
 export const ENTRY_DELIMITER = '\n§\n';
 
@@ -220,6 +221,8 @@ export class MemoryStore {
     budgetGatePercent = 85,
     cwd,
     docDedupMode = 'warn',
+    autoEvictOnLimit = false,
+    meta = null,
   } = {}) {
     if (!dir) throw new Error('MemoryStore requires a dir');
     this.dir = dir;
@@ -249,6 +252,9 @@ export class MemoryStore {
     // 0.19.0：项目文档（AGENTS.md / CLAUDE.md）感知去重（'warn' | 'reject' | 'off'）。
     this.cwd = typeof cwd === 'string' && cwd ? cwd : undefined;
     this.docDedupMode = docDedupMode === 'reject' || docDedupMode === 'off' ? docDedupMode : 'warn';
+    // 0.25.4：超限时自动将最冷非置顶旧条目冷归档至 archive/<track>.md（不丢数据，避免写满报错）。
+    this.autoEvictOnLimit = Boolean(autoEvictOnLimit);
+    this.meta = meta && typeof meta.get === 'function' ? meta : null;
   }
 
   /** 0.11.0：每条字符上限按轨取值——project/daily 是日志轨，允许更长的流水条目。 */
@@ -529,11 +535,94 @@ export class MemoryStore {
     };
   }
 
+  /** 幂等冷归档一条被挤出的旧记忆到 <dir>/archive/<target>.md，写入失败返回 false。 */
+  appendColdArchive(target, entry) {
+    try {
+      const archiveDir = path.join(this.dir, 'archive');
+      fs.mkdirSync(archiveDir, { recursive: true });
+      const archiveFile = path.join(archiveDir, `${target}.md`);
+      const existing = fs.existsSync(archiveFile)
+        ? fs.readFileSync(archiveFile, 'utf8').split(ENTRY_DELIMITER).map((s) => s.trim()).filter(Boolean)
+        : [];
+      if (!existing.includes(entry)) {
+        existing.push(entry);
+        const tmp = `${archiveFile}.tmp-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(tmp, existing.join(ENTRY_DELIMITER), 'utf8');
+        fs.renameSync(tmp, archiveFile);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 按温度从冷到热、同温按先进先出（旧的在前）排列可归档候选（自动跳过 pinned 与本次受保护条目）。 */
+  rankEvictCandidates(target, entries, protectedEntries = new Set()) {
+    const out = [];
+    const allMeta = this.meta && typeof this.meta.all === 'function' ? this.meta.all() : null;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (protectedEntries.has(entry)) continue;
+      const rec = allMeta ? allMeta[entryKey(target, entry)] ?? null : this.meta ? this.meta.get(target, entry) : null;
+      if (rec?.pinned === true) continue;
+      const temp = computeTemperature(rec);
+      out.push({ index: i, entry, chars: entry.length, score: temp.score, pinned: false });
+    }
+    out.sort((a, b) => a.score - b.score || a.index - b.index);
+    return out;
+  }
+
+  /** 为超限兜底报错生成精确的 Top-3 候选清理清单（带精确字数），减少模型盲猜重试。 */
+  evictCandidateSummary(target, entries, max = 3) {
+    const ranked = this.rankEvictCandidates(target, entries);
+    const pool = ranked.length
+      ? ranked.slice(0, max)
+      : entries
+          .map((entry, index) => ({
+            index,
+            entry,
+            chars: entry.length,
+            pinned: Boolean(this.meta?.get(target, entry)?.pinned),
+          }))
+          .sort((a, b) => b.chars - a.chars)
+          .slice(0, max);
+    const candidates = pool.map((c) => ({
+      chars: c.chars,
+      ...(c.pinned ? { pinned: true } : {}),
+      preview: this.clipEntry(c.entry, 96),
+    }));
+    const hint = candidates.length
+      ? ` Top candidates to remove/shorten: ${candidates
+          .map((c, idx) => `[${idx + 1}] ${c.chars} chars${c.pinned ? ' (pinned)' : ''} "${c.preview}"`)
+          .join('; ')}.`
+      : '';
+    return { candidates, hint };
+  }
+
+  /** 自动冷归档最冷的非置顶旧条目，直到总长度 <= limit；归档失败或无足够非置顶空间则返回 null。 */
+  evictToFit(target, entries, limit, protectedEntries = new Set(), { dryRun = false } = {}) {
+    if (!this.autoEvictOnLimit) return null;
+    const working = [...entries];
+    const evicted = [];
+    while (this.serialize(working).length > limit) {
+      const candidates = this.rankEvictCandidates(target, working, protectedEntries);
+      if (candidates.length === 0) return null;
+      const victim = candidates[0];
+      if (!dryRun && !this.appendColdArchive(target, victim.entry)) return null;
+      working.splice(victim.index, 1);
+      evicted.push(victim.entry);
+    }
+    if (working.length === 0) return null;
+    return { entries: working, evicted };
+  }
+
   overflow(target, entries, message) {
-    return new MemoryError(message, {
+    const { candidates, hint } = this.evictCandidateSummary(target, entries);
+    return new MemoryError(`${message}${hint}`, {
       success: false,
       target,
       ...this.currentPreview(entries),
+      ...(candidates.length ? { evict_candidates: candidates } : {}),
       usage: this.usageShort(target),
     });
   }
@@ -619,6 +708,8 @@ export class MemoryStore {
         );
       }
     }
+    let evictedEntries = [];
+    let budgetSoftWarning = '';
     this.write(target, (entries) => {
       const at = Number.isInteger(options && options.position) ? options.position : -1;
       const next = at >= 0 && at <= entries.length ? [...entries.slice(0, at), value, ...entries.slice(at)] : [...entries, value];
@@ -627,16 +718,25 @@ export class MemoryStore {
       if (!isLog && !skipGates && this.budgetGatePercent > 0 && total <= limit) {
         const percent = Math.round((total / limit) * 100);
         if (percent > this.budgetGatePercent) {
-          throw new MemoryError(
-            `${target} would be at ${percent}% (${fmt(total)}/${fmt(limit)} chars) right after this add — above the ` +
-              `${this.budgetGatePercent}% gate. Make room first in ONE 'operations' batch: patch stale or overly long ` +
-              'entries (see current_entries below) and add this entry in the same call — the limit is checked only on ' +
-              'the batch result.',
-            { success: false, target, ...this.currentPreview(entries), usage: this.usageShort(target) },
-          );
+          if (this.autoEvictOnLimit) {
+            budgetSoftWarning = `${target} is at ${percent}% (${fmt(total)}/${fmt(limit)} chars); coldest unpinned entries will auto-archive to archive/${target}.md when full.`;
+          } else {
+            throw new MemoryError(
+              `${target} would be at ${percent}% (${fmt(total)}/${fmt(limit)} chars) right after this add — above the ` +
+                `${this.budgetGatePercent}% gate. Make room first in ONE 'operations' batch: patch stale or overly long ` +
+                'entries (see current_entries below) and add this entry in the same call — the limit is checked only on ' +
+                'the batch result.',
+              { success: false, target, ...this.currentPreview(entries), usage: this.usageShort(target) },
+            );
+          }
         }
       }
       if (total > limit) {
+        const evictedRes = this.evictToFit(target, next, limit, new Set([value]));
+        if (evictedRes) {
+          evictedEntries = evictedRes.evicted;
+          return { entries: evictedRes.entries, message: 'Entry added.' };
+        }
         throw this.overflow(
           target,
           entries,
@@ -648,15 +748,26 @@ export class MemoryStore {
       }
       return { entries: next, message: 'Entry added.' };
     });
+    for (const ev of evictedEntries) {
+      this.logWrite(source, { action: 'remove', target, before: ev, after: null, reason: 'auto_evict_cold_archive' });
+    }
     this.logWrite(source, { action: 'add', target, before: null, after: value, content: value });
     const warnings = this.similarWarnings(target, value);
+    if (budgetSoftWarning) warnings.push(budgetSoftWarning);
     if (docOverlap) {
       warnings.push(`Already covered by ${docOverlap.file}: "${docOverlap.line}" — consider skipping or removing to save memory budget.`);
     }
     const extra = {};
     if (warnings.length) extra.warnings = warnings;
     if (docOverlap) extra.doc_overlap = docOverlap;
-    return this.respond(target, 'Entry added.', extra);
+    if (evictedEntries.length) {
+      extra.auto_archived_count = evictedEntries.length;
+      extra.auto_archived_entries = evictedEntries.map((e) => this.clipEntry(e, 100));
+    }
+    const msg = evictedEntries.length
+      ? `Entry added (auto-archived ${evictedEntries.length} coldest entries to archive/${target}.md to stay within limit).`
+      : 'Entry added.';
+    return this.respond(target, msg, extra);
   }
 
   /** 替换条目内的一个 span，条目其余原样保留（0.22.5 的 patch 语义）。 */
@@ -676,6 +787,7 @@ export class MemoryStore {
     this.checkContent(value, target);
     let extra = {};
     let fullBefore, fullAfter;
+    let evictedEntries = [];
     this.write(target, (entries) => {
       const idx = this.locateIn(entries, needle, 'patch', matchedEntry);
       const before = entries[idx];
@@ -687,23 +799,41 @@ export class MemoryStore {
           usage: this.usageShort(target),
         });
       }
-      const next = [...entries];
+      let next = [...entries];
       next[idx] = outcome.patched;
       const total = this.serialize(next).length;
       const limit = this.limit(target);
       if (total > limit) {
-        throw this.overflow(
-          target,
-          entries,
-          `Patch would put ${target} at ${fmt(total)}/${fmt(limit)} chars. Shorten the new text, or 'remove' other ` +
-            'stale or less important entries to make room (see current_entries below), then retry — all in this turn.',
-        );
+        const evictedRes = this.evictToFit(target, next, limit, new Set([outcome.patched]));
+        if (evictedRes) {
+          evictedEntries = evictedRes.evicted;
+          next = evictedRes.entries;
+        } else {
+          throw this.overflow(
+            target,
+            entries,
+            `Patch would put ${target} at ${fmt(total)}/${fmt(limit)} chars. Shorten the new text, or 'remove' other ` +
+              'stale or less important entries to make room (see current_entries below), then retry — all in this turn.',
+          );
+        }
       }
       fullBefore = before;
       fullAfter = outcome.patched;
-      extra = { patched_entry_before: this.clipEntry(before), patched_entry_after: this.clipEntry(outcome.patched) };
+      extra = {
+        patched_entry_before: this.clipEntry(before),
+        patched_entry_after: this.clipEntry(outcome.patched),
+        ...(evictedEntries.length
+          ? {
+              auto_archived_count: evictedEntries.length,
+              auto_archived_entries: evictedEntries.map((e) => this.clipEntry(e, 100)),
+            }
+          : {}),
+      };
       return { entries: next, extra, message: 'Entry patched.' };
     });
+    for (const ev of evictedEntries) {
+      this.logWrite(source, { action: 'remove', target, before: ev, after: null, reason: 'auto_evict_cold_archive' });
+    }
     this.logWrite(source, {
       action: 'patch',
       target,
@@ -714,7 +844,10 @@ export class MemoryStore {
     });
     const warnings = this.similarWarnings(target, fullAfter);
     if (warnings.length) extra = { ...extra, warnings };
-    return this.respond(target, 'Entry patched.', extra);
+    const msg = evictedEntries.length
+      ? `Entry patched (auto-archived ${evictedEntries.length} coldest entries to archive/${target}.md to stay within limit).`
+      : 'Entry patched.';
+    return this.respond(target, msg, extra);
   }
 
   /** 整条替换：old_text 只负责定位，不会把 span 拼进去（旧的 staged 记录重放用）。 */
@@ -779,7 +912,7 @@ export class MemoryStore {
   }
 
   /** 走一遍 batch 的 op 序列（不落盘）；返回 { entries: 结果数组, matched, produced }。 */
-  walkBatch(target, entries, operations, note) {
+  walkBatch(target, entries, operations, note, { dryRun = false } = {}) {
     const working = [...entries];
     const matched = []; // 每个 op 选中的完整条目（add 为 null）
     const produced = new Map(); // 1-based op 序号 -> patch 产出的新条目
@@ -872,14 +1005,27 @@ export class MemoryStore {
     }
     const total = this.serialize(working).length;
     const limit = this.limit(target);
+    let evicted = [];
     if (total > limit) {
-      throw this.batchFailure(
-        target,
-        `Applying all ${operations.length} operations ${overLimitMessage(total, limit, target)} more. Add removes or ` +
-          `shortening patches of other stale entries to the same batch, then retry.${note}`,
-      );
+      const protectedSet = new Set(changes.map((c) => c.after).filter(Boolean));
+      const evictedRes = this.evictToFit(target, working, limit, protectedSet, { dryRun });
+      if (evictedRes) {
+        evicted = evictedRes.evicted;
+        working.splice(0, working.length, ...evictedRes.entries);
+        for (const ev of evicted) {
+          changes.push({ action: 'remove', target, before: ev, after: null, reason: 'auto_evict_cold_archive' });
+        }
+      } else {
+        const { candidates, hint } = this.evictCandidateSummary(target, working);
+        throw this.batchFailure(
+          target,
+          `Applying all ${operations.length} operations ${overLimitMessage(total, limit, target)} more. Add removes or ` +
+            `shortening patches of other stale entries to the same batch, then retry.${hint}${note}`,
+          candidates.length ? { evict_candidates: candidates } : {},
+        );
+      }
     }
-    return { entries: working, matched, produced, changes };
+    return { entries: working, matched, produced, changes, evicted };
   }
 
   buildExtra(operations, matched, produced) {
@@ -916,14 +1062,23 @@ export class MemoryStore {
     const note = ' No operations were applied (batch is all-or-nothing).';
     let extra = {};
     let changes = [];
+    let evicted = [];
     this.write(target, (entries) => {
       const walk = this.walkBatch(target, entries, operations, note);
       changes = walk.changes;
+      evicted = walk.evicted || [];
       extra = this.buildExtra(operations, walk.matched, walk.produced);
+      if (evicted.length) {
+        extra.auto_archived_count = evicted.length;
+        extra.auto_archived_entries = evicted.map((e) => this.clipEntry(e, 100));
+      }
       return { entries: walk.entries, extra, message: `Applied ${operations.length} operation(s).` };
     });
     for (const change of changes) this.logWrite(source, change, true);
-    return this.respond(target, `Applied ${operations.length} operation(s).`, extra);
+    const msg = evicted.length
+      ? `Applied ${operations.length} operation(s) (auto-archived ${evicted.length} coldest entries to archive/${target}.md to stay within limit).`
+      : `Applied ${operations.length} operation(s).`;
+    return this.respond(target, msg, extra);
   }
 
   /** 干跑同一套 batch 逻辑，返回每个 op 钉住的完整条目（add 为 null）。 */
@@ -933,7 +1088,7 @@ export class MemoryStore {
     }
     return this.withLock(() => {
       const entries = this.readFresh(target);
-      const walk = this.walkBatch(target, entries, operations, '');
+      const walk = this.walkBatch(target, entries, operations, '', { dryRun: true });
       return { success: true, matched_entries: walk.matched };
     });
   }

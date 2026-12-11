@@ -374,19 +374,18 @@ window.__ModuleLoader__.load({
   transition: background-color 140ms ease;
 }
 [data-dmn-sidebar] .dmn-sb-row:hover {
-  background: ${T.color.hoverSubtle} !important;
+  background: ${T.color.bgLayer2} !important;
 }
 [data-dmn-sidebar] .dmn-sb-actions {
-  display: none;
+  display: none !important;
 }
 [data-dmn-sidebar] .dmn-sb-row:hover .dmn-sb-actions,
-[data-dmn-sidebar] .dmn-sb-row:focus-within .dmn-sb-actions,
 [data-dmn-sidebar] .dmn-sb-row[data-menu-open="1"] .dmn-sb-actions {
-  display: inline-flex;
+  display: inline-flex !important;
 }
 [data-dmn-sidebar] .dmn-sb-row:hover .dmn-sb-time,
 [data-dmn-sidebar] .dmn-sb-row[data-menu-open="1"] .dmn-sb-time {
-  display: none;
+  display: none !important;
 }
 #dmn-topbar-restart-host {
   position: fixed;
@@ -6255,7 +6254,7 @@ window.__ModuleLoader__.load({
 									? h(
 											"section",
 											{ id: "sec-quota", style: groupCard },
-											renderCardHead("记忆配额与写入门控", ["memoryCharLimit", "userCharLimit", "keyCharLimit", "entryCharLimit", "budgetGatePercent", "approvalMode"]),
+											renderCardHead("记忆配额与写入门控", ["memoryCharLimit", "userCharLimit", "keyCharLimit", "entryCharLimit", "budgetGatePercent", "autoEvictOnLimit", "approvalMode"]),
 											h(
 												"div",
 												{ style: fieldGrid },
@@ -6263,6 +6262,7 @@ window.__ModuleLoader__.load({
 												renderQuotaField("userCharLimit", "USER.md", "user"),
 												renderQuotaField("keyCharLimit", "KEY.md", "key"),
 											),
+											renderToggle("autoEvictOnLimit", "超限时自动冷归档最冷条目", "单轨写满时自动将最冷的非置顶旧记忆归档至 archive/（可检索不丢失），避免写入失败报错"),
 											h(
 												"div",
 												{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[4], flexWrap: "wrap", borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3] } },
@@ -10064,35 +10064,132 @@ window.__ModuleLoader__.load({
 					return () => clearInterval(t);
 				}, [load]);
 
-				const openSession = (sessionId) => {
+				const [selectedId, setSelectedId] = react.useState("");
+				const [menuPos, setMenuPos] = react.useState(null);
+
+				react.useEffect(() => {
+					if (!menuId) return;
+					const close = (e) => {
+						if (e && e.type === "mousedown" && e.target && typeof e.target.closest === "function" && e.target.closest("[data-dmn-sb-menu]")) return;
+						setMenuId("");
+						setMenuPos(null);
+						setConfirmDeleteId("");
+					};
+					const onKey = (e) => {
+						if (e.key === "Escape") close();
+					};
+					window.addEventListener("mousedown", close, true);
+					window.addEventListener("scroll", close, true);
+					window.addEventListener("keydown", onKey, true);
+					return () => {
+						window.removeEventListener("mousedown", close, true);
+						window.removeEventListener("scroll", close, true);
+						window.removeEventListener("keydown", onKey, true);
+					};
+				}, [menuId]);
+
+				const openMenuAt = (sessionId, anchorRect) => {
+					setConfirmDeleteId("");
+					if (menuId === sessionId) {
+						setMenuId("");
+						setMenuPos(null);
+						return;
+					}
+					const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+					const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+					const menuW = 120;
+					const estH = 116;
+					const openUp = anchorRect.bottom + estH > vh - 8;
+					const left = Math.max(8, Math.min(anchorRect.right - menuW, vw - menuW - 8));
+					setMenuPos({
+						left,
+						top: openUp ? undefined : Math.round(anchorRect.bottom + 4),
+						bottom: openUp ? Math.round(vh - anchorRect.top + 4) : undefined,
+					});
+					setMenuId(sessionId);
+				};
+
+				const fmtRelative = (iso) => {
+					if (!iso) return "";
+					const ms = Date.parse(iso);
+					if (Number.isNaN(ms)) return "";
+					const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+					if (diffSec < 60) return "刚刚";
+					const mins = Math.floor(diffSec / 60);
+					if (mins < 60) return `${mins}分钟`;
+					const hrs = Math.floor(mins / 60);
+					if (hrs < 24) return `${hrs}小时`;
+					const days = Math.floor(hrs / 24);
+					return `${days}天`;
+				};
+
+				const dispatchHostOpen = (targetId) => {
+					try {
+						const sessSvc = ctx.get?.("sessions") || ctx.sessions;
+						if (sessSvc && typeof sessSvc.open === "function") {
+							sessSvc.open(targetId);
+							return true;
+						}
+						if (typeof hostOpenSession === "function") {
+							hostOpenSession(targetId);
+							return true;
+						}
+						const lf = layoutFace || ctx.layout || ctx.get?.("layout");
+						if (lf && typeof lf.selectSession === "function") {
+							lf.selectSession(targetId);
+							return true;
+						}
+						const nav = ctx.get?.("navigation") || ctx.get?.("router");
+						if (nav && typeof nav.openSession === "function") {
+							nav.openSession(targetId);
+							return true;
+						}
+						if (typeof window !== "undefined") {
+							window.location.hash = `#/session/${encodeURIComponent(targetId)}`;
+							return true;
+						}
+					} catch {
+						/* ignore */
+					}
+					return false;
+				};
+
+				const openSession = async (sessionId) => {
+					setSelectedId(sessionId);
 					setMenuId("");
+					setMenuPos(null);
 					setUnreadIds((u) => {
 						if (!u[sessionId]) return u;
 						const next = { ...u };
 						delete next[sessionId];
 						return next;
 					});
+					let targetId = sessionId;
 					try {
-						if (typeof hostOpenSession === "function") {
-							hostOpenSession(sessionId);
-							return;
-						}
-						const lf = layoutFace || ctx.layout || ctx.get?.("layout");
-						if (lf && typeof lf.selectSession === "function") {
-							lf.selectSession(sessionId);
-							return;
-						}
-						const nav = ctx.get?.("navigation") || ctx.get?.("router");
-						if (nav && typeof nav.openSession === "function") {
-							nav.openSession(sessionId);
-							return;
-						}
-						if (typeof window !== "undefined") {
-							window.location.hash = `#/session/${encodeURIComponent(sessionId)}`;
+						const sessSvc = ctx.get?.("sessions") || ctx.sessions;
+						const listed = sessSvc?.list?.getSnapshot?.()?.byId;
+						if (listed && !listed[sessionId]) {
+							// 空白/尚未在宿主实体化的频道窗口：先让后端 agents.create 实体化，再切入会话
+							const res = await fetchJson(API.gateway, { action: "ensure_window", sessionId });
+							if (res && res.ok !== false) {
+								if (res.gateway) setGw(res.gateway);
+								if (res.window && res.window.sessionId) {
+									targetId = res.window.sessionId;
+									setSelectedId(targetId);
+								}
+							}
+							// 等待客户端 sessions.list 收到宿主推送（最多 400ms）
+							if (typeof sessSvc?.list?.getSnapshot === "function") {
+								for (let i = 0; i < 8; i++) {
+									if (sessSvc.list.getSnapshot()?.byId?.[targetId]) break;
+									await new Promise((r) => setTimeout(r, 50));
+								}
+							}
 						}
 					} catch {
 						/* ignore */
 					}
+					dispatchHostOpen(targetId);
 				};
 
 				const platformBadge = (p) => {
@@ -10112,9 +10209,47 @@ window.__ModuleLoader__.load({
 					try {
 						const d = await fetchJson(API.gateway, body);
 						if (d && d.ok !== false && d.gateway) setGw(d.gateway);
+						return d;
 					} catch {
-						/* ignore */
+						return null;
 					}
+				};
+
+				const createAndOpen = async (platform, chatId) => {
+					const d = await quickAction({ action: "create_window", platform, chatId });
+					if (d && d.window && d.window.sessionId) {
+						void openSession(d.window.sessionId);
+					}
+				};
+
+				const primaryGroup = groups[0] || null;
+				const rowActBtn = {
+					border: "none",
+					background: "transparent",
+					color: T.color.textTertiary,
+					width: "22px",
+					height: "22px",
+					padding: 0,
+					borderRadius: T.radius.xs,
+					display: "inline-flex",
+					alignItems: "center",
+					justifyContent: "center",
+					cursor: "pointer",
+					flexShrink: 0,
+				};
+				const iconBtnStyle = {
+					border: "none",
+					background: "transparent",
+					width: "28px",
+					height: "28px",
+					padding: 0,
+					borderRadius: T.radius.pill,
+					color: T.color.textSecondary,
+					display: "inline-flex",
+					alignItems: "center",
+					justifyContent: "center",
+					cursor: "pointer",
+					flexShrink: 0,
 				};
 
 				return h(
@@ -10128,10 +10263,11 @@ window.__ModuleLoader__.load({
 							boxSizing: "border-box",
 							display: "flex",
 							flexDirection: "column",
-							gap: T.space[2],
-							padding: `${T.space[1]} ${T.space[2]}`,
+							gap: T.space[1],
+							padding: `0 ${T.space[2]}`,
 						},
 					},
+					// 顶栏：完全对齐原生「工作区 ⌄」+ 右侧 3 枚 28px 线性图标按钮
 					h(
 						"div",
 						{
@@ -10142,41 +10278,107 @@ window.__ModuleLoader__.load({
 								gap: T.space[2],
 								width: "100%",
 								minWidth: 0,
-								boxSizing: "border-box",
-								padding: `${T.space[1]} ${T.space[2]}`,
-								borderRadius: T.radius.sm,
-								background: T.color.bgLayer1,
-								fontSize: T.font.xs,
-								color: T.color.textSecondary,
+								height: "30px",
+								padding: `0 ${T.space[1]}`,
 							},
 						},
-						h(
-							"span",
-							{ style: { display: "inline-flex", alignItems: "center", gap: T.space[2], minWidth: 0, overflow: "hidden" } },
-							h(UiStatusDot, { tone: (wx && wx.connected) || (tg && tg.connected) ? "success" : "muted", size: 7 }),
-							h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, wx && wx.connected ? "微信在线" : tg && tg.connected ? "TG 在线" : "未连接"),
-						),
 						h(
 							"button",
 							withFocus({
 								type: "button",
-								style: { ...ghostBtn, padding: `0 ${T.space[2]}`, fontSize: T.font.xs, flexShrink: 0 },
+								title: "打开频道连接管理",
+								style: {
+									display: "inline-flex",
+									alignItems: "center",
+									gap: T.space[2],
+									height: "28px",
+									padding: `0 ${T.space[3]}`,
+									borderRadius: T.radius.sm,
+									border: "none",
+									background: "transparent",
+									color: T.color.textSecondary,
+									font: "inherit",
+									fontSize: T.font.md,
+									fontWeight: 500,
+									cursor: "pointer",
+									minWidth: 0,
+								},
 								onClick: onOpenGateway,
 							}),
-							"管理",
+							h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, wx && wx.connected ? "微信在线" : tg && tg.connected ? "TG 在线" : "频道"),
+							h(
+								"svg",
+								{ width: "12", height: "12", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" },
+								h("polyline", { points: "6 9 12 15 18 9" }),
+							),
+						),
+						h(
+							"div",
+							{ style: { display: "inline-flex", alignItems: "center", gap: T.space[1], flexShrink: 0 } },
+							h(
+								"button",
+								withFocus({
+									type: "button",
+									title: wx && wx.connected ? "微信通道在线" : tg && tg.connected ? "Telegram 通道在线" : "未连接通道",
+									style: iconBtnStyle,
+									onClick: onOpenGateway,
+								}),
+								h(
+									"svg",
+									{ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: (wx && wx.connected) || (tg && tg.connected) ? T.color.success : "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+									h("path", { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }),
+									h("path", { d: "M13.73 21a2 2 0 0 1-3.46 0" }),
+								),
+							),
+							h(
+								"button",
+								withFocus({
+									type: "button",
+									title: "频道连接与节奏设置",
+									style: iconBtnStyle,
+									onClick: onOpenGateway,
+								}),
+								h(
+									"svg",
+									{ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+									h("line", { x1: "4", y1: "6", x2: "20", y2: "6" }),
+									h("line", { x1: "4", y1: "12", x2: "20", y2: "12" }),
+									h("line", { x1: "4", y1: "18", x2: "20", y2: "18" }),
+									h("circle", { cx: "9", cy: "6", r: "2", fill: "currentColor" }),
+									h("circle", { cx: "15", cy: "12", r: "2", fill: "currentColor" }),
+									h("circle", { cx: "10", cy: "18", r: "2", fill: "currentColor" }),
+								),
+							),
+							primaryGroup
+								? h(
+										"button",
+										withFocus({
+											type: "button",
+											title: `新建${primaryGroup.label}聊天窗口`,
+											style: iconBtnStyle,
+											onClick: () => void createAndOpen(primaryGroup.platform, primaryGroup.chatId),
+										}),
+										h(
+											"svg",
+											{ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+											h("path", { d: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }),
+											h("path", { d: "M18 3v6M15 6h6" }),
+										),
+									)
+								: null,
 						),
 					),
 					loading && !gw
 						? h("div", { style: { ...muted, padding: T.space[2] } }, "加载频道…")
 						: groups.length === 0
-							? h("div", { style: { ...muted, padding: T.space[2], lineHeight: T.line.base } }, "暂无频道会话，点上方「管理」扫码连接。")
+							? h("div", { style: { ...muted, padding: T.space[2], lineHeight: T.line.base } }, "暂无频道会话，点上方按钮扫码连接。")
 							: groups.map((grp) =>
 									h(
 										"div",
-										{ key: grp.platform, style: { display: "flex", flexDirection: "column", gap: T.space[1], width: "100%", minWidth: 0 } },
+										{ key: grp.platform, style: { display: "flex", flexDirection: "column", gap: "1px", width: "100%", minWidth: 0, marginTop: T.space[2] } },
 										h(
 											"div",
-											{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[1], width: "100%", minWidth: 0, padding: `${T.space[1]} ${T.space[1]} 0` } },
+											{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[1], width: "100%", minWidth: 0, height: "26px", padding: `0 ${T.space[3]}` } },
 											h(
 												"button",
 												withFocus({
@@ -10185,14 +10387,14 @@ window.__ModuleLoader__.load({
 														border: "none",
 														background: "transparent",
 														padding: 0,
-														color: T.color.textTertiary,
+														color: T.color.textSecondary,
 														font: "inherit",
-														fontSize: T.font.xs,
-														fontWeight: 600,
+														fontSize: T.font.md,
+														fontWeight: 500,
 														cursor: "pointer",
 														display: "inline-flex",
 														alignItems: "center",
-														gap: T.space[1],
+														gap: T.space[2],
 														minWidth: 0,
 														overflow: "hidden",
 														textOverflow: "ellipsis",
@@ -10200,16 +10402,30 @@ window.__ModuleLoader__.load({
 													},
 													onClick: () => toggleGroup(grp.platform),
 												}),
-												collapsed[grp.platform] ? "▸" : "▾",
-												`${grp.label} · ${grp.windows.length}`,
+												h("span", null, grp.label),
+												h(
+													"svg",
+													{
+														width: "12",
+														height: "12",
+														viewBox: "0 0 24 24",
+														fill: "none",
+														stroke: "currentColor",
+														strokeWidth: "2",
+														strokeLinecap: "round",
+														strokeLinejoin: "round",
+														style: { transform: collapsed[grp.platform] ? "rotate(-90deg)" : "none", opacity: 0.7 },
+													},
+													h("polyline", { points: "6 9 12 15 18 9" }),
+												),
 											),
 											h(
 												"button",
 												withFocus({
 													type: "button",
-													style: { ...ghostBtn, padding: `0 ${T.space[2]}`, fontSize: T.font.xs, flexShrink: 0 },
+													style: { ...rowActBtn, opacity: 0.5 },
 													title: `新建${grp.label}聊天窗口`,
-													onClick: () => void quickAction({ action: "create_window", platform: grp.platform, chatId: grp.chatId }),
+													onClick: () => void createAndOpen(grp.platform, grp.chatId),
 												}),
 												"+",
 											),
@@ -10224,17 +10440,20 @@ window.__ModuleLoader__.load({
 															"data-menu-open": menuId === s.sessionId ? "1" : "0",
 															onContextMenu: (e) => {
 																e.preventDefault();
-																setConfirmDeleteId("");
-																setMenuId((cur) => (cur === s.sessionId ? "" : s.sessionId));
+																openMenuAt(s.sessionId, { top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX + 120 });
 															},
 															style: {
 																position: "relative",
 																width: "100%",
 																minWidth: 0,
+																height: "30px",
+																minHeight: "30px",
+																display: "flex",
+																alignItems: "center",
 																boxSizing: "border-box",
-																padding: `${T.space[2]} ${T.space[2]}`,
+																padding: `0 ${T.space[3]}`,
 																borderRadius: T.radius.sm,
-																background: s.active ? T.color.hoverSubtle : "transparent",
+																background: selectedId === s.sessionId ? T.color.bgLayer2 : "transparent",
 															},
 														},
 														renamingId === s.sessionId
@@ -10296,25 +10515,44 @@ window.__ModuleLoader__.load({
 																				padding: 0,
 																				border: "none",
 																				background: "transparent",
-																				color: T.color.text,
+																				color: selectedId === s.sessionId || unreadIds[s.sessionId] ? T.color.text : T.color.textSecondary,
 																				cursor: "pointer",
 																				textAlign: "left",
 																				font: "inherit",
-																				fontSize: T.font.sm,
-																				fontWeight: s.active || unreadIds[s.sessionId] ? 600 : 400,
+																				fontSize: T.font.md,
+																				fontWeight: selectedId === s.sessionId || unreadIds[s.sessionId] ? 500 : 400,
 																			},
-																			onClick: () => openSession(s.sessionId),
+																			onClick: (e) => {
+																				e.currentTarget?.blur?.();
+																				void openSession(s.sessionId);
+																			},
 																		}),
-																		h(UiStatusDot, {
-																			tone: unreadIds[s.sessionId] ? "success" : s.active ? "accent" : "muted",
-																			size: 6,
-																		}),
+																		unreadIds[s.sessionId]
+																			? h(UiStatusDot, { tone: "success", size: 6 })
+																			: s.active
+																				? h(
+																						"svg",
+																						{
+																							width: "13",
+																							height: "13",
+																							viewBox: "0 0 24 24",
+																							fill: "none",
+																							stroke: T.color.textTertiary,
+																							strokeWidth: "1.8",
+																							strokeLinecap: "round",
+																							strokeLinejoin: "round",
+																							style: { flexShrink: 0 },
+																						},
+																						h("circle", { cx: "12", cy: "12", r: "9" }),
+																						h("polyline", { points: "12 7 12 12 15 14" }),
+																					)
+																				: h("span", { style: { width: "13px", flexShrink: 0 } }),
 																		h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: 1 } }, s.title || `${platformBadge(s.platform)}对话`),
 																	),
 																	h(
 																		"span",
 																		{ className: "dmn-sb-time", style: { fontSize: T.font.xs, color: T.color.textTertiary, flexShrink: 0 } },
-																		s.lastActiveAt ? s.lastActiveAt.slice(5, 10) : "",
+																		fmtRelative(s.lastActiveAt),
 																	),
 																	h(
 																		"span",
@@ -10323,29 +10561,72 @@ window.__ModuleLoader__.load({
 																			"button",
 																			withFocus({
 																				type: "button",
-																				"aria-label": "窗口操作",
-																				style: { ...ghostBtn, padding: `0 ${T.space[2]}`, fontSize: T.font.xs },
+																				"aria-label": "更多操作",
+																				title: "更多操作",
+																				style: rowActBtn,
 																				onClick: (e) => {
 																					e.stopPropagation();
-																					setConfirmDeleteId("");
-																					setMenuId((cur) => (cur === s.sessionId ? "" : s.sessionId));
+																					const rect = e.currentTarget.getBoundingClientRect();
+																					e.currentTarget?.blur?.();
+																					openMenuAt(s.sessionId, rect);
 																				},
 																			}),
 																			"⋯",
 																		),
+																		h(
+																			"button",
+																			withFocus({
+																				type: "button",
+																				"aria-label": "归档窗口",
+																				title: "归档窗口",
+																				style: rowActBtn,
+																				onClick: (e) => {
+																					e.stopPropagation();
+																					void quickAction({ action: "archive_window", sessionId: s.sessionId });
+																				},
+																			}),
+																			h(
+																				"svg",
+																				{ width: "13", height: "13", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+																				h("rect", { x: "3", y: "4", width: "18", height: "4", rx: "1" }),
+																				h("path", { d: "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" }),
+																				h("line", { x1: "10", y1: "12", x2: "14", y2: "12" }),
+																			),
+																		),
+																		h(
+																			"button",
+																			withFocus({
+																				type: "button",
+																				"aria-label": s.active ? "当前接收消息" : "设为当前接收窗口",
+																				title: s.active ? "当前接收消息" : "设为当前接收窗口",
+																				style: { ...rowActBtn, color: s.active ? T.color.text : T.color.textTertiary },
+																				onClick: (e) => {
+																					e.stopPropagation();
+																					e.currentTarget?.blur?.();
+																					if (!s.active) void quickAction({ action: "switch_window", sessionId: s.sessionId });
+																				},
+																			}),
+																			h(
+																				"svg",
+																				{ width: "13", height: "13", viewBox: "0 0 24 24", fill: s.active ? "currentColor" : "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+																				h("path", { d: "M12 17v5" }),
+																				h("path", { d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" }),
+																			),
+																		),
 																	),
 																),
-														menuId === s.sessionId
+														menuId === s.sessionId && menuPos
 															? h(
 																	"div",
 																	{
+																		"data-dmn-sb-menu": "",
 																		style: {
-																			position: "absolute",
-																			right: T.space[1],
-																			top: "100%",
-																			marginTop: T.space[1],
-																			zIndex: 20,
-																			minWidth: "108px",
+																			position: "fixed",
+																			left: `${menuPos.left}px`,
+																			...(menuPos.top !== undefined ? { top: `${menuPos.top}px` } : {}),
+																			...(menuPos.bottom !== undefined ? { bottom: `${menuPos.bottom}px` } : {}),
+																			zIndex: 9999,
+																			minWidth: "116px",
 																			padding: T.space[1],
 																			borderRadius: T.radius.md,
 																			background: T.color.bgBase,

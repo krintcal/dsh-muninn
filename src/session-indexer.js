@@ -125,13 +125,18 @@ function parseSessionFile(filePath, sessionId) {
   return { lineageRoot, source, model, startedAt, messages };
 }
 
-/** 增量扫描 sessionsDir，仅重索引新增或发生变化的会话文件。 */
-export function syncSessionIndex(memDb, { sessionsDir = defaultSessionsDir(), maxFiles = 200 } = {}) {
+/** 增量扫描 sessionsDir，仅重索引新增或发生变化的会话文件，并清理落出窗口的旧会话索引防止 memory.db 无限膨胀。 */
+export function syncSessionIndex(
+  memDb,
+  { sessionsDir = defaultSessionsDir(), maxFiles = 500, prune = true, vacuumThreshold = 10 } = {},
+) {
   if (!memDb || !memDb.db || !sessionsDir || !fs.existsSync(sessionsDir)) {
-    return { scanned: 0, indexed: 0, skipped: 0 };
+    return { scanned: 0, indexed: 0, skipped: 0, pruned: 0 };
   }
   const db = memDb.db;
   const getState = db.prepare('SELECT mtime_ms, file_size FROM session_index_state WHERE session_id = ?');
+  const listStates = db.prepare('SELECT session_id FROM session_index_state');
+  const delState = db.prepare('DELETE FROM session_index_state WHERE session_id = ?');
   const upsertState = db.prepare(`
     INSERT INTO session_index_state (session_id, file_path, mtime_ms, file_size, lineage_root, source, model, started_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -237,7 +242,44 @@ export function syncSessionIndex(memDb, { sessionsDir = defaultSessionsDir(), ma
     }
   }
 
-  return { scanned: slice.length, indexed, skipped };
+  let pruned = 0;
+  if (prune) {
+    try {
+      const keepIds = new Set(slice.map((c) => c.sessionId));
+      const existingRows = listStates.all();
+      const staleIds = existingRows.map((r) => r.session_id).filter((sid) => sid && !keepIds.has(sid));
+      if (staleIds.length > 0) {
+        db.exec('BEGIN');
+        for (const sid of staleIds) {
+          delFts.run(sid);
+          delMsgs.run(sid);
+          delState.run(sid);
+        }
+        db.exec('COMMIT');
+        pruned = staleIds.length;
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          /* 内存库不支持 wal_checkpoint，静默跳过 */
+        }
+        if (vacuumThreshold > 0 && pruned >= vacuumThreshold) {
+          try {
+            db.exec('VACUUM;');
+          } catch {
+            /* VACUUM 失败不影响主流程 */
+          }
+        }
+      }
+    } catch {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  return { scanned: slice.length, indexed, skipped, pruned };
 }
 
 function clipContent(text, max = READ_MAX_CONTENT) {

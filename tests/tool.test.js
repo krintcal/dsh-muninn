@@ -93,7 +93,7 @@ test('happy path：add 落盘且结果不回显条目内容', () => {
 });
 
 test('超限返回 success:false 与 current_entries', () => {
-  const { tool } = setup({ memoryCharLimit: 30 });
+  const { tool } = setup({ memoryCharLimit: 30, autoEvictOnLimit: false });
   tool.execute({ target: 'memory', action: 'add', content: 'aaaaaaaaaa' }, {});
   const res = tool.execute({ target: 'memory', action: 'add', content: 'b'.repeat(30) }, {});
   assert.equal(res.success, false);

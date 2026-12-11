@@ -1119,6 +1119,89 @@ export function createGatewayBridge({
     }
   }
 
+  async function materializeWindowSession(win) {
+    if (!win || !win.sessionId) return win;
+    const agents = getService('agents');
+    if (!agents || typeof agents.create !== 'function') return win;
+
+    // 已是宿主 live agent，直接登记句柄返回
+    if (typeof agents.get === 'function') {
+      const liveAgent = agents.get(win.sessionId);
+      if (liveAgent) {
+        liveHandles.set(win.sessionId, { sessionId: win.sessionId, agent: liveAgent, dispose: async () => {} });
+        return win;
+      }
+    }
+
+    const defaultModel = getService('agentDefaultModel')?.currentSelection?.() || {};
+    const presets = getService('agentPresets');
+    const agentOptions = {
+      ...(defaultModel.provider ? { provider: defaultModel.provider } : {}),
+      ...(defaultModel.model ? { model: defaultModel.model } : {}),
+    };
+    const presetSetup = async (agentCtx) => {
+      if (presets && typeof presets.mount === 'function') {
+        await presets.mount(agentCtx, 'standard').catch(() => undefined);
+      }
+    };
+
+    // 先尝试 resume 已有持久化会话
+    if (typeof agents.resume === 'function') {
+      try {
+        const resumed = await agents.resume({
+          resumeSessionId: win.sessionId,
+          agentOptions,
+          setup: presetSetup,
+        });
+        if (resumed?.agent) {
+          liveHandles.set(win.sessionId, {
+            sessionId: win.sessionId,
+            agent: resumed.agent,
+            dispose: resumed.dispose ?? (async () => {}),
+          });
+          return win;
+        }
+      } catch {
+        /* 尚未在宿主持久化，下面走 create 实体化 */
+      }
+    }
+
+    // 在宿主真实创建会话，让侧栏点击立即可切换打开
+    try {
+      const doCreate = () =>
+        agents.create({
+          sessionId: win.sessionId,
+          meta: {
+            cwd: win.cwd || cwd || process.cwd(),
+            agentPreset: 'standard',
+            ...(win.title ? { title: win.title } : {}),
+          },
+          agentOptions,
+          setup: presetSetup,
+        });
+      const created = await (typeof agents.withoutInitiator === 'function' ? agents.withoutInitiator(doCreate) : doCreate());
+      const actualId = created?.agent?.session?.id || created?.agent?.session?.header?.id || win.sessionId;
+      if (actualId && actualId !== win.sessionId) {
+        const oldId = win.sessionId;
+        win.sessionId = actualId;
+        if (win.chatId && sessionState.activeByChat[win.chatId] === oldId) {
+          sessionState.activeByChat[win.chatId] = actualId;
+        }
+        saveSessions();
+      }
+      if (created?.agent) {
+        liveHandles.set(win.sessionId, {
+          sessionId: win.sessionId,
+          agent: created.agent,
+          dispose: created.dispose ?? (async () => {}),
+        });
+      }
+    } catch (err) {
+      log(`[gateway:bridge] 实体化频道窗口会话失败 (${win.sessionId}): ${err?.message ?? err}`);
+    }
+    return win;
+  }
+
   async function createWindow({ chatId = '', platform = 'weixin', title = '' } = {}) {
     const plat = String(platform || 'weixin');
     const resolvedChatId =
@@ -1145,7 +1228,15 @@ export function createGatewayBridge({
     sessionState.windows.push(win);
     sessionState.activeByChat[resolvedChatId] = sessionId;
     saveSessions();
+    await materializeWindowSession(win);
     return win;
+  }
+
+  async function ensureWindow(sessionId) {
+    const win = sessionState.windows.find((w) => w.sessionId === sessionId);
+    if (!win) return { ok: false, error: '窗口不存在' };
+    await materializeWindowSession(win);
+    return { ok: true, window: win };
   }
 
   async function switchWindow(sessionId) {
@@ -1347,6 +1438,7 @@ export function createGatewayBridge({
       return getStatus();
     },
     createWindow,
+    ensureWindow,
     switchWindow,
     renameWindow,
     archiveWindow,

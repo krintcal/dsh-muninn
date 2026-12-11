@@ -37,7 +37,7 @@ export class MemoryProvider {
 }
 
 export class LocalSqliteProvider extends MemoryProvider {
-  constructor({ db, store, meta, prefetcher, extractor, vectorStore, graphRag, reflector, engineConfig, sessionsDir }) {
+  constructor({ db, store, meta, prefetcher, extractor, vectorStore, graphRag, reflector, engineConfig, sessionsDir, sessionIndexMaxFiles = 500 }) {
     super();
     this.db = db;
     this.store = store;
@@ -49,6 +49,7 @@ export class LocalSqliteProvider extends MemoryProvider {
     this.reflector = reflector;
     this.engineConfig = engineConfig;
     this.sessionsDir = sessionsDir;
+    this.sessionIndexMaxFiles = Math.max(50, Number(sessionIndexMaxFiles) || 500);
     this._lastSessionSync = 0;
   }
 
@@ -79,7 +80,7 @@ export class LocalSqliteProvider extends MemoryProvider {
     }
     let sessionsIndexed = 0;
     if (syncSessions) {
-      const sessionSync = syncSessionIndex(this.db, { sessionsDir: this.sessionsDir });
+      const sessionSync = syncSessionIndex(this.db, { sessionsDir: this.sessionsDir, maxFiles: this.sessionIndexMaxFiles });
       this._lastSessionSync = Date.now();
       sessionsIndexed = sessionSync.indexed;
     }
@@ -117,7 +118,7 @@ export class LocalSqliteProvider extends MemoryProvider {
     if (!this.db) return { mode: 'browse', results: [] };
     const now = Date.now();
     if (opts.forceSync || now - this._lastSessionSync > 15_000) {
-      syncSessionIndex(this.db, { sessionsDir: opts.sessionsDir || this.sessionsDir });
+      syncSessionIndex(this.db, { sessionsDir: opts.sessionsDir || this.sessionsDir, maxFiles: this.sessionIndexMaxFiles });
       this._lastSessionSync = now;
     }
     return querySessionIndex(this.db, opts);

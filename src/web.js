@@ -322,7 +322,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       if (target === 'sessions') {
         const memDb = memoryManager?.provider?.db;
         if (memDb) {
-          syncSessionIndex(memDb, { sessionsDir: memoryManager.provider.sessionsDir });
+          syncSessionIndex(memDb, {
+            sessionsDir: memoryManager.provider.sessionsDir,
+            maxFiles: memoryManager.provider.sessionIndexMaxFiles,
+          });
           const res = querySessionIndex(memDb, { query: q, limit: Number(limit) || 10 });
           return {
             ok: true,
@@ -744,6 +747,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             title: typeof input.title === 'string' ? input.title : '',
           });
           return { ok: true, action, window: win, gateway: gateway.getStatus() };
+        }
+        if (action === 'ensure_window') {
+          const res = await gateway.ensureWindow(typeof input.sessionId === 'string' ? input.sessionId : '');
+          return res.ok ? { ok: true, action, window: res.window, gateway: gateway.getStatus() } : { ok: false, error: res.error };
         }
         if (action === 'switch_window') {
           const res = await gateway.switchWindow(typeof input.sessionId === 'string' ? input.sessionId : '');

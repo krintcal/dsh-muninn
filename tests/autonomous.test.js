@@ -280,3 +280,53 @@ test('每日定时记忆整理：ruminateDailyTime 配置校验与每日到点�
   const prevDayNoon = new Date(2026, 6, 10, 12, 0, 0, 0).getTime();
   assert.equal(computeDailySlot('23:59', prevDayNoon, afterMidnight).due, true);
 });
+
+test('超限自动冷归档溢出：优先归档最冷非置顶条目，全置顶时兜底报错附带精确候选清单', () => {
+  const dir = tmpDir('muninn-auto-evict-');
+  const meta = createMetaStore(dir);
+  const store = new MemoryStore({
+    dir,
+    targets: ['project'],
+    files: { project: 'PROJECT.md' },
+    projectLogCharLimit: 65,
+    logEntryCharLimit: 100,
+    autoEvictOnLimit: true,
+    meta,
+  });
+
+  const ePinned = '置顶核心架构状态：绝不可被自动冷归档挤出（固定条目）';
+  const eCold = '旧阶段流水记录：这是一条很久以前已经完成的历史条目内容A';
+  const eNew = '最新里程碑进展：自动冷归档溢出与候选清单上线验证通过！';
+
+  store.add('project', ePinned);
+  meta.recordAdd('project', ePinned, { now: new Date(Date.now() - 90 * 86400 * 1000) });
+  meta.setPinned('project', ePinned, true);
+
+  store.add('project', eCold);
+  meta.recordAdd('project', eCold, { now: new Date(Date.now() - 60 * 86400 * 1000) });
+
+  // 总长超 120：应自动把最冷的非置顶 eCold 归档到 archive/project.md，而保留 ePinned 与 eNew
+  const res = store.add('project', eNew);
+  assert.equal(res.success, true);
+  assert.equal(res.auto_archived_count, 1);
+  assert.ok(store.entries('project').includes(ePinned));
+  assert.ok(store.entries('project').includes(eNew));
+  assert.ok(!store.entries('project').includes(eCold));
+
+  const archiveText = fs.readFileSync(path.join(dir, 'archive', 'project.md'), 'utf8');
+  assert.ok(archiveText.includes(eCold));
+
+  // 当所有现有条目均已置顶无法腾出空间时，应兜底报错并附带 evict_candidates 与精确字数提示
+  meta.recordAdd('project', eNew);
+  meta.setPinned('project', eNew, true);
+  let caught = null;
+  try {
+    store.add('project', '另一条超长新进展：当全轨都是置顶条目时无法自动挤出必须报错并给出候选字数');
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'all-pinned overflow should throw');
+  assert.match(caught.message, /Top candidates to remove\/shorten/);
+  assert.ok(Array.isArray(caught.detail?.evict_candidates) && caught.detail.evict_candidates.length >= 1);
+  assert.equal(caught.detail.evict_candidates[0].pinned, true);
+});

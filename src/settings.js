@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS = {
   keyCharLimit: 2200,
   entryCharLimit: 650,
   budgetGatePercent: 85,
+  autoEvictOnLimit: true,
   approvalMode: 'ask', // 'ask' | 'auto'
 
   // 2. 召回与时效衰减
@@ -23,6 +24,7 @@ export const DEFAULT_SETTINGS = {
   prefetchMaxFacts: 5,
   prefetchMaxSessions: 2,
   prefetchMaxChars: 1200,
+  sessionIndexMaxFiles: 500,
   decayHalfLifeDays: 30, // 0 = 关闭时效衰减
 
   // 3. 技能与 Curator / 自反刍整理
@@ -53,6 +55,7 @@ const INT_BOUNDS = {
   prefetchMaxFacts: [1, 20],
   prefetchMaxSessions: [0, 10],
   prefetchMaxChars: [200, 6000],
+  sessionIndexMaxFiles: [50, 2000],
   decayHalfLifeDays: [0, 365],
   curatorIntervalHours: [1, 720],
   curatorStaleAfterDays: [1, 365],
@@ -61,6 +64,7 @@ const INT_BOUNDS = {
 };
 
 const BOOL_KEYS = [
+  'autoEvictOnLimit',
   'autoPrefetch',
   'autoExtract',
   'skillsEnabled',

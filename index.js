@@ -148,6 +148,7 @@ export function apply(ctx, config = {}) {
       prefetchMaxFacts: config.prefetchMaxFacts ?? 5,
       prefetchMaxSessions: config.prefetchMaxSessions ?? 2,
       prefetchMaxChars: config.prefetchMaxChars ?? 1200,
+      sessionIndexMaxFiles: config.sessionIndexMaxFiles ?? 500,
       decayHalfLifeDays: config.searchDecayHalfLifeDays ?? 30,
       skillsEnabled: config.skillsEnabled !== false,
       strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
@@ -159,6 +160,7 @@ export function apply(ctx, config = {}) {
       ruminateEnabled: config.ruminateEnabled !== false,
       ruminateIntervalHours: config.ruminateIntervalHours ?? 24,
       expiredPolicy: config.expiredPolicy ?? 'auto-archive',
+      autoEvictOnLimit: config.autoEvictOnLimit !== false,
       ruminateAutoReflect: config.ruminateAutoReflect !== false,
       soulEnabled: config.soulEnabled !== false,
       soulSkipSubagent: config.soulSkipSubagent !== false,
@@ -173,6 +175,7 @@ export function apply(ctx, config = {}) {
           }
           liveStore.entryCharLimit = next.entryCharLimit;
           liveStore.budgetGatePercent = next.budgetGatePercent;
+          liveStore.autoEvictOnLimit = next.autoEvictOnLimit !== false;
         }
         if (liveToolConfig) {
           liveToolConfig.approvalMode = next.approvalMode;
@@ -221,6 +224,8 @@ export function apply(ctx, config = {}) {
     logEntryCharLimit: config.logEntryCharLimit ?? 650,
     addSimilarityLimit: config.addSimilarityLimit ?? 0.75,
     budgetGatePercent: eff.budgetGatePercent,
+    autoEvictOnLimit: eff.autoEvictOnLimit !== false,
+    meta,
     cwd,
     docDedupMode: config.docDedupMode ?? 'warn',
     onWrite: (record) => {
@@ -474,6 +479,7 @@ export function apply(ctx, config = {}) {
       reflector,
       engineConfig,
       sessionsDir: config.sessionsDir,
+      sessionIndexMaxFiles: eff.sessionIndexMaxFiles,
     }),
   });
   void memoryManager.initialize().catch(() => undefined);
