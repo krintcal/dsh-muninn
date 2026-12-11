@@ -2,6 +2,22 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.25.3 — WeChat Media & Reliability Hardening, Memory Trigger Fix, Windowless Daemon & 4-Tab Auto-Save Settings
+
+- **WeChat CDN Media Upload & Delivery Hardening (`src/gateway/weixin.js`, `src/gateway/telegram.js`, `src/gateway/tool.js`, `src/gateway/bridge.js`)**:
+  - Implemented zero-dep Tencent iLink AES-128-ECB CDN encrypted media upload (`uploadToCdn` + `sendMediaFile`), Telegram `sendPhoto`/`sendDocument`, `im_send` `file_path`/`file_paths` support, and automatic `deliverables/presented` file forwarding.
+  - Preserved `context_token` across transient `ret=-2` errors with 4x exponential-backoff retry (`0s → 1.2s → 3s → 6s`), added 850ms per-user outbound pacing, decoupled outbound sends from `pollLoop` `lifecycle.signal`, and exposed `lastSendAt`/`lastSendError`/`sendFailCount` telemetry.
+  - Added `{ global: true, prepend: true }` to `approval/request` & `user-questions/request`, wrapped `userQuestions.ask`, and fixed stale `liveHandles` in `ensureAgent()`.
+- **Memory Trigger, Review Re-Nudge & Reflection Echo Fix (`index.js`, `src/nudge.js`, `src/snapshot.js`, `src/extractor.js`, `src/reflect.js`)**:
+  - Added `{ global: true }` across all `session/event` hooks and unified DSH `0.2.2` message extraction (`event.data.message.content` block arrays + `assistant/message` capture) so `prefetch` and `autoExtract` fire reliably.
+  - Added periodic wave re-nudging to `reviewStatusLine()` so overdue memory reviews re-surface every `interval` turns without breaking prompt prefix caching.
+  - Enhanced L1 correction rules for natural Chinese reminders and filtered self-generated reflection summaries in `reflect.js` to prevent nested echo summaries.
+- **Windowless Windows 11 Auto-Start Daemon (`src/gateway/gateway-launcher.vbs`, `src/gateway/daemon.js`, `src/gateway/gateway-daemon.ps1`)**:
+  - Added `wscript.exe //B //NoLogo gateway-launcher.vbs` wrapper to eliminate blank Windows Terminal popups on Windows 11 logon, auto-discovered bundled `DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd`, and fixed `dsh web --port 9072 --no-open` CLI flags.
+- **4-Tab Auto-Save Settings & Rumination Visualizer (`client.js`, `src/ruminate.js`)**:
+  - Redesigned `SettingsView` with 4 segmented tabs (`记忆与召回` / `定时整理` / `人格与安全` / `同步与维护`), instant auto-save with sequence-guarded race protection & undo, cross-tab search, 3 one-click presets, live quota progress bars, mutually exclusive hourly/daily rumination scheduling, and master-child toggle linkage.
+  - Expanded `ruminate.js` to scan all 5 tracks (`memory/user/key/project/daily`), log every run to `.ruminate_ledger.jsonl` with `insight_previews`, and added an editorial 3-node stepper + interactive SVG trend chart in `RuminateVisualizer`.
+
 ## 0.25.2 — IM Approval/Question Bridge, Auto-Start Daemon, Daily Rumination & Node 24 Crash Hardening
 
 - **IM Approval & Interactive Question Bridge (`src/gateway/interactions.js`, `src/gateway/bridge.js`)**: Forward `approval/request` (with cached `tool/call` args) and multi-step `user-questions/request` (single/multi-select & custom text) directly to WeChat/Telegram with per-`chatId` serialization, token-scoped handles, abort-raced delivery, and instant debounce-bypassed replies.

@@ -190,9 +190,9 @@ export function createRuminator({
       dailyTime,
       expiredPolicy: s.expiredPolicy === 'ask' ? 'ask' : 'auto-archive',
       dedupThreshold:
-        Number(s.ruminateDedupThreshold) >= 0.6 && Number(s.ruminateDedupThreshold) <= 0.99
+        Number(s.ruminateDedupThreshold) >= 0.55 && Number(s.ruminateDedupThreshold) <= 0.99
           ? Number(s.ruminateDedupThreshold)
-          : 0.84,
+          : 0.72,
       autoReflect: s.ruminateAutoReflect !== false,
       budgetGatePercent: Number(s.budgetGatePercent) || 85,
     };
@@ -234,6 +234,27 @@ export function createRuminator({
       fs.appendFileSync(ledgerPath, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`, 'utf8');
     } catch {
       /* ignore */
+    }
+  }
+
+  function getHistory(limit = 15) {
+    if (!ledgerPath) return [];
+    try {
+      if (!fs.existsSync(ledgerPath)) return [];
+      const raw = fs.readFileSync(ledgerPath, 'utf8');
+      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const out = [];
+      for (let i = lines.length - 1; i >= 0 && out.length < limit; i -= 1) {
+        try {
+          const rec = JSON.parse(lines[i]);
+          if (rec && typeof rec === 'object') out.push(rec);
+        } catch {
+          /* skip malformed line */
+        }
+      }
+      return out;
+    } catch {
+      return [];
     }
   }
 
@@ -299,6 +320,7 @@ export function createRuminator({
       nextRunAt,
       runCount: st.run_count,
       lastSummary: st.last_summary,
+      history: getHistory(12),
       config: cfg,
     };
   }
@@ -325,18 +347,59 @@ export function createRuminator({
       finished_at: null,
       reason,
       cancelled: false,
+      scanned: { total: 0, tracks: 0, withExpiry: 0, longEntries: 0, soulOverlaps: 0, coldEntries: 0 },
       expired_archived: [],
       expired_staged: [],
       duplicates_staged: [],
+      long_candidates: [],
+      soul_overlaps: [],
+      cold_candidates: [],
       insights_enqueued: 0,
       orphans_pruned: { relationsRemoved: 0, entitiesRemoved: 0 },
     };
 
     try {
+      const allTargets = ['memory', 'user', 'key', 'project', 'daily'].filter((t) => store?.targets?.includes(t));
+      const resolvedSoul = typeof soul?.get === 'function' ? String(soul.get()?.content || '') : '';
       const existingPending = pending?.enabled ? pending.list() : [];
       const alreadyStaged = new Set(
         existingPending.map((r) => `${r.target}\0${r.matched_entry ?? r.old_text ?? ''}`),
       );
+
+      // 预统计全库扫描基数、有效期条目、超长条目与 SOUL 重叠
+      if (store) {
+        summary.scanned.tracks = allTargets.length;
+        for (const target of allTargets) {
+          let entries = [];
+          try {
+            entries = store.entries(target);
+          } catch {
+            continue;
+          }
+          summary.scanned.total += entries.length;
+          for (const entry of entries) {
+            if (/\[until:\d{4}-\d{2}-\d{2}\]/.test(entry)) summary.scanned.withExpiry += 1;
+            const chunks = splitLongEntry(entry, { minChars: 260 });
+            if (chunks) {
+              summary.scanned.longEntries += 1;
+              if (summary.long_candidates.length < 5) {
+                summary.long_candidates.push({ target, chunks: chunks.length, entry: entry.slice(0, 80) });
+              }
+            }
+            if (
+              resolvedSoul &&
+              ['memory', 'user', 'key'].includes(target) &&
+              entry.length >= 20 &&
+              soulContainmentScore(entry, resolvedSoul) >= 0.55
+            ) {
+              summary.scanned.soulOverlaps += 1;
+              if (summary.soul_overlaps.length < 5) {
+                summary.soul_overlaps.push({ target, entry: entry.slice(0, 80) });
+              }
+            }
+          }
+        }
+      }
 
       // Step 1: 过期临时记忆新陈代谢（先冷归档备份并确认落盘，再按策略自动移出或进 pending）
       if (meta && store && !signal.aborted) {
@@ -394,8 +457,8 @@ export function createRuminator({
           }
         }
 
-        const hotTargets = ['memory', 'user', 'key'].filter((t) => store.targets?.includes(t));
-        for (const target of hotTargets) {
+        const scanTargets = allTargets;
+        for (const target of scanTargets) {
           if (signal.aborted) break;
           let entries = [];
           try {
@@ -456,6 +519,12 @@ export function createRuminator({
         try {
           const res = await reflector.reflect({ enqueueSuggestions: true });
           summary.insights_enqueued = Number(res?.enqueued) || 0;
+          if (Array.isArray(res?.insights) && res.insights.length > 0) {
+            summary.insight_previews = res.insights
+              .slice(0, 5)
+              .map((x) => String(x?.content || x?.text || x?.summary || x || '').trim().slice(0, 90))
+              .filter(Boolean);
+          }
         } catch {
           /* ignore */
         }
@@ -476,15 +545,7 @@ export function createRuminator({
         last_summary: summary,
       });
 
-      const hasAction =
-        summary.expired_archived.length > 0 ||
-        summary.expired_staged.length > 0 ||
-        summary.duplicates_staged.length > 0 ||
-        summary.insights_enqueued > 0 ||
-        summary.orphans_pruned.entitiesRemoved > 0;
-      if (hasAction || reason === 'manual') {
-        appendLedger(summary);
-      }
+      appendLedger(summary);
 
       return summary;
     } catch (err) {
@@ -616,6 +677,7 @@ export function createRuminator({
 
   return {
     getStatus,
+    getHistory,
     touchActivity,
     due,
     run,

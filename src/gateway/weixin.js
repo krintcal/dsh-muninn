@@ -23,6 +23,26 @@ const ITEM_VOICE = 3;
 const ITEM_FILE = 4;
 const ITEM_VIDEO = 5;
 
+const UPLOAD_IMAGE = 1;
+const UPLOAD_VIDEO = 2;
+const UPLOAD_FILE = 3;
+
+function aesEcbPaddedSize(plaintextSize) {
+  return Math.ceil((plaintextSize + 1) / 16) * 16;
+}
+
+function encryptAesEcb(plaintext, key) {
+  const cipher = crypto.createCipheriv('aes-128-ecb', key, null);
+  return Buffer.concat([cipher.update(plaintext), cipher.final()]);
+}
+
+function classifyMediaByExt(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes(ext)) return 'image';
+  if (['.mp4', '.mov', '.webm', '.m4v'].includes(ext)) return 'video';
+  return 'file';
+}
+
 function pickStr(obj, ...keys) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const k of keys) {
@@ -97,12 +117,17 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
   let statusMessage = state.botToken ? '已保存登录态（未启动）' : '尚未扫码登录';
   let qrUrl = '';
   let lastError = '';
+  let lastSendAt = '';
+  let lastSendError = '';
+  let sendFailCount = 0;
   let stopped = true;
   let lifecycle = null;
   let loopPromise = null;
   const uin = Buffer.from(String(Math.floor(Math.random() * 0xffffffff)), 'utf8').toString('base64');
   const outboundChains = new Map();
+  const lastSendMsByUser = new Map();
   const typingTickets = new Map();
+  const MIN_SEND_GAP_MS = 850;
 
   function loadState() {
     try {
@@ -158,17 +183,21 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     return h;
   }
 
-  async function request(apiPath, body, timeoutMs = 15_000, tolerateRet1 = false) {
+  async function request(apiPath, body, timeoutMs = 15_000, tolerateRet1 = false, { bindLifecycle = true } = {}) {
     const base = state.baseUrl || DEFAULT_BASE_URL;
     const signals = [AbortSignal.timeout(timeoutMs)];
-    if (lifecycle?.signal) signals.push(lifecycle.signal);
+    if (bindLifecycle && lifecycle?.signal) signals.push(lifecycle.signal);
     const res = await fetch(`${base}${apiPath}`, {
       method: 'POST',
       headers: headers(),
       body: JSON.stringify(body ?? {}),
       signal: AbortSignal.any(signals),
     });
-    if (!res.ok) throw new Error(`weixin ${apiPath} HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`weixin ${apiPath} HTTP ${res.status}`);
+      err.httpStatus = res.status;
+      throw err;
+    }
     const data = await res.json();
     const ret = Number(data?.ret ?? 0);
     const errcode = Number(data?.errcode ?? 0);
@@ -481,15 +510,28 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     return next;
   }
 
-  async function sendText(toUserId, text) {
+  function isRetryableSendError(err) {
+    if (!err) return false;
+    if (err.ret === -2) return true;
+    if (err.httpStatus === 429 || (err.httpStatus >= 500 && err.httpStatus < 600)) return true;
+    const msg = String(err.message || '');
+    return /timeout|aborted|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket|network/i.test(msg);
+  }
+
+  async function sendItem(toUserId, item) {
     if (!state.botToken) {
       throw new Error('微信尚未扫码登录，无法发送消息');
     }
-    const chunks = splitLongText(text);
-    for (const chunk of chunks) {
-      await enqueueOutbound(toUserId, async () => {
-        const postChunk = (contextToken) =>
-          request('/ilink/bot/sendmessage', {
+    await enqueueOutbound(toUserId, async () => {
+      // 同用户连续发消息/多图间强制留 850ms 节流间隔，防触发 iLink 突发限流
+      const prevMs = lastSendMsByUser.get(toUserId) || 0;
+      const waitMs = MIN_SEND_GAP_MS - (Date.now() - prevMs);
+      if (waitMs > 0) await sleep(waitMs);
+
+      const postItem = (contextToken) =>
+        request(
+          '/ilink/bot/sendmessage',
+          {
             msg: {
               from_user_id: '',
               to_user_id: toUserId,
@@ -497,31 +539,170 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
               message_type: 2,
               message_state: 2,
               context_token: contextToken,
-              item_list: [{ type: ITEM_TEXT, text_item: { text: chunk } }],
+              item_list: [item],
             },
             base_info: { channel_version: '1.0.0' },
-          });
+          },
+          20_000,
+          false,
+          { bindLifecycle: false },
+        );
 
-        const contextToken = state.contextTokens[toUserId] ?? '';
+      const contextToken = state.contextTokens[toUserId] ?? '';
+      const backoffs = [0, 1200, 3000, 6000];
+      let lastErr = null;
+      for (let attempt = 0; attempt < backoffs.length; attempt += 1) {
+        if (backoffs[attempt] > 0) await sleep(backoffs[attempt]);
         try {
-          await postChunk(contextToken);
+          await postItem(contextToken);
+          lastSendMsByUser.set(toUserId, Date.now());
+          lastSendAt = new Date().toISOString();
+          lastSendError = '';
+          return;
         } catch (err) {
-          // iLink ret=-2 (prepare failed) 常因 context_token 过期或瞬时抖动：清掉旧 token 或短暂退避后重试一次
-          if (err?.ret === -2) {
-            if (contextToken) {
-              delete state.contextTokens[toUserId];
-              flushState();
-              await postChunk('');
-              return;
-            }
-            await sleep(600, lifecycle?.signal);
-            await postChunk('');
-            return;
-          }
-          throw err;
+          lastErr = err;
+          if (!isRetryableSendError(err)) break;
         }
-      });
+      }
+      // 仅在保留 contextToken 重试全部失败且为 ret=-2 时，尝试一次空 token 兜底（成功才清理旧 token，绝不盲删）
+      if (lastErr?.ret === -2 && contextToken) {
+        try {
+          await sleep(1000);
+          await postItem('');
+          delete state.contextTokens[toUserId];
+          flushState();
+          lastSendMsByUser.set(toUserId, Date.now());
+          lastSendAt = new Date().toISOString();
+          lastSendError = '';
+          return;
+        } catch (fallbackErr) {
+          lastErr = fallbackErr;
+        }
+      }
+      sendFailCount += 1;
+      lastSendError = `${new Date().toISOString()} ${lastErr?.message ?? String(lastErr)}`;
+      throw lastErr;
+    });
+  }
+
+  async function sendText(toUserId, text) {
+    if (!state.botToken) {
+      throw new Error('微信尚未扫码登录，无法发送消息');
     }
+    const chunks = splitLongText(text);
+    for (const chunk of chunks) {
+      await sendItem(toUserId, { type: ITEM_TEXT, text_item: { text: chunk } });
+    }
+  }
+
+  /** 上传本地图片/视频/文件到微信 iLink CDN（AES-128-ECB 加密，与官方协议一致）。 */
+  async function uploadToCdn(filePath, toUserId, mediaType) {
+    const plaintext = await fs.promises.readFile(filePath);
+    const rawsize = plaintext.length;
+    if (rawsize === 0) throw new Error(`文件为空：${path.basename(filePath)}`);
+    if (rawsize > MAX_MEDIA_BYTES) throw new Error(`文件超过 50MB 上限：${path.basename(filePath)}`);
+    const rawfilemd5 = crypto.createHash('md5').update(plaintext).digest('hex');
+    const filesize = aesEcbPaddedSize(rawsize);
+    const filekey = crypto.randomBytes(16).toString('hex');
+    const aeskey = crypto.randomBytes(16);
+
+    const resp = await request(
+      '/ilink/bot/getuploadurl',
+      {
+        filekey,
+        media_type: mediaType,
+        to_user_id: toUserId,
+        rawsize,
+        rawfilemd5,
+        filesize,
+        no_need_thumb: true,
+        aeskey: aeskey.toString('hex'),
+      },
+      20_000,
+      false,
+      { bindLifecycle: false },
+    );
+    const uploadFullUrl = pickStr(resp, 'upload_full_url');
+    const uploadParam = pickStr(resp, 'upload_param');
+    if (!uploadFullUrl && !uploadParam) {
+      throw new Error('getuploadurl 未返回上传地址');
+    }
+    const cdnUrl =
+      uploadFullUrl ||
+      `${CDN_BASE_URL}/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(filekey)}`;
+    const ciphertext = encryptAesEcb(plaintext, aeskey);
+    const upRes = await fetch(cdnUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: new Uint8Array(ciphertext),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (upRes.status !== 200) {
+      const errMsg = upRes.headers.get('x-error-message') || `HTTP ${upRes.status}`;
+      throw new Error(`微信 CDN 上传失败: ${errMsg}`);
+    }
+    const downloadParam = upRes.headers.get('x-encrypted-param');
+    if (!downloadParam) {
+      throw new Error('微信 CDN 上传响应缺少 x-encrypted-param');
+    }
+    return { downloadParam, aeskeyHex: aeskey.toString('hex'), rawsize, filesizeCiphertext: filesize };
+  }
+
+  async function sendMediaFile(toUserId, filePath, caption = '') {
+    if (!state.botToken) {
+      throw new Error('微信尚未扫码登录，无法发送图片/文件');
+    }
+    const resolved = String(filePath || '').trim();
+    if (!resolved || !fs.existsSync(resolved)) {
+      throw new Error(`找不到要发送的文件：${resolved}`);
+    }
+    const kind = classifyMediaByExt(resolved);
+    let item;
+    if (kind === 'image') {
+      const up = await uploadToCdn(resolved, toUserId, UPLOAD_IMAGE);
+      item = {
+        type: ITEM_IMAGE,
+        image_item: {
+          media: {
+            encrypt_query_param: up.downloadParam,
+            aes_key: Buffer.from(up.aeskeyHex).toString('base64'),
+            encrypt_type: 1,
+          },
+          mid_size: up.filesizeCiphertext,
+        },
+      };
+    } else if (kind === 'video') {
+      const up = await uploadToCdn(resolved, toUserId, UPLOAD_VIDEO);
+      item = {
+        type: ITEM_VIDEO,
+        video_item: {
+          media: {
+            encrypt_query_param: up.downloadParam,
+            aes_key: Buffer.from(up.aeskeyHex).toString('base64'),
+            encrypt_type: 1,
+          },
+          video_size: up.filesizeCiphertext,
+        },
+      };
+    } else {
+      const up = await uploadToCdn(resolved, toUserId, UPLOAD_FILE);
+      item = {
+        type: ITEM_FILE,
+        file_item: {
+          media: {
+            encrypt_query_param: up.downloadParam,
+            aes_key: Buffer.from(up.aeskeyHex).toString('base64'),
+            encrypt_type: 1,
+          },
+          file_name: path.basename(resolved),
+          len: String(up.rawsize),
+        },
+      };
+    }
+    if (caption && String(caption).trim()) {
+      await sendText(toUserId, String(caption).trim());
+    }
+    await sendItem(toUserId, item);
   }
 
   async function sendTyping(toUserId, typingStatus = 1) {
@@ -558,6 +739,9 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
       qrUrl: status === 'qr_waiting' ? qrUrl : '',
       qrSvg: status === 'qr_waiting' && qrUrl ? encodeQrSvgPath(qrUrl) : null,
       lastError,
+      lastSendAt,
+      lastSendError,
+      sendFailCount,
     };
   }
 
@@ -567,6 +751,7 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     startQrLogin,
     logout,
     sendText,
+    sendMediaFile,
     sendTyping,
     getStatus,
   };

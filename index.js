@@ -459,7 +459,7 @@ export function apply(ctx, config = {}) {
           isSelf: Boolean(d.isSelf || d.self),
           isInternal: Boolean(d.isInternal || d.internal),
         });
-      }),
+      }, { global: true }),
     );
   }
   const memoryManager = createMemoryManager({
@@ -612,7 +612,7 @@ export function apply(ctx, config = {}) {
             /* 整理失败不该影响对话 */
           }
         });
-      }),
+      }, { global: true }),
     );
   }
 
@@ -644,7 +644,7 @@ export function apply(ctx, config = {}) {
           const oldest = activePathSet.values().next().value;
           if (oldest) activePathSet.delete(oldest);
         }
-      }),
+      }, { global: true }),
     );
   }
 
@@ -701,6 +701,31 @@ export function apply(ctx, config = {}) {
     const sessionLastCpIdx = new Map(); // sid -> number
     const proactiveRatio = Number(config.proactiveCheckpointRatio ?? 0.72);
 
+    const extractEventText = (event) => {
+      const fromBlocks = (val) => {
+        if (typeof val === 'string') return val;
+        if (!Array.isArray(val)) return '';
+        return val
+          .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+          .filter(Boolean)
+          .join('\n');
+      };
+      const candidates = [
+        event?.data?.text,
+        event?.data?.content,
+        event?.data?.message?.content,
+        event?.data?.message?.text,
+        event?.data?.parts,
+        event?.message?.content,
+        event?.content,
+      ];
+      for (const c of candidates) {
+        const s = fromBlocks(c).trim();
+        if (s) return s;
+      }
+      return '';
+    };
+
     ctx.effect(() =>
       ctx.on('session/event', (session, event) => {
         const sid = String(session?.id || session?.sessionId || 'default');
@@ -709,32 +734,35 @@ export function apply(ctx, config = {}) {
         if (!sessionHistory.has(sid)) sessionHistory.set(sid, buf);
 
         if (type === 'turn/start' || type === 'user/message') {
-          const text =
-            typeof event?.data?.text === 'string'
-              ? event.data.text
-              : typeof event?.data?.content === 'string'
-                ? event.data.content
-                : typeof event?.content === 'string'
-                  ? event.content
-                  : '';
+          const text = extractEventText(event);
           if (text) {
-            buf.push({ role: 'user', content: text });
-            if (buf.length > 24) {
-              buf.shift();
-              const prevIdx = sessionLastCpIdx.get(sid) || 0;
-              if (prevIdx > 0) sessionLastCpIdx.set(sid, prevIdx - 1);
+            const prev = buf[buf.length - 1];
+            if (!prev || prev.role !== 'user' || prev.content !== text) {
+              buf.push({ role: 'user', content: text });
+              if (buf.length > 24) {
+                buf.shift();
+                const prevIdx = sessionLastCpIdx.get(sid) || 0;
+                if (prevIdx > 0) sessionLastCpIdx.set(sid, prevIdx - 1);
+              }
             }
             if (shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) {
               void memoryManager.prefetch(text, { sessionId: sid }).catch(() => undefined);
             }
           }
-        } else if (type === 'turn/end') {
-          const lastUser = [...buf].reverse().find((m) => m.role === 'user')?.content || '';
-          const assistantText = typeof event?.data?.text === 'string' ? event.data.text : '';
-          if (assistantText) {
-            buf.push({ role: 'assistant', content: assistantText });
+        } else if (type === 'assistant/message') {
+          const text = extractEventText(event);
+          if (text) {
+            buf.push({ role: 'assistant', content: text });
             if (buf.length > 24) buf.shift();
           }
+        } else if (type === 'turn/end') {
+          const lastUser = [...buf].reverse().find((m) => m.role === 'user')?.content || '';
+          const endText = extractEventText(event);
+          if (endText) {
+            buf.push({ role: 'assistant', content: endText });
+            if (buf.length > 24) buf.shift();
+          }
+          const assistantText = endText || [...buf].reverse().find((m) => m.role === 'assistant')?.content || '';
           if (config.autoExtract !== false && lastUser) {
             setImmediate(() => {
               void memoryManager.syncTurn({ sessionId: sid, userText: lastUser, assistantText }).catch(() => undefined);
@@ -760,7 +788,7 @@ export function apply(ctx, config = {}) {
           sessionLastCpIdx.set(sid, buf.length);
           void memoryManager.onPreCompress({ sessionId: sid, messages: delta, turnCount: buf.length }).catch(() => undefined);
         }
-      }),
+      }, { global: true }),
     );
 
     const recallContext = {

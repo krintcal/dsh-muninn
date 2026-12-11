@@ -925,11 +925,19 @@ test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按
 		},
 	});
 	const out = textOf(tree);
+	assert.match(out, /记忆与召回/);
+	assert.match(out, /定时整理/);
+	assert.match(out, /人格与安全/);
+	assert.match(out, /同步与维护/);
+	assert.match(out, /一键场景预设/);
 	assert.match(out, /记忆配额与写入门控/);
 	assert.match(out, /召回与时效衰减/);
-	assert.match(out, /技能与 Curator 自动整理/);
-	assert.match(out, /SOUL 与注入闸门/);
 	assert.doesNotMatch(out, /最近 review/);
+	const ruminateTree = SettingsView({ initialSettings: { ruminateEnabled: true, curatorEnabled: true }, initialTab: "ruminate" });
+	assert.match(textOf(ruminateTree), /技能与 Curator 自动巡检/);
+	const personaTree = SettingsView({ initialSettings: { soulEnabled: true, soulSkipSubagent: true }, initialTab: "persona" });
+	assert.match(textOf(personaTree), /SOUL 注入与写入安全/);
+	const syncTree = SettingsView({ initialSettings: { memoryCharLimit: 4000 }, initialTab: "sync" });
 	const findSync = (node) => {
 		if (!node || typeof node !== "object") return null;
 		if (typeof node.type === "function" && node.type.name === "SyncSection") return node;
@@ -941,8 +949,8 @@ test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按
 		}
 		return null;
 	};
-	const syncEl = findSync(tree);
-	assert.ok(syncEl, "SettingsView 应包含精简版 SyncSection");
+	const syncEl = findSync(syncTree);
+	assert.ok(syncEl, "SettingsView 同步页签应包含精简版 SyncSection");
 	const syncText = textOf(syncEl.type(syncEl.props));
 	assert.match(syncText, /导出 JSON/);
 	assert.match(syncText, /合并导入/);

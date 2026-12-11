@@ -193,6 +193,31 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
     }
   }
 
+  async function sendMediaFile(chatId, filePath, caption = '') {
+    if (!state.botToken) throw new Error('未配置 Telegram Bot Token');
+    const resolved = String(filePath || '').trim();
+    if (!resolved || !fs.existsSync(resolved)) throw new Error(`找不到文件：${resolved}`);
+    const rawChatId = String(chatId).startsWith('tg:') ? String(chatId).slice(3) : String(chatId);
+    const ext = path.extname(resolved).toLowerCase();
+    const isPhoto = ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext);
+    const buf = await fs.promises.readFile(resolved);
+    const form = new FormData();
+    form.set('chat_id', rawChatId);
+    if (caption && String(caption).trim()) form.set('caption', String(caption).trim().slice(0, 1024));
+    form.set(isPhoto ? 'photo' : 'document', new Blob([buf]), path.basename(resolved));
+    const signals = [AbortSignal.timeout(60_000)];
+    if (lifecycle?.signal) signals.push(lifecycle.signal);
+    const res = await fetch(`https://api.telegram.org/bot${state.botToken}/${isPhoto ? 'sendPhoto' : 'sendDocument'}`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.any(signals),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      throw new Error(data?.description || `Telegram sendMedia HTTP ${res.status}`);
+    }
+  }
+
   async function sendTyping(chatId) {
     const rawChatId = String(chatId).startsWith('tg:') ? String(chatId).slice(3) : String(chatId);
     try {
@@ -217,5 +242,5 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
     };
   }
 
-  return { start, stop, configure, sendText, sendTyping, getStatus };
+  return { start, stop, configure, sendText, sendMediaFile, sendTyping, getStatus };
 }

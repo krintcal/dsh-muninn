@@ -5311,107 +5311,624 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		/* -------------------- Settings View (热生效设置表单 + 精简同步) -------------------- */
+		function RuminateVisualizer({ enabled, dailyTime, intervalHours, onRefreshed }) {
+			const [info, setInfo] = react.useState(null);
+			const [loading, setLoading] = react.useState(true);
+			const [working, setWorking] = react.useState("");
+			const [selectedIdx, setSelectedIdx] = react.useState(0);
 
-		function SettingsView({ busy, onSaved, conflicts = [], targets = null, engine = null, lastRecall = null, initialSettings = null } = {}) {
-			const [form, setForm] = react.useState(initialSettings);
-			const [savedSnapshot, setSavedSnapshot] = react.useState(initialSettings);
-			const [defaults, setDefaults] = react.useState(null);
-			const [loading, setLoading] = react.useState(!initialSettings);
-			const [saving, setSaving] = react.useState(false);
-			const [msg, setMsg] = react.useState("");
-			const [err, setErr] = react.useState("");
-
-			const loadSettings = react.useCallback(async () => {
-				setLoading(true);
-				setErr("");
+			const loadInfo = react.useCallback(async () => {
 				try {
-					const data = await fetchJson(API.settings);
-					if (!data || data.ok === false) {
-						setErr((data && data.error) || "读取设置失败");
-					} else if (data.settings) {
-						setForm(data.settings);
-						setSavedSnapshot(data.settings);
-						if (data.defaults) setDefaults(data.defaults);
-					}
-				} catch (e) {
-					setErr((e && e.message) || String(e));
+					const data = await fetchJson(API.engine);
+					if (data && data.ruminate) setInfo(data.ruminate);
+				} catch {
+					/* ignore */
 				} finally {
 					setLoading(false);
 				}
 			}, []);
 
 			react.useEffect(() => {
-				if (!initialSettings) void loadSettings();
-			}, [initialSettings, loadSettings]);
+				void loadInfo();
+			}, [loadInfo, enabled, dailyTime, intervalHours]);
 
-			const updateField = (key, value) => {
-				setForm((prev) => ({ ...(prev || {}), [key]: value }));
-				setMsg("");
+			const triggerAction = async (action) => {
+				setWorking(action);
+				try {
+					const res = await fetchJson(API.engine, { action });
+					if (res && res.ok === false) {
+						notify.error(res.error || "执行失败");
+						return;
+					}
+					if (res && res.ruminate) {
+						setInfo(res.ruminate);
+						setSelectedIdx(0);
+					}
+					if (action === "ruminate_run") {
+						const s = res.summary || {};
+						const arch = Array.isArray(s.expired_archived) ? s.expired_archived.length : 0;
+						const dup = Array.isArray(s.duplicates_staged) ? s.duplicates_staged.length : 0;
+						const ins = Number(s.insights_enqueued) || 0;
+						notify.success(`自反刍完成：归档 ${arch} · 检重 ${dup} · 洞察 ${ins}`);
+					} else if (action === "ruminate_cancel") {
+						notify.info("已取消当前整理任务");
+					} else if (action === "split_dedup") {
+						const s = res.summary || {};
+						notify.success(
+							s.proposals_staged > 0
+								? `生成 ${s.proposals_staged} 条拆分/去重提案，请在「待确认」批准`
+								: "当前没有需要拆分或与 SOUL 重复的长记忆",
+						);
+					}
+					await loadInfo();
+					if (typeof onRefreshed === "function") await onRefreshed();
+				} catch (e) {
+					notify.error((e && e.message) || String(e));
+				} finally {
+					setWorking("");
+				}
 			};
 
-			const dirtyKeys = react.useMemo(() => {
-				if (!form || !savedSnapshot) return [];
-				return Object.keys(form).filter((k) => form[k] !== savedSnapshot[k]);
-			}, [form, savedSnapshot]);
-			const dirtyCount = dirtyKeys.length;
+			const fmtShort = (iso) => {
+				if (!iso) return "--";
+				const ms = Date.parse(iso);
+				if (Number.isNaN(ms)) return "--";
+				const d = new Date(ms);
+				const pad = (n) => String(n).padStart(2, "0");
+				const now = new Date();
+				const sameDay =
+					d.getFullYear() === now.getFullYear() &&
+					d.getMonth() === now.getMonth() &&
+					d.getDate() === now.getDate();
+				return sameDay ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+			};
 
-			const saveAll = async () => {
-				if (!form) return;
-				setSaving(true);
-				setMsg("");
-				setErr("");
+			const fmtFull = (iso) => {
+				if (!iso) return "尚未执行";
+				const ms = Date.parse(iso);
+				if (Number.isNaN(ms)) return String(iso);
+				const d = new Date(ms);
+				const pad = (n) => String(n).padStart(2, "0");
+				const now = new Date();
+				const sameDay =
+					d.getFullYear() === now.getFullYear() &&
+					d.getMonth() === now.getMonth() &&
+					d.getDate() === now.getDate();
+				const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+				return sameDay ? `今天 ${hm}` : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+			};
+
+			const fmtNext = (iso) => {
+				if (!enabled) return "已暂停";
+				if (!iso) return "空闲自动触发";
+				const diff = Date.parse(iso) - Date.now();
+				if (Number.isNaN(diff)) return fmtFull(iso);
+				if (diff <= 0) return "即将执行";
+				const mins = Math.round(diff / 60000);
+				if (mins < 60) return `${mins}m 后`;
+				const hrs = Math.floor(mins / 60);
+				const rem = mins % 60;
+				return rem > 0 ? `${hrs}h ${rem}m 后` : `${hrs}h 后`;
+			};
+
+			const running = Boolean(info?.running || working === "ruminate_run");
+			const history = Array.isArray(info?.history) ? info.history.slice(0, 10) : [];
+			const chrono = [...history].reverse();
+			const safeIdx = history.length > 0 ? Math.min(selectedIdx, history.length - 1) : -1;
+			const activeRec = safeIdx >= 0 ? history[safeIdx] : info?.lastSummary || null;
+
+			const getCounts = (rec) => ({
+				arch: Array.isArray(rec?.expired_archived) ? rec.expired_archived.length : 0,
+				expStaged: Array.isArray(rec?.expired_staged) ? rec.expired_staged.length : 0,
+				dup: Array.isArray(rec?.duplicates_staged) ? rec.duplicates_staged.length : 0,
+				longCnt: Number(rec?.scanned?.longEntries) || (Array.isArray(rec?.long_candidates) ? rec.long_candidates.length : 0),
+				soulCnt: Number(rec?.scanned?.soulOverlaps) || (Array.isArray(rec?.soul_overlaps) ? rec.soul_overlaps.length : 0),
+				scannedTotal: Number(rec?.scanned?.total) || 0,
+				ins: Number(rec?.insights_enqueued) || 0,
+				orph: Number(rec?.orphans_pruned?.entitiesRemoved) || 0,
+			});
+
+			const cur = getCounts(activeRec);
+			const statusTone = running
+				? T.palette.accent
+				: !enabled
+					? T.color.textTertiary
+					: info?.status === "error"
+						? T.color.danger
+						: T.color.success;
+			const statusText = running
+				? "正在整理"
+				: !enabled
+					? "已暂停"
+					: info?.status === "error"
+						? "上次异常"
+						: `距下次 ${fmtNext(info?.nextRunAt)}`;
+
+			const maxBarVal = Math.max(
+				1,
+				...chrono.map((r) => {
+					const c = getCounts(r);
+					return c.arch + c.expStaged + c.dup + c.ins + c.orph;
+				}),
+			);
+			const svgW = 520;
+			const svgH = 74;
+			const padX = 16;
+			const slotW = chrono.length > 0 ? (svgW - padX * 2) / Math.max(chrono.length, 6) : 60;
+			const barW = Math.min(26, Math.max(12, slotW * 0.48));
+			const plotBottom = 54;
+			const plotMaxH = 36;
+
+			const renderStepNode = (num, title, valueText, lit) =>
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", gap: T.space[3], flex: "0 1 auto" } },
+					h(
+						"div",
+						{
+							style: {
+								width: "28px",
+								height: "28px",
+								borderRadius: T.radius.pill,
+								display: "flex",
+								alignItems: "center",
+								justifyContent: "center",
+								fontSize: T.font.xs,
+								fontWeight: 700,
+								fontFamily: T.serif,
+								background: lit ? T.palette.accentSoft : T.color.bgBase,
+								color: lit ? T.palette.accent : T.color.textTertiary,
+								border: `1px solid ${lit ? T.palette.accent : T.border.subtle}`,
+								flexShrink: 0,
+							},
+						},
+						num,
+					),
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: "1px" } },
+						h("span", { style: { fontSize: T.font.xs, color: T.color.textSecondary, fontWeight: 600 } }, title),
+						h(
+							"span",
+							{ style: { fontSize: T.font.xs, color: lit ? T.palette.accent : T.color.textTertiary, fontWeight: lit ? 600 : 400 } },
+							valueText,
+						),
+					),
+				);
+
+			const renderConnector = (lit) =>
+				h("div", {
+					style: {
+						flex: "1 1 20px",
+						height: "1px",
+						background: lit ? T.palette.accent : T.border.subtle,
+						opacity: lit ? 0.55 : 0.7,
+						minWidth: "14px",
+					},
+				});
+
+			const durMs =
+				activeRec?.started_at && activeRec?.finished_at
+					? Math.max(0, Date.parse(activeRec.finished_at) - Date.parse(activeRec.started_at))
+					: null;
+			const activePreviews = [
+				...(Array.isArray(activeRec?.expired_archived)
+					? activeRec.expired_archived.map((x) => `归档/${x.target}: ${x.entry || x.preview || ""}`)
+					: []),
+				...(Array.isArray(activeRec?.duplicates_staged)
+					? activeRec.duplicates_staged.map(
+							(x) => `检重/${x.target}(${Math.round((x.similarity || 0) * 100)}%): ${x.entry || x.preview || ""}`,
+						)
+					: []),
+				...(Array.isArray(activeRec?.long_candidates)
+					? activeRec.long_candidates.map((x) => `可拆分长记忆/${x.target}(可拆 ${x.chunks} 段): ${x.entry || ""}`)
+					: []),
+				...(Array.isArray(activeRec?.soul_overlaps)
+					? activeRec.soul_overlaps.map((x) => `与 SOUL 重叠/${x.target}: ${x.entry || ""}`)
+					: []),
+				...(Array.isArray(activeRec?.insight_previews)
+					? activeRec.insight_previews.map((x) => `洞察: ${x}`)
+					: []),
+			];
+
+			return h(
+				"div",
+				{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
+				// 1. 极简顶部眉条：标题 + 状态摘要 + 快捷操作
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+					h(
+						"div",
+						{ style: { display: "flex", alignItems: "center", gap: T.space[3], flexWrap: "wrap" } },
+						h("strong", { style: { fontSize: T.font.md } }, "自主定时记忆整理（自反刍）"),
+						h(
+							"span",
+							{ style: { display: "inline-flex", alignItems: "center", gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary } },
+							h("span", { style: { width: "7px", height: "7px", borderRadius: T.radius.pill, background: statusTone } }),
+							loading ? "读取中…" : `${statusText} · 累计 ${info?.runCount ?? 0} 次`,
+						),
+					),
+					h(
+						"div",
+						{ style: { display: "flex", alignItems: "center", gap: T.space[2] } },
+						running
+							? h(
+									"button",
+									withFocus({
+										type: "button",
+										className: "dmn-ghost",
+										style: { ...ghostBtn, padding: `${T.space[1]} ${T.space[3]}`, fontSize: T.font.xs },
+										disabled: working === "ruminate_cancel",
+										onClick: () => void triggerAction("ruminate_cancel"),
+									}),
+									"停止",
+								)
+							: h(
+									"button",
+									withFocus({
+										type: "button",
+										style: { ...primaryBtn, padding: `${T.space[2]} ${T.space[5]}`, fontSize: T.font.xs },
+										disabled: Boolean(working),
+										onClick: () => void triggerAction("ruminate_run"),
+									}),
+									working === "ruminate_run" ? "整理中…" : "立即整理",
+								),
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								className: "dmn-ghost",
+								style: { ...ghostBtn, padding: `${T.space[2]} ${T.space[3]}`, fontSize: T.font.xs },
+								disabled: Boolean(working),
+								onClick: () => void triggerAction("split_dedup"),
+							}),
+							working === "split_dedup" ? "扫描中…" : "拆分去重",
+						),
+					),
+				),
+				// 2. 轻量无框三节点流程轨道
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", gap: T.space[3], padding: `${T.space[2]} ${T.space[1]}` } },
+					renderStepNode(
+						"01",
+						"过期代谢",
+						activeRec
+							? cur.arch + cur.expStaged > 0
+								? `${cur.arch} 归档 · ${cur.expStaged} 待审`
+								: cur.scannedTotal > 0
+									? `已扫 ${cur.scannedTotal} 条 · 0 过期`
+									: "0 归档 · 0 待审"
+							: "待巡检",
+						cur.arch + cur.expStaged > 0,
+					),
+					renderConnector(cur.dup + cur.longCnt + cur.soulCnt > 0),
+					renderStepNode(
+						"02",
+						"语义去重与拆分",
+						activeRec
+							? cur.dup + cur.longCnt + cur.soulCnt > 0
+								? `${cur.dup} 重复 · ${cur.longCnt} 可拆分${cur.soulCnt > 0 ? ` · ${cur.soulCnt} SOUL重叠` : ""}`
+								: cur.scannedTotal > 0
+									? `全库 ${cur.scannedTotal} 条 · 无重复`
+									: "0 组重复"
+							: "待巡检",
+						cur.dup + cur.longCnt + cur.soulCnt > 0,
+					),
+					renderConnector(cur.ins + cur.orph > 0),
+					renderStepNode("03", "反思与图谱", activeRec ? `${cur.ins} 洞察 · ${cur.orph} 孤立` : "待巡检", cur.ins + cur.orph > 0),
+				),
+				// 3. 迷你 SVG 整理产出趋势图 + 单条选中详情
+				h(
+					"div",
+					{
+						style: {
+							background: T.color.bgBase,
+							border: `1px solid ${T.border.subtle}`,
+							borderRadius: T.radius.md,
+							padding: `${T.space[4]} ${T.space[5]}`,
+							display: "flex",
+							flexDirection: "column",
+							gap: T.space[3],
+						},
+					},
+					h(
+						"div",
+						{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
+						h("span", { style: { fontSize: T.font.xs, color: T.color.textSecondary, fontWeight: 600 } }, "近期整理产出趋势（点击柱子切换）"),
+						h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: T.space[4], fontSize: T.font.xs, color: T.color.textTertiary } },
+							h("span", { style: { display: "inline-flex", alignItems: "center", gap: T.space[1] } },
+								h("span", { style: { width: "7px", height: "7px", borderRadius: T.radius.pill, background: T.palette.accent } }), "归档"),
+							h("span", { style: { display: "inline-flex", alignItems: "center", gap: T.space[1] } },
+								h("span", { style: { width: "7px", height: "7px", borderRadius: T.radius.pill, background: T.color.warn } }), "检重"),
+							h("span", { style: { display: "inline-flex", alignItems: "center", gap: T.space[1] } },
+								h("span", { style: { width: "7px", height: "7px", borderRadius: T.radius.pill, background: T.palette.user } }), "洞察"),
+						),
+					),
+					chrono.length === 0
+						? h("div", { style: { fontSize: T.font.xs, color: T.color.textTertiary, padding: `${T.space[3]} 0` } }, "尚无巡检曲线，点右上角「立即整理」即可生成首条记录。")
+						: h(
+								"svg",
+								{ viewBox: `0 0 ${svgW} ${svgH}`, style: { width: "100%", height: "76px", display: "block", overflow: "visible" } },
+								h("line", { x1: padX, y1: plotBottom, x2: svgW - padX, y2: plotBottom, stroke: T.border.subtle, strokeWidth: "1" }),
+								...chrono.map((rec, ci) => {
+									const revIdx = history.length - 1 - ci;
+									const isSel = revIdx === safeIdx;
+									const c = getCounts(rec);
+									const total = c.arch + c.expStaged + c.dup + c.ins + c.orph;
+									const cx = padX + slotW * ci + slotW / 2;
+									const x = cx - barW / 2;
+									const unitH = plotMaxH / maxBarVal;
+									const hIns = c.ins * unitH;
+									const hDup = (c.dup + c.expStaged) * unitH;
+									const hArch = (c.arch + c.orph) * unitH;
+									const totalH = Math.max(total > 0 ? 6 : 3, hIns + hDup + hArch);
+									let yCursor = plotBottom;
+									const segs = [];
+									if (total === 0) {
+										segs.push(h("rect", { key: "zero", x, y: plotBottom - 3, width: barW, height: 3, rx: 1.5, fill: T.border.base }));
+									} else {
+										if (hIns > 0) {
+											yCursor -= hIns;
+											segs.push(h("rect", { key: "ins", x, y: yCursor, width: barW, height: hIns, rx: 3, fill: T.palette.user }));
+										}
+										if (hDup > 0) {
+											yCursor -= hDup;
+											segs.push(h("rect", { key: "dup", x, y: yCursor, width: barW, height: hDup, rx: 3, fill: T.color.warn }));
+										}
+										if (hArch > 0) {
+											yCursor -= hArch;
+											segs.push(h("rect", { key: "arch", x, y: yCursor, width: barW, height: hArch, rx: 3, fill: T.palette.accent }));
+										}
+									}
+									return h(
+										"g",
+										{ key: `bar-${ci}`, style: { cursor: "pointer" }, opacity: isSel ? 1 : 0.58, onClick: () => setSelectedIdx(revIdx) },
+										isSel
+											? h("rect", { x: x - 4, y: plotBottom - totalH - 16, width: barW + 8, height: totalH + 18, rx: 6, fill: T.palette.accentSoft })
+											: null,
+										...segs,
+										h("text", { x: cx, y: plotBottom - totalH - 4, textAnchor: "middle", fontSize: T.font.xs, fill: isSel ? T.color.text : T.color.textTertiary, fontWeight: isSel ? "700" : "400" }, String(total)),
+										h("text", { x: cx, y: plotBottom + 14, textAnchor: "middle", fontSize: T.font.xs, fill: isSel ? T.palette.accent : T.color.textTertiary, fontWeight: isSel ? "600" : "400" }, fmtShort(rec.finished_at || rec.at || rec.started_at)),
+									);
+								}),
+							),
+					// 当前选中柱子的单行精致摘要
+					activeRec
+						? h(
+								"div",
+								{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary } },
+								h(
+									"div",
+									{ style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: T.space[2] } },
+									h(
+										"span",
+										null,
+										h("strong", { style: { color: T.color.text } }, fmtFull(activeRec.finished_at || activeRec.at || activeRec.started_at)),
+										` · ${activeRec.reason === "manual" ? "手动触发" : "定时巡检"}${durMs !== null ? ` · ${durMs}ms` : ""}`,
+									),
+									h(
+										"span",
+										{ style: { color: T.color.textTertiary } },
+										`${cur.scannedTotal > 0 ? `扫描 ${cur.scannedTotal} 条 · ` : ""}归档 ${cur.arch} · 检重 ${cur.dup}${cur.longCnt > 0 ? ` · 可拆分 ${cur.longCnt}` : ""} · 洞察 ${cur.ins}`,
+									),
+								),
+								activePreviews.length > 0
+									? h(
+											"div",
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[1], color: T.color.textTertiary } },
+											...activePreviews.slice(0, 4).map((line, pi) => h("div", { key: `pv-${pi}` }, `· ${line}`)),
+										)
+									: h(
+											"div",
+											{ style: { color: T.color.textTertiary } },
+											cur.ins > 0
+												? `已提炼 ${cur.ins} 条高阶洞察并送入「建议」队列。`
+												: "本次巡检未发现过期记忆或重复条目，记忆库状态整洁。",
+										),
+							)
+						: null,
+				),
+			);
+		}
+
+		/* -------------------- Settings View (即时自动保存 · 4-Tab 分段 · 联动互斥) -------------------- */
+
+		function SettingsView({ busy, onSaved, conflicts = [], targets = null, engine = null, lastRecall = null, initialSettings = null, initialTab = "memory" } = {}) {
+			const [form, setForm] = react.useState(initialSettings);
+			const [defaults, setDefaults] = react.useState(null);
+			const [loading, setLoading] = react.useState(!initialSettings);
+			const [saveState, setSaveState] = react.useState("idle"); // idle | saving | saved | error
+			const [undoSnap, setUndoSnap] = react.useState(null);
+			const [activeTab, setActiveTab] = react.useState(initialTab || "memory");
+			const [query, setQuery] = react.useState("");
+			const [advRecallOpen, setAdvRecallOpen] = react.useState(false);
+			const [advCuratorOpen, setAdvCuratorOpen] = react.useState(false);
+
+			const formRef = react.useRef(form);
+			formRef.current = form;
+			const debounceRef = react.useRef(null);
+			const savedBadgeRef = react.useRef(null);
+			const saveSeqRef = react.useRef(0);
+
+			const loadSettings = react.useCallback(async () => {
+				setLoading(true);
 				try {
-					const data = await fetchJson(API.settings, { settings: form });
+					const data = await fetchJson(API.settings);
 					if (!data || data.ok === false) {
-						const e = (data && data.error) || "保存失败";
-						setErr(e);
-						notify.error(e);
-					} else {
-						if (data.settings) {
-							setForm(data.settings);
-							setSavedSnapshot(data.settings);
-						}
-						setMsg("已保存并热生效");
-						notify.success("设置已保存并热生效");
-						if (typeof onSaved === "function") await onSaved();
+						notify.error((data && data.error) || "读取设置失败");
+					} else if (data.settings) {
+						setForm(data.settings);
+						if (data.defaults) setDefaults(data.defaults);
 					}
 				} catch (e) {
-					const m = (e && e.message) || String(e);
-					setErr(m);
-					notify.error(m);
+					notify.error((e && e.message) || String(e));
 				} finally {
-					setSaving(false);
+					setLoading(false);
 				}
+			}, []);
+
+			react.useEffect(() => {
+				void loadSettings();
+				return () => {
+					if (debounceRef.current) clearTimeout(debounceRef.current);
+					if (savedBadgeRef.current) clearTimeout(savedBadgeRef.current);
+				};
+			}, [loadSettings]);
+
+			const persistSettings = react.useCallback(
+				async (nextForm, { prevSnap = null, toast = "" } = {}) => {
+					if (!nextForm) return;
+					const seq = ++saveSeqRef.current;
+					setSaveState("saving");
+					try {
+						const data = await fetchJson(API.settings, { settings: nextForm });
+						if (seq !== saveSeqRef.current) return;
+						if (!data || data.ok === false) {
+							setSaveState("error");
+							notify.error((data && data.error) || "保存失败");
+							return;
+						}
+						if (data.settings) setForm(data.settings);
+						if (prevSnap) setUndoSnap(prevSnap);
+						setSaveState("saved");
+						if (toast) notify.success(toast);
+						if (savedBadgeRef.current) clearTimeout(savedBadgeRef.current);
+						savedBadgeRef.current = setTimeout(() => setSaveState("idle"), 2600);
+						if (typeof onSaved === "function") await onSaved();
+					} catch (e) {
+						if (seq !== saveSeqRef.current) return;
+						setSaveState("error");
+						notify.error((e && e.message) || String(e));
+					}
+				},
+				[onSaved],
+			);
+
+			const applyImmediate = (patch, { toast = "", recordUndo = false } = {}) => {
+				const prev = formRef.current || {};
+				const next = { ...prev, ...patch };
+				if (debounceRef.current) {
+					clearTimeout(debounceRef.current);
+					debounceRef.current = null;
+				}
+				setForm(next);
+				void persistSettings(next, { prevSnap: recordUndo ? prev : null, toast });
+			};
+
+			const applyDebounced = (key, value) => {
+				const prev = formRef.current || {};
+				const next = { ...prev, [key]: value };
+				setForm(next);
+				if (debounceRef.current) clearTimeout(debounceRef.current);
+				debounceRef.current = setTimeout(() => {
+					debounceRef.current = null;
+					void persistSettings(formRef.current);
+				}, 600);
+			};
+
+			const flushDebounced = () => {
+				if (!debounceRef.current) return;
+				clearTimeout(debounceRef.current);
+				debounceRef.current = null;
+				void persistSettings(formRef.current);
+			};
+
+			const resetGroup = (keys, label) => {
+				if (!defaults) return;
+				const patch = {};
+				for (const k of keys) {
+					if (defaults[k] !== undefined) patch[k] = defaults[k];
+				}
+				applyImmediate(patch, { toast: `已恢复「${label}」默认设置`, recordUndo: true });
 			};
 
 			const resetAll = async () => {
-				setSaving(true);
-				setMsg("");
-				setErr("");
+				const prev = formRef.current;
+				setSaveState("saving");
 				try {
 					const data = await fetchJson(API.settings, { action: "reset" });
 					if (!data || data.ok === false) {
-						const e = (data && data.error) || "重置失败";
-						setErr(e);
-						notify.error(e);
+						setSaveState("error");
+						notify.error((data && data.error) || "重置失败");
 					} else {
-						if (data.settings) {
-							setForm(data.settings);
-							setSavedSnapshot(data.settings);
-						}
-						setMsg("已恢复默认设置");
-						notify.success("已恢复默认设置");
+						if (data.settings) setForm(data.settings);
+						if (prev) setUndoSnap(prev);
+						setSaveState("saved");
+						notify.success("已恢复全部默认设置");
 						if (typeof onSaved === "function") await onSaved();
 					}
 				} catch (e) {
-					const m = (e && e.message) || String(e);
-					setErr(m);
-					notify.error(m);
-				} finally {
-					setSaving(false);
+					setSaveState("error");
+					notify.error((e && e.message) || String(e));
 				}
 			};
+
+			const handleUndo = () => {
+				if (!undoSnap) return;
+				const snap = undoSnap;
+				setUndoSnap(null);
+				setForm(snap);
+				void persistSettings(snap, { toast: "已撤销上次批量更改" });
+			};
+
+			const PRESETS = [
+				{
+					id: "lite",
+					label: "轻量省流",
+					desc: "更低 Token 占用，适合快速日常对话",
+					patch: {
+						memoryCharLimit: 2500,
+						userCharLimit: 1800,
+						keyCharLimit: 1500,
+						entryCharLimit: 500,
+						prefetchMaxFacts: 4,
+						prefetchMaxSessions: 1,
+						prefetchMaxChars: 900,
+						decayHalfLifeDays: 14,
+					},
+				},
+				{
+					id: "balanced",
+					label: "平衡推荐",
+					desc: "记忆深度与上下文预算均衡",
+					patch: {
+						memoryCharLimit: 4000,
+						userCharLimit: 3000,
+						keyCharLimit: 2000,
+						entryCharLimit: 800,
+						prefetchMaxFacts: 6,
+						prefetchMaxSessions: 2,
+						prefetchMaxChars: 1600,
+						decayHalfLifeDays: 30,
+					},
+				},
+				{
+					id: "deep",
+					label: "深度记忆",
+					desc: "大配额与长周期衰减，适合长期陪伴",
+					patch: {
+						memoryCharLimit: 8000,
+						userCharLimit: 5000,
+						keyCharLimit: 4000,
+						entryCharLimit: 1200,
+						prefetchMaxFacts: 12,
+						prefetchMaxSessions: 4,
+						prefetchMaxChars: 3200,
+						decayHalfLifeDays: 90,
+					},
+				},
+			];
+
+			const TABS = [
+				{ id: "memory", label: "记忆与召回" },
+				{ id: "ruminate", label: "定时整理" },
+				{ id: "persona", label: "人格与安全" },
+				{ id: "sync", label: "同步与维护" },
+			];
 
 			const groupCard = {
 				border: `1px solid ${T.border.subtle}`,
@@ -5429,7 +5946,6 @@ window.__ModuleLoader__.load({
 			};
 			const fieldBox = { display: "flex", flexDirection: "column", gap: T.space[1] };
 			const labelStyle = { fontSize: T.font.xs, color: T.color.textSecondary };
-			const hintStyle = { fontSize: T.font.xs, color: T.color.textTertiary };
 			const numInput = {
 				font: "inherit",
 				fontSize: T.font.sm,
@@ -5442,14 +5958,50 @@ window.__ModuleLoader__.load({
 				boxSizing: "border-box",
 				width: "100%",
 			};
-			const toggleRow = {
-				display: "flex",
+			const segWrap = {
+				display: "inline-flex",
 				alignItems: "center",
-				justifyContent: "space-between",
-				gap: T.space[4],
-				padding: `${T.space[3]} ${T.space[0]}`,
-				borderTop: `1px solid ${T.border.subtle}`,
+				gap: T.space[1],
+				padding: T.space[1],
+				borderRadius: T.radius.md,
+				background: T.color.bgBase,
+				border: `1px solid ${T.border.subtle}`,
 			};
+			const segBtn = (active) => ({
+				border: "none",
+				borderRadius: T.radius.sm,
+				padding: `${T.space[2]} ${T.space[4]}`,
+				font: "inherit",
+				fontSize: T.font.xs,
+				fontWeight: active ? 600 : 400,
+				background: active ? T.palette.accentSoft : "transparent",
+				color: active ? T.palette.accent : T.color.textSecondary,
+				cursor: "pointer",
+			});
+
+			const renderCardHead = (title, resetKeys = null, subtitle = "") =>
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: T.space[3], flexWrap: "wrap" } },
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+						h("strong", { style: { fontSize: T.font.md } }, title),
+						subtitle ? h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, subtitle) : null,
+					),
+					resetKeys && defaults
+						? h(
+								"button",
+								withFocus({
+									type: "button",
+									className: "dmn-ghost",
+									style: { ...ghostBtn, fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[3]}` },
+									onClick: () => resetGroup(resetKeys, title),
+								}),
+								"恢复本组默认",
+							)
+						: null,
+				);
 
 			const renderNum = (key, label, min, max, hintText = "") => {
 				const defVal = defaults && defaults[key] !== undefined ? defaults[key] : null;
@@ -5465,293 +6017,458 @@ window.__ModuleLoader__.load({
 							max,
 							value: form && form[key] !== undefined ? String(form[key]) : "",
 							style: numInput,
-							onChange: (e) => updateField(key, Number(e.target.value)),
+							onChange: (e) => applyDebounced(key, Number(e.target.value)),
+							onBlur: flushDebounced,
+							onKeyDown: (e) => {
+								if (e.key === "Enter") flushDebounced();
+							},
 						}),
 					),
 				);
 			};
 
-			const renderToggle = (key, label, desc) =>
-				h(UiSwitch, {
-					checked: Boolean(form && form[key]),
-					onChange: (next) => updateField(key, next),
-					label,
-					desc,
-					bordered: true,
-				});
-
-			const memUsed = targets && targets.memory ? `当前已用 ${targets.memory.used} 字` : "";
-			const userUsed = targets && targets.user ? `当前已用 ${targets.user.used} 字` : "";
-			const keyUsed = targets && targets.key ? `当前已用 ${targets.key.used} 字` : "";
-
-			const [activeSection, setActiveSection] = react.useState("sec-quota");
-			const tocItems = [
-				{ id: "sec-quota", label: "容量与配额" },
-				{ id: "sec-auto", label: "召回与自动化" },
-				{ id: "sec-ruminate", label: "定时整理" },
-				{ id: "sec-skills", label: "技能与 SOUL" },
-				{ id: "sec-sync", label: "同步与冲突" },
-			];
-			const jumpTo = (id) => {
-				setActiveSection(id);
-				try {
-					const el = typeof document !== "undefined" ? document.getElementById(id) : null;
-					if (el && typeof el.scrollIntoView === "function") {
-						el.scrollIntoView({ behavior: "smooth", block: "start" });
-					}
-				} catch {
-					/* ignore */
-				}
+			const renderQuotaField = (key, title, targetKey) => {
+				const limit = Number(form?.[key]) || 0;
+				const used = Number(targets?.[targetKey]?.used) || 0;
+				const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+				const gate = Number(form?.budgetGatePercent) || 85;
+				const barColor = pct >= 95 ? T.color.danger : pct >= gate ? T.color.warn : T.palette.accent;
+				return h(
+					"div",
+					{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+					renderNum(key, `${title} 上限`, 500, 20000, targets?.[targetKey] ? `已用 ${used} 字 (${pct}%)` : "字"),
+					targets?.[targetKey]
+						? h(
+								"div",
+								{ style: { height: "4px", borderRadius: T.radius.pill, background: T.border.subtle, overflow: "hidden" } },
+								h("div", { style: { width: `${pct}%`, height: "100%", borderRadius: T.radius.pill, background: barColor } }),
+							)
+						: null,
+				);
 			};
+
+			const renderToggle = (key, label, desc, { disabled = false } = {}) =>
+				h(
+					"div",
+					{ style: disabled ? { opacity: 0.45, pointerEvents: "none" } : undefined },
+					h(UiSwitch, {
+						checked: Boolean(form && form[key]),
+						onChange: (next) => applyImmediate({ [key]: next }),
+						label,
+						desc,
+						bordered: true,
+					}),
+				);
+
+			const q = query.trim().toLowerCase();
+			const matchBlock = (tabId, keywords) => {
+				if (!q) return activeTab === tabId;
+				return keywords.toLowerCase().includes(q);
+			};
+
+			const isDailyMode = Boolean(form?.ruminateDailyTime);
+			const ruminateOn = form?.ruminateEnabled !== false;
+			const curatorOn = form?.curatorEnabled !== false;
+			const soulOn = form?.soulEnabled !== false;
+
+			const saveBadgeText =
+				saveState === "saving"
+					? "保存中…"
+					: saveState === "saved"
+						? "已自动保存"
+						: saveState === "error"
+							? "保存失败"
+							: "修改即时生效";
+			const saveBadgeColor =
+				saveState === "saved"
+					? T.color.success
+					: saveState === "error"
+						? T.color.danger
+						: saveState === "saving"
+							? T.palette.accent
+							: T.color.textTertiary;
+
+			// 渲染各独立设置卡片
+			const showPresets = matchBlock("memory", "场景 预设 轻量 平衡 深度 省流 推荐 memory user key");
+			const showQuota = matchBlock("memory", "记忆 配额 上限 字符 memory user key 审批 门控 approval 写入");
+			const showRecall = matchBlock("memory", "召回 预取 抽取 时效 衰减 半衰期 prefetch extract decay");
+			const showRuminate = matchBlock("ruminate", "定时 整理 自反刍 每日 周期 归档 过期 反思 22:00 ruminate");
+			const showCurator = matchBlock("ruminate", "技能 curator 自动 整理 陈旧 归档 暂停 巡检");
+			const showSoul = matchBlock("persona", "soul 人格 注入 闸门 子代理 严格 先读后写 sha256 安全");
+			const showSync = matchBlock("sync", "同步 导出 导入 合并 冲突 恢复 默认 重置 维护");
+			const anyMatch = showPresets || showQuota || showRecall || showRuminate || showCurator || showSoul || showSync;
 
 			return h(
 				"div",
 				{
 					className: "dmn-fade",
 					"data-dsh-settings-view": "",
-					style: { maxWidth: "840px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[6] },
+					style: { maxWidth: "840px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] },
 				},
-				// 顶部标题与保存/重置操作
+				// 顶部标题 + 自动保存状态胶囊 + 撤销按钮
 				h(
 					"div",
-					{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[4] } },
+					{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
 					h(
 						"div",
-						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+						{ style: { display: "flex", alignItems: "baseline", gap: T.space[3] } },
 						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "设置"),
-						h("span", { style: muted }, "修改后即时生效"),
+						h(
+							"span",
+							{
+								style: {
+									fontSize: T.font.xs,
+									color: saveBadgeColor,
+									fontWeight: saveState === "saved" || saveState === "saving" ? 600 : 400,
+								},
+							},
+							saveBadgeText,
+						),
 					),
 					h(
 						"div",
-						{ style: { ...row, gap: T.space[3] } },
-						h(ConfirmButton, {
-							label: "恢复默认",
-							confirmLabel: "确认恢复默认？",
-							disabled: saving || loading,
-							danger: false,
-							onConfirm: () => void resetAll(),
-						}),
+						{ style: { display: "flex", alignItems: "center", gap: T.space[2] } },
+						undoSnap
+							? h(
+									"button",
+									withFocus({
+										type: "button",
+										className: "dmn-ghost",
+										style: { ...ghostBtn, fontSize: T.font.xs, color: T.palette.accent, opacity: 1 },
+										onClick: handleUndo,
+									}),
+									"撤销上次更改",
+								)
+							: null,
 						h(
-							"button",
-							withFocus({
-								type: "button",
-								className: "dmn-primary",
-								style: { ...primaryBtn, borderRadius: T.radius.pill, padding: `${T.space[2]} ${T.space[6]}` },
-								disabled: saving || loading || !form,
-								onClick: () => void saveAll(),
-							}),
-							saving ? "保存中…" : "保存设置",
+							"div",
+							{ style: { position: "relative", display: "flex", alignItems: "center" } },
+							h(
+								"input",
+								withFocus({
+									type: "search",
+									placeholder: "筛选设置项（如 SOUL、22:00）",
+									value: query,
+									style: { ...numInput, width: "220px", fontSize: T.font.xs, padding: `${T.space[2]} ${T.space[4]}` },
+									onChange: (e) => setQuery(e.target.value),
+								}),
+							),
 						),
 					),
 				),
-				loading && !form
-					? h(UiSkeleton, { lines: 4 })
+				// 顶部 4 段式轻量 Tab（搜索时显示跨页筛选提示）
+				q
+					? h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: T.font.xs, color: T.color.textSecondary } },
+							h("span", null, `正在跨分组筛选 “${query.trim()}”`),
+							h(
+								"button",
+								withFocus({ type: "button", className: "dmn-ghost", style: ghostBtn, onClick: () => setQuery("") }),
+								"清空筛选",
+							),
+						)
 					: h(
 							"div",
-							{ className: "dmn-settings-grid" },
-							// 左侧锚点目录（< 860px 自动隐藏）
-							h(
-								"aside",
-								{
-									className: "dmn-settings-toc",
-									style: {
-										position: "sticky",
-										top: T.space[4],
-										display: "flex",
-										flexDirection: "column",
-										gap: T.space[1],
-									},
-								},
-								tocItems.map((item) => {
-									const active = activeSection === item.id;
-									return h(
-										"button",
-										withFocus({
-											key: item.id,
-											type: "button",
-											className: "dmn-tab",
-											style: {
-												border: "none",
-												borderLeft: `2px solid ${active ? T.palette.accent : "transparent"}`,
-												borderRadius: `0 ${T.radius.sm} ${T.radius.sm} 0`,
-												padding: `${T.space[2]} ${T.space[3]}`,
-												background: active ? T.palette.accentSoft : "transparent",
-												color: active ? T.color.text : T.color.textTertiary,
-												font: "inherit",
-												fontSize: T.font.xs,
-												fontWeight: active ? 600 : 400,
-												cursor: "pointer",
-												textAlign: "left",
-											},
-											onClick: () => jumpTo(item.id),
-										}),
-										item.label,
-									);
-								}),
-							),
-							h(
+							{ style: { display: "flex", alignItems: "center", gap: T.space[2], borderBottom: `1px solid ${T.border.subtle}`, paddingBottom: T.space[2], flexWrap: "wrap" } },
+							...TABS.map((t) => {
+								const active = activeTab === t.id;
+								return h(
+									"button",
+									withFocus({
+										key: t.id,
+										type: "button",
+										className: "dmn-tab",
+										style: {
+											border: "none",
+											borderRadius: T.radius.pill,
+											padding: `${T.space[2]} ${T.space[5]}`,
+											font: "inherit",
+											fontSize: T.font.xs,
+											fontWeight: active ? 600 : 400,
+											background: active ? T.palette.accentSoft : "transparent",
+											color: active ? T.palette.accent : T.color.textSecondary,
+											cursor: "pointer",
+										},
+										onClick: () => setActiveTab(t.id),
+									}),
+									t.label,
+								);
+							}),
+						),
+				loading && !form
+					? h(UiSkeleton, { lines: 4 })
+					: !anyMatch
+						? h(
 								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[5], minWidth: 0 } },
-								form
+								{ style: { ...groupCard, alignItems: "center", color: T.color.textTertiary, fontSize: T.font.sm } },
+								`没有找到与 “${query.trim()}” 相关的设置项`,
+							)
+						: h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
+								// ---- Tab 1: 记忆与召回 ----
+								form && showPresets
 									? h(
-											react.Fragment,
-											null,
-											// 1. 记忆配额与写入门控
-											h(
-												"section",
-												{ id: "sec-quota", style: groupCard },
-									h("strong", { style: { fontSize: T.font.md } }, "记忆配额与写入门控"),
-									h(
-										"div",
-										{ style: fieldGrid },
-										renderNum("memoryCharLimit", "MEMORY.md 字符上限", 500, 20000, memUsed),
-										renderNum("userCharLimit", "USER.md 字符上限", 500, 20000, userUsed),
-										renderNum("keyCharLimit", "KEY.md 字符上限", 500, 20000, keyUsed),
-										renderNum("entryCharLimit", "单条记忆字数上限", 100, 4000, "字"),
-										renderNum("budgetGatePercent", "预算门控阈值（%）", 50, 100, "%"),
-										h(
-											"label",
-											{ style: fieldBox },
-											h("span", { style: labelStyle }, "破坏性写入审批模式"),
-											h(
-												"select",
-												withFocus({
-													value: form.approvalMode || "ask",
-													style: numInput,
-													onChange: (e) => updateField("approvalMode", e.target.value),
-												}),
-												h("option", { value: "ask" }, "ask（先入待确认队列）"),
-												h("option", { value: "auto" }, "auto（自动直接生效）"),
-											),
-										),
-									),
-								),
-								// 2. 召回与时效衰减
-								h(
-									"section",
-									{ id: "sec-auto", style: groupCard },
-									h("strong", { style: { fontSize: T.font.md } }, "召回与时效衰减"),
-									h(
-										"div",
-										{ style: fieldGrid },
-										renderNum("prefetchMaxFacts", "每轮预取事实条数", 1, 20),
-										renderNum("prefetchMaxSessions", "每轮预取历史会话数", 0, 10),
-										renderNum("prefetchMaxChars", "预取注入字符预算", 200, 6000),
-										renderNum("decayHalfLifeDays", "时效半衰期天数（0=关闭）", 0, 365),
-									),
-									renderToggle("autoPrefetch", "自动预取相关记忆", "每轮模型前自动检索三路 RRF 相关事实与历史"),
-									renderToggle("autoExtract", "自动抽取新事实", "对话结束后后台抽取值得沉淀的事实"),
-								),
-								// 2.5. 自主定时记忆整理（自反刍）
-								h(
-									"section",
-									{ id: "sec-ruminate", style: groupCard },
-									h("strong", { style: { fontSize: T.font.md } }, "自主定时记忆整理（自反刍）"),
-									h(
-										"div",
-										{ style: fieldGrid },
-										renderNum("ruminateIntervalHours", "定时整理周期（小时）", 1, 720, "小时（空闲时执行）"),
-										h(
-											"label",
-											{ style: fieldBox },
-											h("span", { style: labelStyle }, "每日定时整理时间（可选）"),
+											"section",
+											{ style: groupCard },
+											renderCardHead("一键场景预设", null, "快速填入常用配额与召回预算，随时可微调或撤销"),
 											h(
 												"div",
-												{ style: { display: "flex", alignItems: "center", gap: T.space[2] } },
+												{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: T.space[3] } },
+												...PRESETS.map((pr) => {
+													const matched =
+														Number(form.memoryCharLimit) === pr.patch.memoryCharLimit &&
+														Number(form.prefetchMaxFacts) === pr.patch.prefetchMaxFacts;
+													return h(
+														"button",
+														withFocus({
+															key: pr.id,
+															type: "button",
+															style: {
+																textAlign: "left",
+																padding: `${T.space[4]} ${T.space[5]}`,
+																borderRadius: T.radius.md,
+																border: `1px solid ${matched ? T.palette.accent : T.border.subtle}`,
+																background: matched ? T.palette.accentSoft : T.color.bgBase,
+																color: T.color.text,
+																cursor: "pointer",
+																display: "flex",
+																flexDirection: "column",
+																gap: T.space[1],
+																font: "inherit",
+															},
+															onClick: () => applyImmediate(pr.patch, { toast: `已切换为「${pr.label}」预设`, recordUndo: true }),
+														}),
+														h(
+															"span",
+															{ style: { fontSize: T.font.sm, fontWeight: 600, color: matched ? T.palette.accent : T.color.text } },
+															pr.label,
+														),
+														h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, pr.desc),
+													);
+												}),
+											),
+										)
+									: null,
+								form && showQuota
+									? h(
+											"section",
+											{ id: "sec-quota", style: groupCard },
+											renderCardHead("记忆配额与写入门控", ["memoryCharLimit", "userCharLimit", "keyCharLimit", "entryCharLimit", "budgetGatePercent", "approvalMode"]),
+											h(
+												"div",
+												{ style: fieldGrid },
+												renderQuotaField("memoryCharLimit", "MEMORY.md", "memory"),
+												renderQuotaField("userCharLimit", "USER.md", "user"),
+												renderQuotaField("keyCharLimit", "KEY.md", "key"),
+											),
+											h(
+												"div",
+												{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[4], flexWrap: "wrap", borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3] } },
 												h(
-													"input",
-													withFocus({
-														type: "time",
-														"aria-label": "每日定时整理时间",
-														value: form.ruminateDailyTime || "",
-														style: { ...numInput, flex: 1 },
-														onChange: (e) => updateField("ruminateDailyTime", e.target.value),
-													}),
+													"div",
+													{ style: fieldBox },
+													h("span", { style: { fontSize: T.font.sm, fontWeight: 500 } }, "破坏性写入审批模式"),
+													h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "删除或批量覆盖记忆时的确认方式"),
 												),
-												form.ruminateDailyTime
+												h(
+													"div",
+													{ style: segWrap },
+													h("button", withFocus({ type: "button", style: segBtn((form.approvalMode || "ask") === "ask"), onClick: () => applyImmediate({ approvalMode: "ask" }) }), "先入待确认"),
+													h("button", withFocus({ type: "button", style: segBtn(form.approvalMode === "auto"), onClick: () => applyImmediate({ approvalMode: "auto" }) }), "自动生效"),
+												),
+											),
+										)
+									: null,
+								form && showRecall
+									? h(
+											"section",
+											{ id: "sec-auto", style: groupCard },
+											renderCardHead("召回与时效衰减", ["autoPrefetch", "autoExtract", "prefetchMaxFacts", "prefetchMaxSessions", "prefetchMaxChars", "decayHalfLifeDays"]),
+											renderToggle("autoPrefetch", "自动预取相关记忆", "每轮模型前自动检索三路 RRF 相关事实与历史"),
+											renderToggle("autoExtract", "自动抽取新事实", "对话结束后后台抽取值得沉淀的事实"),
+											h(
+												"div",
+												{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[3] } },
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														className: "dmn-ghost",
+														style: { ...ghostBtn, alignSelf: "flex-start", padding: `${T.space[1]} 0`, opacity: 0.85 },
+														onClick: () => setAdvRecallOpen((v) => !v),
+													}),
+													advRecallOpen || Boolean(q) ? "▾ 收起高级配额与召回参数" : "▸ 展开高级配额与召回参数（6 项）",
+												),
+												advRecallOpen || Boolean(q)
 													? h(
-															"button",
-															withFocus({
-																type: "button",
-																className: "dmn-ghost",
-																style: { ...ghostBtn, padding: `${T.space[1]} ${T.space[3]}` },
-																onClick: () => updateField("ruminateDailyTime", ""),
-															}),
-															"清空",
+															"div",
+															{ style: fieldGrid },
+															renderNum("entryCharLimit", "单条记忆字数上限", 100, 4000, "字"),
+															renderNum("budgetGatePercent", "预算门控阈值（%）", 50, 100, "%"),
+															renderNum("prefetchMaxFacts", "每轮预取事实条数", 1, 20),
+															renderNum("prefetchMaxSessions", "每轮预取历史会话数", 0, 10),
+															renderNum("prefetchMaxChars", "预取注入字符预算", 200, 6000),
+															renderNum("decayHalfLifeDays", "时效半衰期天数（0=关闭）", 0, 365),
 														)
 													: null,
 											),
-											h(
-												"span",
-												{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-												form.ruminateDailyTime
-													? `已开启每日 ${form.ruminateDailyTime} 自动整理`
-													: "留空则按左侧小时周期；设为如 03:00 则每天到点整理",
-											),
-										),
-										h(
-											"label",
-											{ style: fieldBox },
-											h("span", { style: labelStyle }, "过期临时记忆处理策略"),
-											h(
-												"select",
-												withFocus({
-													value: form.expiredPolicy || "auto-archive",
-													style: numInput,
-													onChange: (e) => updateField("expiredPolicy", e.target.value),
-												}),
-												h("option", { value: "auto-archive" }, "auto-archive（先冷归档备份再自动移出）"),
-												h("option", { value: "ask" }, "ask（先进待确认队列等我批准）"),
-											),
-										),
-									),
-									renderToggle("ruminateEnabled", "启用定时自主整理", "按周期与配额阈值在空闲时自动清理过期临时记忆、检出重复条目"),
-									renderToggle("ruminateAutoReflect", "整理时自动归纳碎片日志", "调用反思引擎提炼高阶洞察并送入建议队列"),
-								),
-								// 3. 技能与 Curator 自动整理
-								h(
-									"section",
-									{ id: "sec-skills", style: groupCard },
-									h("strong", { style: { fontSize: T.font.md } }, "技能与 Curator 自动整理"),
-									h(
-										"div",
-										{ style: fieldGrid },
-										renderNum("curatorIntervalHours", "整理周期（小时）", 1, 720),
-										renderNum("curatorStaleAfterDays", "陈旧判定（天）", 1, 365),
-										renderNum("curatorArchiveAfterDays", "自动归档（天）", 1, 730),
-									),
-									renderToggle("strictReadBeforeWrite", "严格先读后写（SHA-256）", "修改技能前要求先读取当前版本，防并发覆盖"),
-									renderToggle("curatorEnabled", "启用 Curator 自动整理", "定期巡检陈旧技能与记忆，归档前自动留快照"),
-									renderToggle("curatorPaused", "临时暂停整理", "保留配置但暂停后台巡检"),
-								),
-								// 4. SOUL 与注入闸门
-								h(
-									"section",
-									{ style: groupCard },
-									h("strong", { style: { fontSize: T.font.md } }, "SOUL 与注入闸门"),
-									renderToggle("soulEnabled", "启用 SOUL 设定注入", "关闭后停止向系统提示注入 SOUL.md"),
-									renderToggle("soulSkipSubagent", "子代理跳过 SOUL 注入", "后台工具子代理仅执行任务，不注入 SOUL.md"),
-								),
 										)
 									: null,
-								// 5. 同步 + 疑似冲突（记忆引擎已移至「条目」页顶部）
-								h(
-									"div",
-									{ id: "sec-sync", style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
-									h(SyncSection, { busy, onMerged: onSaved }),
-									Array.isArray(conflicts) && conflicts.length > 0 ? h(ConflictsSection, { items: conflicts }) : null,
-								),
+								// ---- Tab 2: 定时整理 ----
+								form && showRuminate
+									? h(
+											"section",
+											{ id: "sec-ruminate", style: groupCard },
+											h(RuminateVisualizer, {
+												enabled: ruminateOn,
+												dailyTime: form.ruminateDailyTime || "",
+												intervalHours: form.ruminateIntervalHours || 24,
+												onRefreshed: onSaved,
+											}),
+											renderToggle("ruminateEnabled", "启用定时自主整理", "空闲时自动清理过期临时记忆、检出重复条目"),
+											ruminateOn
+												? h(
+														react.Fragment,
+														null,
+														h(
+															"div",
+															{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3], borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3] } },
+															h(
+																"div",
+																{ style: fieldBox },
+																h("span", { style: { fontSize: T.font.sm, fontWeight: 500 } }, "触发调度方式"),
+																h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, isDailyMode ? `每天 ${form.ruminateDailyTime} 到点执行一次` : `每 ${form.ruminateIntervalHours || 24} 小时在空闲时执行`),
+															),
+															h(
+																"div",
+																{ style: segWrap },
+																h("button", withFocus({ type: "button", style: segBtn(!isDailyMode), onClick: () => applyImmediate({ ruminateDailyTime: "" }) }), "按小时周期"),
+																h("button", withFocus({ type: "button", style: segBtn(isDailyMode), onClick: () => applyImmediate({ ruminateDailyTime: form.ruminateDailyTime || "22:00" }) }), "每日固定时间"),
+															),
+														),
+														h(
+															"div",
+															{ style: fieldGrid },
+															isDailyMode
+																? h(
+																		"label",
+																		{ style: fieldBox },
+																		h("span", { style: labelStyle }, "每日整理时间"),
+																		h(
+																			"input",
+																			withFocus({
+																				type: "time",
+																				"aria-label": "每日定时整理时间",
+																				value: form.ruminateDailyTime || "22:00",
+																				style: numInput,
+																				onChange: (e) => applyImmediate({ ruminateDailyTime: e.target.value }),
+																			}),
+																		),
+																	)
+																: renderNum("ruminateIntervalHours", "整理间隔（小时）", 1, 720, "小时"),
+															h(
+																"label",
+																{ style: fieldBox },
+																h("span", { style: labelStyle }, "过期临时记忆处理策略"),
+																h(
+																	"select",
+																	withFocus({
+																		value: form.expiredPolicy || "auto-archive",
+																		style: numInput,
+																		onChange: (e) => applyImmediate({ expiredPolicy: e.target.value }),
+																	}),
+																	h("option", { value: "auto-archive" }, "auto-archive（先冷归档备份再移出）"),
+																	h("option", { value: "ask" }, "ask（先进待确认队列等我批准）"),
+																),
+															),
+														),
+														renderToggle("ruminateAutoReflect", "整理时自动归纳碎片日志", "调用反思引擎提炼高阶洞察并送入建议队列"),
+													)
+												: h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "已暂停自动整理；打开上方开关即可配置调度时间与策略。"),
+										)
+									: null,
+								form && showCurator
+									? h(
+											"section",
+											{ id: "sec-skills", style: groupCard },
+											renderCardHead("技能与 Curator 自动巡检", ["curatorEnabled", "curatorPaused", "curatorIntervalHours", "curatorStaleAfterDays", "curatorArchiveAfterDays"]),
+											renderToggle("curatorEnabled", "启用 Curator 自动整理", "定期巡检陈旧技能与记忆，归档前自动留快照"),
+											curatorOn
+												? h(
+														react.Fragment,
+														null,
+														renderToggle("curatorPaused", "临时暂停整理", "保留配置但暂停后台巡检"),
+														h(
+															"div",
+															{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[3] } },
+															h(
+																"button",
+																withFocus({
+																	type: "button",
+																	className: "dmn-ghost",
+																	style: { ...ghostBtn, alignSelf: "flex-start", padding: `${T.space[1]} 0`, opacity: 0.85 },
+																	onClick: () => setAdvCuratorOpen((v) => !v),
+																}),
+																advCuratorOpen || Boolean(q) ? "▾ 收起巡检周期参数" : "▸ 展开巡检周期与归档阈值（3 项）",
+															),
+															advCuratorOpen || Boolean(q)
+																? h(
+																		"div",
+																		{ style: fieldGrid },
+																		renderNum("curatorIntervalHours", "整理周期（小时）", 1, 720),
+																		renderNum("curatorStaleAfterDays", "陈旧判定（天）", 1, 365),
+																		renderNum("curatorArchiveAfterDays", "自动归档（天）", 1, 730),
+																	)
+																: null,
+														),
+													)
+												: null,
+										)
+									: null,
+								// ---- Tab 3: 人格与安全 ----
+								form && showSoul
+									? h(
+											"section",
+											{ style: groupCard },
+											renderCardHead("SOUL 注入与写入安全", ["soulEnabled", "soulSkipSubagent", "strictReadBeforeWrite"]),
+											renderToggle("soulEnabled", "启用 SOUL 设定注入", "关闭后停止向系统提示注入 SOUL.md"),
+											renderToggle("soulSkipSubagent", "子代理跳过 SOUL 注入", "后台工具子代理仅执行任务，不注入 SOUL.md", { disabled: !soulOn }),
+											renderToggle("strictReadBeforeWrite", "严格先读后写（SHA-256）", "修改技能前要求先读取当前版本，防并发覆盖"),
+										)
+									: null,
+								// ---- Tab 4: 同步与维护 ----
+								showSync
+									? h(
+											"div",
+											{ id: "sec-sync", style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
+											h(SyncSection, { busy, onMerged: onSaved }),
+											Array.isArray(conflicts) && conflicts.length > 0 ? h(ConflictsSection, { items: conflicts }) : null,
+											h(
+												"section",
+												{ style: groupCard },
+												h(
+													"div",
+													{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+													h(
+														"div",
+														{ style: fieldBox },
+														h("strong", { style: { fontSize: T.font.md } }, "重置全部设置"),
+														h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "将所有配额、召回与定时整理参数恢复为出厂默认值（不影响已保存的记忆内容）"),
+													),
+													h(ConfirmButton, {
+														label: "恢复全部默认",
+														confirmLabel: "确认恢复全部默认？",
+														disabled: saveState === "saving" || loading,
+														danger: true,
+														onConfirm: () => void resetAll(),
+													}),
+												),
+											),
+										)
+									: null,
 							),
-						),
-				// 吸底未保存提示条
-				h(SaveBar, {
-					count: dirtyCount,
-					saving,
-					saveLabel: "保存设置",
-					dataAttr: "data-settings-sticky-bar",
-					onDiscard: () => setForm(savedSnapshot),
-					onSave: () => void saveAll(),
-				}),
 			);
 		}
 

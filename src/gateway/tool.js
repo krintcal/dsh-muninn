@@ -6,17 +6,26 @@
  *   - 遵循网关的夜间免打扰时段门禁（除非显式标记 urgent: true）。
  */
 
-const DESCRIPTION = `Proactively send a message or status report to the user's connected IM channel (WeChat by default, or Telegram).
+const DESCRIPTION = `Proactively send a text message, image, or file to the user's connected IM channel (WeChat by default, or Telegram).
 
-Use this tool when you need to notify or report results to the user on their IM app (e.g. from a workspace session, scheduled task, or heartbeat follow-up).
-Note: Replies inside an active WeChat/Telegram channel window are already delivered automatically at turn end — only call im_send when proactively messaging from another session or when explicitly asked to send a WeChat/Telegram message.`;
+Use this tool when you need to notify/report results or send an image/file (via file_path or file_paths) to the user on their IM app.
+Note: Plain text replies inside an active WeChat/Telegram channel window are delivered automatically at turn end, and files presented via deliverables are also forwarded automatically — use im_send to send images/files directly or to message the user from another session.`;
 
 const PARAMETERS = {
   type: 'object',
   properties: {
     text: {
       type: 'string',
-      description: 'Plain text or concise Markdown message content to deliver to the user.',
+      description: 'Optional plain text or concise Markdown message / caption to deliver to the user.',
+    },
+    file_path: {
+      type: 'string',
+      description: 'Optional absolute local path to an image (.png/.jpg/.webp/.gif), video, or file to upload and send.',
+    },
+    file_paths: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Optional list of absolute local file paths to upload and send.',
     },
     platform: {
       type: 'string',
@@ -32,7 +41,6 @@ const PARAMETERS = {
       description: 'Set true only for urgent alerts that must bypass quiet hours (defaults to false).',
     },
   },
-  required: ['text'],
   additionalProperties: false,
 };
 
@@ -53,7 +61,9 @@ export function gatewayToolDefinition({ gateway } = {}) {
       const input = args && typeof args === 'object' ? args : {};
       try {
         const res = await gateway.sendProactive({
-          text: input.text,
+          text: input.text || '',
+          filePath: input.file_path || '',
+          filePaths: Array.isArray(input.file_paths) ? input.file_paths : [],
           platform: input.platform || 'weixin',
           chatId: input.chat_id || '',
           urgent: input.urgent === true,

@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const TASK_NAME = 'DSH-Muninn-Gateway';
 const DAEMON_SCRIPT = fileURLToPath(new URL('./gateway-daemon.ps1', import.meta.url));
+const LAUNCHER_VBS = fileURLToPath(new URL('./gateway-launcher.vbs', import.meta.url));
 const CACHE_TTL_MS = 5000;
 
 // 静态查询脚本：通过 Task Scheduler COM 返回纯 ASCII 状态（MISSING / STATE:<int>）
@@ -29,10 +30,15 @@ const PS_QUERY_SCRIPT = [
   '}',
 ].join('; ');
 
-// 静态注册脚本：全部动态路径经 $env:MUNINN_* 读取，零字符串插值
+// 静态注册脚本：优先经 wscript.exe + gateway-launcher.vbs 静默拉起（Windows 11 彻底不弹黑色终端窗）
 const PS_REGISTER_SCRIPT = [
-  '$argLine = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"" + $env:MUNINN_DAEMON_SCRIPT + "`" -ProfileName `"" + $env:MUNINN_PROFILE + "`" -Port " + $env:MUNINN_PORT + " -DshHome `"" + $env:MUNINN_DSH_HOME + "`""',
-  '$action = New-ScheduledTaskAction -Execute $env:MUNINN_PS_BIN -Argument $argLine',
+  'if ($env:MUNINN_WSCRIPT_BIN -and (Test-Path $env:MUNINN_LAUNCHER_VBS)) {',
+  '  $argLine = "//B //NoLogo `"" + $env:MUNINN_LAUNCHER_VBS + "`" -ProfileName `"" + $env:MUNINN_PROFILE + "`" -Port " + $env:MUNINN_PORT + " -DshHome `"" + $env:MUNINN_DSH_HOME + "`""',
+  '  $action = New-ScheduledTaskAction -Execute $env:MUNINN_WSCRIPT_BIN -Argument $argLine',
+  '} else {',
+  '  $argLine = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"" + $env:MUNINN_DAEMON_SCRIPT + "`" -ProfileName `"" + $env:MUNINN_PROFILE + "`" -Port " + $env:MUNINN_PORT + " -DshHome `"" + $env:MUNINN_DSH_HOME + "`""',
+  '  $action = New-ScheduledTaskAction -Execute $env:MUNINN_PS_BIN -Argument $argLine',
+  '}',
   '$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME',
   '$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)',
   'Register-ScheduledTask -TaskName $env:MUNINN_TASK_NAME -Action $action -Trigger $trigger -Settings $settings -Description "DSH + dsh-muninn gateway background daemon" -Force | Out-Null',
@@ -185,12 +191,15 @@ export function createDaemonController({
     const safeProfile = String(profileName || 'desktop').replace(/[^A-Za-z0-9_.-]/g, '') || 'desktop';
     const safePort = Number.isFinite(Number(port)) && Number(port) > 0 && Number(port) < 65536 ? Math.round(Number(port)) : 9072;
 
+    const wscriptBin = typeof runner === 'function' ? '' : systemBinary(['System32', 'wscript.exe']) || '';
     const res = execCmd(
       psBin,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_REGISTER_SCRIPT],
       {
         MUNINN_TASK_NAME: TASK_NAME,
         MUNINN_DAEMON_SCRIPT: DAEMON_SCRIPT,
+        MUNINN_LAUNCHER_VBS: LAUNCHER_VBS,
+        MUNINN_WSCRIPT_BIN: wscriptBin,
         MUNINN_PROFILE: safeProfile,
         MUNINN_PORT: String(safePort),
         MUNINN_DSH_HOME: String(dshHome || ''),

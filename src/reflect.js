@@ -18,11 +18,15 @@ export function createReflector({ db, engineConfig, suggestions, auxModel } = {}
     return auxModel?.endpoint ? auxModel : null;
   }
 
+  const SELF_REFLECT_RE = /^(?:高频偏好汇总（|关键约束（|围绕\s+\S+\s+沉淀了)/;
+
   function localReflect(facts, topic = '') {
     const byTrack = new Map();
     const byEntity = new Map();
     for (const f of facts) {
-      if (topic && !String(f.content).toLowerCase().includes(topic.toLowerCase())) continue;
+      const text = String(f.content || '').trim();
+      if (!text || SELF_REFLECT_RE.test(text)) continue;
+      if (topic && !text.toLowerCase().includes(topic.toLowerCase())) continue;
       if (!byTrack.has(f.track)) byTrack.set(f.track, []);
       byTrack.get(f.track).push(f);
       if (f.entity) {

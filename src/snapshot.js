@@ -35,8 +35,13 @@ export const FLUSH_HINT =
 export function reviewStatusLine(review, mode = 'suggest') {
   if (!review?.due) return '';
   const action = mode === 'auto' ? '用 memory 工具直接写入' : "写入用 action:'suggest' 入队";
+  // 每隔一个 interval 才递进一次波次号：兼顾前缀缓存，又避免首轮提醒被压埋后连续上百轮不再复现
+  const interval = Math.max(1, Number(review.interval) || 10);
+  const turnsSince = Number(review.turns_since) || 0;
+  const wave = Math.floor(turnsSince / interval);
+  const waveTag = wave >= 2 ? `（第 ${wave} 次复提醒）` : '';
   return (
-    `${REVIEW_STATUS_PREFIX} —— 本轮先用 memory 工具完成回顾（${action}，没有可写的就说 Nothing to save. 并跳过），` +
+    `${REVIEW_STATUS_PREFIX}${waveTag} —— 本轮先用 memory 工具完成回顾（${action}，没有可写的就说 Nothing to save. 并跳过），` +
     '完成后调用 memory_review_status 的 complete。'
   );
 }

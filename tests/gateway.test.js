@@ -488,3 +488,100 @@ test('gateway interactions: 审批请求与多题交互提问转发至微信并�
 
   await bridge.dispose();
 });
+
+test('gateway media & legacy userQuestions: deliverables/presented 与 im_send 发图 + userQuestions.ask 接管 + prepend 选项', async () => {
+  const dir = tmpDir('muninn-gw-media-');
+  const imgFile = path.join(dir, 'demo.png');
+  fs.writeFileSync(imgFile, Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
+
+  const sentText = [];
+  const sentMedia = [];
+  const onOpts = {};
+  const handlers = {};
+  let fallbackAsked = false;
+  const userQuestionsSvc = {
+    async ask() {
+      fallbackAsked = true;
+      return [{ id: 'fallback', selected: ['desktop'] }];
+    },
+  };
+
+  const mockCtx = {
+    on(event, fn, opts) {
+      handlers[event] = handlers[event] || [];
+      handlers[event].push(fn);
+      onOpts[event] = opts;
+      return () => {};
+    },
+    get(name) {
+      if (name === 'userQuestions') return userQuestionsSvc;
+      return undefined;
+    },
+  };
+
+  const bridge = createGatewayBridge({
+    ctx: mockCtx,
+    stateDir: dir,
+    cwd: dir,
+    channelFactory: () => ({
+      start: () => {},
+      stop: async () => {},
+      startQrLogin: async () => {},
+      logout: async () => {},
+      sendText: async (to, text) => sentText.push({ to, text }),
+      sendMediaFile: async (to, filePath) => sentMedia.push({ to, filePath }),
+      sendTyping: async () => {},
+      getStatus: () => ({
+        status: 'connected',
+        statusMessage: '微信已连接',
+        connected: true,
+        hasToken: true,
+        allowedUserId: 'wx-img-u1',
+        qrUrl: '',
+        qrSvg: null,
+        lastError: '',
+      }),
+    }),
+  });
+
+  // 1) 验证 approval/request 与 user-questions/request 均带 { global: true, prepend: true }
+  assert.deepEqual(onOpts['approval/request'], { global: true, prepend: true });
+  assert.deepEqual(onOpts['user-questions/request'], { global: true, prepend: true });
+  assert.deepEqual(onOpts['session/event'], { global: true });
+
+  const win = await bridge.createWindow({ chatId: 'wx-img-u1', platform: 'weixin', title: '发图测试' });
+
+  // 2) deliverables/presented 自动转发图片到微信
+  handlers['session/event'][0](
+    { id: win.sessionId, header: { cwd: dir } },
+    { type: 'deliverables/presented', data: { files: [{ path: 'demo.png' }] } },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentMedia.length, 1);
+  assert.equal(sentMedia[0].to, 'wx-img-u1');
+  assert.equal(sentMedia[0].filePath, imgFile);
+
+  // 3) im_send 支持直接传 file_path 发图
+  const imTool = gatewayToolDefinition({ gateway: bridge });
+  const res = await imTool.execute({ text: '这是刚生成的图', file_path: imgFile });
+  assert.equal(res.success, true);
+  assert.deepEqual(res.files, ['demo.png']);
+  assert.equal(sentMedia.length, 2);
+
+  // 4) userQuestions.ask 服务接管：非 IM 透传原服务，IM 转发至微信并等待回复
+  const desktopAns = await userQuestionsSvc.ask({ agent: { session: { id: 'desktop-1' } }, questions: [{ id: 'q', question: 'ok?' }] });
+  assert.equal(fallbackAsked, true);
+  assert.equal(desktopAns[0].id, 'fallback');
+
+  const imAskPromise = userQuestionsSvc.ask({
+    agent: { session: { id: win.sessionId } },
+    questions: [{ id: 'q-im', question: '确认发图吗？', options: [{ label: '确认' }, { label: '取消' }] }],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(sentText[sentText.length - 1].text, /确认发图吗/);
+  await bridge.onInboundMessage({ chatId: 'wx-img-u1', userId: 'wx-img-u1', text: '1', messageId: 'uq-1' });
+  const imAns = await imAskPromise;
+  assert.deepEqual(imAns, [{ id: 'q-im', selected: ['确认'] }]);
+
+  await bridge.dispose();
+});

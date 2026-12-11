@@ -511,20 +511,36 @@ export function createGatewayBridge({
   async function ensureAgent(chatId) {
     const activeWin = activeWindowFor(chatId);
     let sessionId = activeWin?.sessionId && isValidImSessionId(activeWin.sessionId) ? activeWin.sessionId : undefined;
-    if (sessionId) {
-      const existing = liveHandles.get(sessionId);
-      if (existing?.agent) {
-        activeWin.lastActiveAt = new Date().toISOString();
-        activeWin.messageCount = (activeWin.messageCount || 0) + 1;
-        saveSessions();
-        return existing;
-      }
-    }
-
     const agents = getService('agents');
     if (!agents || typeof agents.create !== 'function') {
       throw new Error('当前 DSH 宿主未提供 agents 服务');
     }
+
+    // 优先向宿主实时查询 live agent，绝不复用已被宿主回收的陈旧句柄
+    if (sessionId) {
+      const liveAgent = typeof agents.get === 'function' ? agents.get(sessionId) : null;
+      if (liveAgent) {
+        const handle = { sessionId, agent: liveAgent, dispose: async () => {} };
+        liveHandles.set(sessionId, handle);
+        activeWin.lastActiveAt = new Date().toISOString();
+        activeWin.messageCount = (activeWin.messageCount || 0) + 1;
+        saveSessions();
+        return handle;
+      }
+      // 若宿主已回收旧 agent，清掉本地陈旧缓存，下面走 resume/create
+      if (typeof agents.get === 'function') {
+        liveHandles.delete(sessionId);
+      } else {
+        const existing = liveHandles.get(sessionId);
+        if (existing?.agent) {
+          activeWin.lastActiveAt = new Date().toISOString();
+          activeWin.messageCount = (activeWin.messageCount || 0) + 1;
+          saveSessions();
+          return existing;
+        }
+      }
+    }
+
     const defaultModel = getService('agentDefaultModel')?.currentSelection?.() || {};
     const presets = getService('agentPresets');
     let handle = null;
@@ -539,12 +555,6 @@ export function createGatewayBridge({
       }
     };
 
-    if (sessionId && typeof agents.get === 'function') {
-      const liveAgent = agents.get(sessionId);
-      if (liveAgent) {
-        handle = { sessionId, agent: liveAgent, dispose: async () => {} };
-      }
-    }
     if (!handle && sessionId && typeof agents.resume === 'function') {
       try {
         const resumed = await agents.resume({
@@ -761,9 +771,23 @@ export function createGatewayBridge({
     },
   });
 
-  // 监听宿主 session/event：所有已绑定的未归档 IM 会话（无论由微信触发、桌面端发送、还是心跳/定时任务主动唤醒）均自动把助手回复送回对应 IM 渠道
+  // 监听宿主 session/event（global: true 捕获子作用域会话事件）
+  const presentedFilesByTurn = new Map(); // sessionId -> Set<string>
   let disposeSessionListener = null;
+  let disposeDisposedListener = null;
   if (typeof ctx?.on === 'function') {
+    disposeDisposedListener = ctx.on(
+      'session/disposed',
+      (session) => {
+        const sid = String(session?.id ?? session?.header?.id ?? '');
+        if (!sid) return;
+        liveHandles.delete(sid);
+        turnBuffers.delete(sid);
+        presentedFilesByTurn.delete(sid);
+        interactions.cancelSession(sid);
+      },
+      { global: true },
+    );
     disposeSessionListener = ctx.on('session/event', (session, event) => {
       const sid = session?.id ?? session?.header?.id ?? session?.sessionId;
       if (!sid) return;
@@ -784,7 +808,28 @@ export function createGatewayBridge({
         }
         return;
       }
+      if (type === 'deliverables/presented' && Array.isArray(event?.data?.files)) {
+        const ch = channelFor(targetChatId);
+        if (typeof ch.sendMediaFile === 'function') {
+          const sentSet = presentedFilesByTurn.get(sid) || new Set();
+          presentedFilesByTurn.set(sid, sentSet);
+          const baseCwd = session?.header?.cwd || binding?.cwd || cwd || process.cwd();
+          for (const f of event.data.files) {
+            const rawPath = typeof f === 'string' ? f : f?.path;
+            if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+            const resolved = path.isAbsolute(rawPath.trim()) ? rawPath.trim() : path.resolve(baseCwd, rawPath.trim());
+            if (sentSet.has(resolved) || !fs.existsSync(resolved)) continue;
+            sentSet.add(resolved);
+            void ch.sendMediaFile(targetChatId, resolved).catch((err) => {
+              console.warn(`[dsh-muninn:gateway] 交付文件发送失败 (${resolved}): ${err?.message ?? err}`);
+              log(`[gateway:bridge] 交付文件发送失败 (${resolved}): ${err?.message ?? err}`);
+            });
+          }
+        }
+        return;
+      }
       if (type === 'turn/start') {
+        presentedFilesByTurn.delete(sid);
         turnBuffers.set(sid, { finalText: '', deltaChunks: [], silent: false, hasAssistantMsg: false });
         return;
       }
@@ -847,114 +892,188 @@ export function createGatewayBridge({
           log(`[gateway:bridge] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
         });
       }
-    });
+    }, { global: true });
   }
 
-  // 监听宿主 approval/request：按 chatId 串行转发至微信/Telegram，发送与中止竞速，仅操作原请求 token
-  let disposeApprovalListener = null;
-  if (typeof ctx?.on === 'function') {
-    disposeApprovalListener = ctx.on('approval/request', async (req, next) => {
-      const currentContract = req?.agent !== undefined;
-      const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
-      const sessionId = rawSid ? String(rawSid) : '';
-      const binding = bindingForSession(sessionId);
-      if (!sessionId || !binding) {
-        return typeof next === 'function' ? next() : undefined;
-      }
-      const refused = currentContract ? 'rejected' : { behavior: 'reject' };
-      const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' };
-      if (req?.signal?.aborted) return cancelled;
+  async function handleApprovalRequest(req, next) {
+    const currentContract = req?.agent !== undefined;
+    const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
+    const sessionId = rawSid ? String(rawSid) : '';
+    const binding = bindingForSession(sessionId);
+    if (!sessionId || !binding) {
+      return typeof next === 'function' ? next() : undefined;
+    }
+    const refused = currentContract ? 'rejected' : { behavior: 'reject' };
+    const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' };
+    if (req?.signal?.aborted) return cancelled;
 
-      return interactions.runSerialized(
-        binding.chatId,
-        async () => {
-          if (req?.signal?.aborted) return cancelled;
-          const ch = channelFor(binding.chatId);
-          const handle = interactions.createApprovalHandle(sessionId, { chatId: binding.chatId, signal: req?.signal });
-          if (!handle) return refused;
+    return interactions.runSerialized(
+      binding.chatId,
+      async () => {
+        if (req?.signal?.aborted) return cancelled;
+        const ch = channelFor(binding.chatId);
+        const handle = interactions.createApprovalHandle(sessionId, { chatId: binding.chatId, signal: req?.signal });
+        if (!handle) return refused;
 
-          const callId = req?.callId ? String(req.callId) : '';
-          const prompt = formatApprovalPrompt(req, {
-            toolArgs: callId && recentToolCalls.has(callId) ? recentToolCalls.get(callId) : undefined,
-          });
-          const sendRes = await raceWithAbort(ch.sendText(binding.chatId, prompt), { signal: req?.signal, timeoutMs: 20_000 });
-          if (sendRes.status === 'aborted' || req?.signal?.aborted) {
-            handle.cancel('cancelled');
-            return cancelled;
-          }
-          if (sendRes.status !== 'sent') {
-            handle.cancel('cancelled');
-            log(`[gateway:bridge] 审批请求发送失败 (${binding.chatId}): ${sendRes.error?.message ?? sendRes.status}`);
-            return refused;
-          }
-          handle.activate();
-          const verdict = await handle.promise;
-          if (verdict === 'allow') return currentContract ? 'allowed-once' : { behavior: 'allow' };
-          if (verdict === 'reject') return currentContract ? 'rejected' : { behavior: 'reject' };
-          if (verdict === 'timeout') {
-            await ch.sendText(binding.chatId, '审批已超时自动取消，本次未执行。').catch(() => undefined);
-          }
+        const callId = req?.callId ? String(req.callId) : '';
+        const prompt = formatApprovalPrompt(req, {
+          toolArgs: callId && recentToolCalls.has(callId) ? recentToolCalls.get(callId) : undefined,
+        });
+        const sendRes = await raceWithAbort(ch.sendText(binding.chatId, prompt), { signal: req?.signal, timeoutMs: 20_000 });
+        if (sendRes.status === 'aborted' || req?.signal?.aborted) {
+          handle.cancel('cancelled');
           return cancelled;
-        },
-        { signal: req?.signal, onAborted: () => cancelled },
-      );
-    });
+        }
+        if (sendRes.status !== 'sent') {
+          handle.cancel('cancelled');
+          log(`[gateway:bridge] 审批请求发送失败 (${binding.chatId}): ${sendRes.error?.message ?? sendRes.status}`);
+          return refused;
+        }
+        handle.activate();
+        const verdict = await handle.promise;
+        if (verdict === 'allow') return currentContract ? 'allowed-once' : { behavior: 'allow' };
+        if (verdict === 'reject') return currentContract ? 'rejected' : { behavior: 'reject' };
+        if (verdict === 'timeout') {
+          await ch.sendText(binding.chatId, '审批已超时自动取消，本次未执行。').catch(() => undefined);
+        }
+        return cancelled;
+      },
+      { signal: req?.signal, onAborted: () => cancelled },
+    );
   }
 
-  // 监听宿主 user-questions/request：按 chatId 串行转发至微信/Telegram，发送与中止竞速，仅操作原请求 token
+  async function handleUserQuestionsRequest(req, next) {
+    const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
+    const sessionId = rawSid ? String(rawSid) : '';
+    const binding = bindingForSession(sessionId);
+    if (!sessionId || !binding) {
+      return typeof next === 'function' ? next() : undefined;
+    }
+    const list = Array.isArray(req?.questions) ? req.questions : [];
+    if (list.length === 0 || list.some((q) => !validUserQuestion(q))) {
+      throw new Error('无法在当前 IM 聊天展示这个问题');
+    }
+    if (req?.signal?.aborted) {
+      throw req.signal.reason ?? new Error('Aborted');
+    }
+
+    return interactions.runSerialized(
+      binding.chatId,
+      async () => {
+        if (req?.signal?.aborted) throw req.signal.reason ?? new Error('Aborted');
+        const ch = channelFor(binding.chatId);
+        const handle = interactions.createQuestionHandle(sessionId, list, { chatId: binding.chatId, signal: req?.signal });
+        if (!handle) throw new Error('当前聊天已有未完成的问题');
+        void handle.promise.catch(() => undefined);
+
+        const sendRes = await raceWithAbort(ch.sendText(binding.chatId, formatUserQuestion(list[0], 0, list.length)), {
+          signal: req?.signal,
+          timeoutMs: 20_000,
+        });
+        if (sendRes.status === 'aborted' || req?.signal?.aborted) {
+          handle.cancel(req?.signal?.reason ?? new Error('Aborted'));
+          throw req?.signal?.reason ?? new Error('Aborted');
+        }
+        if (sendRes.status !== 'sent') {
+          const err = sendRes.error instanceof Error ? sendRes.error : new Error('交互问题未能发送到 IM 聊天');
+          handle.cancel(err);
+          throw err;
+        }
+        handle.activate();
+        return await handle.promise;
+      },
+      { signal: req?.signal },
+    );
+  }
+
+  // 监听宿主 approval/request 与 user-questions/request：必须带 { global: true, prepend: true } 抢在桌面端 UI 之前拦截 IM 会话
+  let disposeApprovalListener = null;
   let disposeQuestionsListener = null;
-  if (typeof ctx?.on === 'function') {
-    disposeQuestionsListener = ctx.on('user-questions/request', async (req, next) => {
-      const rawSid = req?.agent?.session?.id ?? req?.agent?.id ?? req?.session?.id;
-      const sessionId = rawSid ? String(rawSid) : '';
-      const binding = bindingForSession(sessionId);
-      if (!sessionId || !binding) {
-        return typeof next === 'function' ? next() : undefined;
-      }
-      const list = Array.isArray(req?.questions) ? req.questions : [];
-      if (list.length === 0 || list.some((q) => !validUserQuestion(q))) {
-        throw new Error('无法在当前 IM 聊天展示这个问题');
-      }
-      if (req?.signal?.aborted) {
-        throw req.signal.reason ?? new Error('Aborted');
-      }
+  let disposeServiceListener = null;
+  let legacyQuestionTimer = null;
+  let disposed = false;
+  const legacyRestoreFns = [];
+  const wrappedQuestionServices = new WeakSet();
+  const QUESTION_WRAPPER_TAG = Symbol('dsh-muninn.user-question-wrapper');
 
-      return interactions.runSerialized(
-        binding.chatId,
-        async () => {
-          if (req?.signal?.aborted) throw req.signal.reason ?? new Error('Aborted');
-          const ch = channelFor(binding.chatId);
-          const handle = interactions.createQuestionHandle(sessionId, list, { chatId: binding.chatId, signal: req?.signal });
-          if (!handle) throw new Error('当前聊天已有未完成的问题');
-          void handle.promise.catch(() => undefined);
-
-          const sendRes = await raceWithAbort(ch.sendText(binding.chatId, formatUserQuestion(list[0], 0, list.length)), {
-            signal: req?.signal,
-            timeoutMs: 20_000,
-          });
-          if (sendRes.status === 'aborted' || req?.signal?.aborted) {
-            handle.cancel(req?.signal?.reason ?? new Error('Aborted'));
-            throw req?.signal?.reason ?? new Error('Aborted');
-          }
-          if (sendRes.status !== 'sent') {
-            const err = sendRes.error instanceof Error ? sendRes.error : new Error('交互问题未能发送到 IM 聊天');
-            handle.cancel(err);
-            throw err;
-          }
-          handle.activate();
-          return await handle.promise;
-        },
-        { signal: req?.signal },
-      );
+  function wrapUserQuestionsService(candidate) {
+    if (disposed) return false;
+    let svc = candidate;
+    if (svc === undefined) {
+      try {
+        svc = typeof ctx?.get === 'function' ? ctx.get('userQuestions', false) : ctx?.userQuestions;
+      } catch {
+        return false;
+      }
+    }
+    if (!svc || typeof svc !== 'object' || typeof svc.ask !== 'function') return false;
+    const desc = Reflect.getOwnPropertyDescriptor(svc, 'ask');
+    if (wrappedQuestionServices.has(svc) || desc?.value?.[QUESTION_WRAPPER_TAG]) return true;
+    const origAsk = svc.ask;
+    const wrappedAsk = (request) => handleUserQuestionsRequest(request, () => origAsk.call(svc, request));
+    Object.defineProperty(wrappedAsk, QUESTION_WRAPPER_TAG, { value: true });
+    try {
+      svc.ask = wrappedAsk;
+    } catch {
+      return false;
+    }
+    wrappedQuestionServices.add(svc);
+    legacyRestoreFns.push(() => {
+      if (Reflect.getOwnPropertyDescriptor(svc, 'ask')?.value !== wrappedAsk) return;
+      if (desc) Reflect.defineProperty(svc, 'ask', desc);
+      else Reflect.deleteProperty(svc, 'ask');
     });
+    return true;
+  }
+
+  if (typeof ctx?.on === 'function') {
+    disposeApprovalListener = ctx.on('approval/request', (req, next) => handleApprovalRequest(req, next), {
+      global: true,
+      prepend: true,
+    });
+    disposeQuestionsListener = ctx.on('user-questions/request', (req, next) => handleUserQuestionsRequest(req, next), {
+      global: true,
+      prepend: true,
+    });
+    disposeServiceListener = ctx.on(
+      'internal/service',
+      (name, svc) => {
+        if (name === 'userQuestions' && wrapUserQuestionsService(svc) && legacyQuestionTimer) {
+          clearTimeout(legacyQuestionTimer);
+          legacyQuestionTimer = null;
+        }
+      },
+      { global: true },
+    );
+  }
+  if (!wrapUserQuestionsService()) {
+    let attempt = 0;
+    const tryWrap = () => {
+      if (disposed || attempt >= 10) return;
+      legacyQuestionTimer = setTimeout(() => {
+        legacyQuestionTimer = null;
+        if (wrapUserQuestionsService()) return;
+        attempt += 1;
+        tryWrap();
+      }, Math.min(50 * 2 ** attempt, 2000));
+      legacyQuestionTimer.unref?.();
+    };
+    tryWrap();
   }
 
   /**
-   * 主动向已连接的微信 / Telegram 账号发送消息或汇报（供 im_send 工具及心跳/定时任务调用）。
+   * 主动向已连接的微信 / Telegram 账号发送消息、图片或文件（供 im_send 工具及心跳/定时任务调用）。
    */
-  async function sendProactive({ text, platform = 'weixin', chatId = '', urgent = false } = {}) {
+  async function sendProactive({ text = '', filePath = '', filePaths = [], platform = 'weixin', chatId = '', urgent = false } = {}) {
     const clean = String(text ?? '').trim();
-    if (!clean) return { ok: false, error: '消息内容不能为空' };
+    const files = [];
+    if (typeof filePath === 'string' && filePath.trim()) files.push(filePath.trim());
+    if (Array.isArray(filePaths)) {
+      for (const f of filePaths) {
+        if (typeof f === 'string' && f.trim()) files.push(f.trim());
+      }
+    }
+    if (!clean && files.length === 0) return { ok: false, error: '消息内容与附件不能同时为空' };
 
     if (!urgent && config.quietHoursEnabled && isInQuietHours(config)) {
       return { ok: false, muted: true, error: `当前处于夜间免打扰时段（${config.quietStart}–${config.quietEnd}），已静默拦截` };
@@ -982,8 +1101,16 @@ export function createGatewayBridge({
       return { ok: false, error: `${plat} 尚未登录或未配置 Token，无法主动发送` };
     }
     try {
-      await deliverReply(targetChatId, clean);
-      return { ok: true, delivered: true, platform: plat, chatId: targetChatId, length: clean.length };
+      if (clean) await deliverReply(targetChatId, clean);
+      const sentFiles = [];
+      for (const fp of files) {
+        if (typeof ch.sendMediaFile !== 'function') {
+          throw new Error(`${plat} 通道暂不支持发送文件附件`);
+        }
+        await ch.sendMediaFile(targetChatId, fp);
+        sentFiles.push(path.basename(fp));
+      }
+      return { ok: true, delivered: true, platform: plat, chatId: targetChatId, length: clean.length, files: sentFiles };
     } catch (err) {
       const msg = err?.message ?? String(err);
       console.warn(`[dsh-muninn:gateway] 主动发送失败 (${targetChatId}): ${msg}`);
@@ -1107,13 +1234,32 @@ export function createGatewayBridge({
   }
 
   async function dispose() {
+    disposed = true;
+    if (legacyQuestionTimer) {
+      clearTimeout(legacyQuestionTimer);
+      legacyQuestionTimer = null;
+    }
+    for (const restore of legacyRestoreFns.splice(0)) {
+      try {
+        restore();
+      } catch {
+        /* ignore */
+      }
+    }
     debouncer.dispose();
     for (const track of activeReplies.values()) clearInterval(track.typingTimer);
     activeReplies.clear();
     turnBuffers.clear();
+    presentedFilesByTurn.clear();
     recentToolCalls.clear();
     interactions.dispose();
-    for (const fn of [disposeSessionListener, disposeApprovalListener, disposeQuestionsListener]) {
+    for (const fn of [
+      disposeSessionListener,
+      disposeDisposedListener,
+      disposeApprovalListener,
+      disposeQuestionsListener,
+      disposeServiceListener,
+    ]) {
       if (typeof fn === 'function') {
         try {
           fn();

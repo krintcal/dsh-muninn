@@ -39,11 +39,31 @@ try {
     exit 0
   }
 
+  $dshSrc = $null
   $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
-  if (-not $dshCmd) {
-    Write-DaemonLog "未在 PATH 中找到 dsh 命令，请先确认 dsh CLI 已安装。"
+  if ($dshCmd) {
+    $dshSrc = $dshCmd.Source
+  } else {
+    $candidates = @(
+      (Join-Path (Split-Path -Parent $DshHome) "DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd"),
+      "E:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
+      "D:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
+      "C:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
+      (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"),
+      "C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"
+    )
+    foreach ($c in $candidates) {
+      if ($c -and (Test-Path $c)) {
+        $dshSrc = $c
+        break
+      }
+    }
+  }
+  if (-not $dshSrc) {
+    Write-DaemonLog "未在 PATH 或 DeepSeekHarness 安装目录中找到 dsh 命令，请先确认 DSH 已安装。"
     exit 1
   }
+  Write-DaemonLog "已定位 dsh CLI：$dshSrc"
 
   $backoff = @(3, 10, 30)
   $attempt = 0
@@ -57,9 +77,9 @@ try {
     $errLog = Join-Path $logDir "dsh-web-$today.err.log"
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $dshSrc = $dshCmd.Source
     $dshExt = [System.IO.Path]::GetExtension($dshSrc).ToLowerInvariant()
-    $dshArgs = "web --profile $ProfileName --port $Port --no-open"
+    # dsh 0.2.x 中 `dsh web` 本身即选定 web profile，禁止重复传 --profile（且 desktop 仅允许 Electron 启动）
+    $dshArgs = "web --port $Port --no-open"
     if ($dshExt -eq ".ps1") {
       $psi.FileName = Join-Path $PSHOME "powershell.exe"
       $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$dshSrc`" $dshArgs"

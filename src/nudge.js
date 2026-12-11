@@ -301,7 +301,7 @@ export function createNudgeScheduler({ ctx, store, config = {} }) {
     }
   }
 
-  const off = typeof ctx?.on === 'function' ? ctx.on('session/event', onSessionEvent) : undefined;
+  const off = typeof ctx?.on === 'function' ? ctx.on('session/event', onSessionEvent, { global: true }) : undefined;
 
   return {
     interval,
