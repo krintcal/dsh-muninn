@@ -585,3 +585,95 @@ test('gateway media & legacy userQuestions: deliverables/presented 与 im_send �
 
   await bridge.dispose();
 });
+
+test('gateway bridge: 微信 ret=-2 额度耗尽自动暂存待补发队列 + mirrorDesktopReplies=false 防电脑端烧额度', async () => {
+  const dir = tmpDir('muninn-gw-quota-');
+  const sent = [];
+  const queued = [];
+  const listeners = [];
+  let rejectQuota = true;
+
+  const fakeCtx = {
+    on(event, fn) {
+      if (event === 'session/event') listeners.push(fn);
+      return () => {};
+    },
+    get() {
+      return undefined;
+    },
+  };
+
+  const bridge = createGatewayBridge({
+    ctx: fakeCtx,
+    stateDir: dir,
+    cwd: dir,
+    channelFactory: () => ({
+      start() {},
+      async stop() {},
+      async startQrLogin() {
+        return {};
+      },
+      async logout() {
+        return {};
+      },
+      async sendText(chatId, text) {
+        if (rejectQuota) {
+          const err = new Error('prepare failed');
+          err.ret = -2;
+          throw err;
+        }
+        sent.push({ kind: 'text', chatId, text });
+      },
+      async sendMediaFile(chatId, filePath) {
+        if (rejectQuota) {
+          const err = new Error('prepare failed');
+          err.ret = -2;
+          throw err;
+        }
+        sent.push({ kind: 'media', chatId, filePath });
+      },
+      async sendTyping() {},
+      enqueuePending(toUserId, item) {
+        queued.push({ toUserId, ...item });
+        return queued.length;
+      },
+      getStatus() {
+        return { status: 'connected', connected: true, hasToken: true, allowedUserId: 'wx-quota-u1', pendingOutboxCount: queued.length };
+      },
+    }),
+  });
+
+  bridge.saveConfig({ mirrorDesktopReplies: false, segmentReply: true });
+  const win = await bridge.createWindow({ chatId: 'wx-quota-u1', platform: 'weixin', title: '晚报窗口' });
+
+  // 1) mirrorDesktopReplies=false 时，电脑端回合不消耗微信额度
+  rejectQuota = false;
+  for (const fn of listeners) {
+    fn({ id: win.sessionId }, { type: 'turn/start', data: { turn: 1 } });
+    fn({ id: win.sessionId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '电脑端回复' }] } } });
+    fn({ id: win.sessionId }, { type: 'turn/end', data: { turn: 1 } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, 0, 'desktop turn should not mirror to WeChat when mirrorDesktopReplies=false');
+
+  // 2) 主动发送遇到 ret=-2 时自动入待补发队列，不报断连
+  rejectQuota = true;
+  const imgPath = path.join(dir, 'news_p1.jpg');
+  fs.writeFileSync(imgPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const res = await bridge.sendProactive({
+    platform: 'weixin',
+    chatId: 'wx-quota-u1',
+    text: '今晚晚报第一段\n\n今晚晚报第二段',
+    filePaths: [imgPath],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.delivered, false);
+  assert.equal(res.queued, true);
+  assert.equal(res.pendingCount, 2);
+  assert.match(res.message, /无需重新扫码/);
+  assert.equal(queued.length, 2);
+  assert.equal(queued[0].kind, 'text');
+  assert.equal(queued[1].kind, 'media');
+
+  await bridge.dispose();
+});

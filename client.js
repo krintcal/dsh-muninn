@@ -8081,7 +8081,23 @@ window.__ModuleLoader__.load({
 												onChange: (mode) => updateField("sendMode", mode),
 											}),
 										),
-										renderSwitch("segmentReply", "分段消息回复", "按段落将长回复拆成 1–3 条消息依次发出，便于移动端阅读"),
+										renderSwitch("segmentReply", "分段消息回复", "按段落将长回复拆成 1–3 条消息依次发出，便于移动端阅读（主动推送不拆段以省额度）"),
+										renderSwitch("mirrorDesktopReplies", "桌面端对话同步推微信", "关闭后，你在电脑端发的对话不再消耗微信回复额度（手机微信消息、定时晚报与主动汇报仍正常推送）"),
+										wx && wx.pendingOutboxCount > 0
+											? h(
+													"div",
+													{
+														style: {
+															fontSize: T.font.xs,
+															color: T.palette.accent,
+															padding: `${T.space[2]} ${T.space[3]}`,
+															borderRadius: T.radius.sm,
+															background: T.palette.accentSoft,
+														},
+													},
+													`待补发队列：${wx.pendingOutboxCount} 条消息/附件等待送达（手机微信发任意消息刷新会话窗口后将自动补发）`,
+												)
+											: null,
 										renderSwitch("quietHoursEnabled", "夜间免打扰时段", "在设定时段内静默，减少夜间打扰"),
 										form.quietHoursEnabled
 											? h(

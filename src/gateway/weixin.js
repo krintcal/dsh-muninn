@@ -110,9 +110,14 @@ export function splitLongText(text, maxLen = MAX_TEXT_CHUNK) {
 export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log = () => {} } = {}) {
   const dir = stateDir;
   const statePath = path.join(dir, 'weixin-state.json');
+  const outboxPath = path.join(dir, 'weixin-outbox.json');
   const mediaDir = path.join(dir, 'media');
+  const OUTBOX_TTL_MS = 12 * 60 * 60 * 1000;
+  const OUTBOX_MAX = 12;
 
   let state = loadState();
+  let outbox = loadOutbox();
+  let flushingOutbox = false;
   let status = state.botToken ? 'disconnected' : 'unpaired'; // 'unpaired' | 'qr_waiting' | 'connected' | 'disconnected' | 'error'
   let statusMessage = state.botToken ? '已保存登录态（未启动）' : '尚未扫码登录';
   let qrUrl = '';
@@ -137,7 +142,11 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
         allowedUserId: typeof parsed.allowedUserId === 'string' ? parsed.allowedUserId : '',
         baseUrl: typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim() ? parsed.baseUrl.trim() : DEFAULT_BASE_URL,
         syncBuf: typeof parsed.syncBuf === 'string' ? parsed.syncBuf : '',
-        contextTokens: parsed.contextTokens && typeof parsed.contextTokens === 'object' ? parsed.contextTokens : {},
+        contextTokens: parsed.contextTokens && typeof parsed.contextTokens === 'object' ? { ...parsed.contextTokens } : {},
+        contextTokenUpdatedAt:
+          parsed.contextTokenUpdatedAt && typeof parsed.contextTokenUpdatedAt === 'object'
+            ? { ...parsed.contextTokenUpdatedAt }
+            : {},
       };
     } catch {
       return {
@@ -146,8 +155,87 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
         baseUrl: DEFAULT_BASE_URL,
         syncBuf: '',
         contextTokens: {},
+        contextTokenUpdatedAt: {},
       };
     }
+  }
+
+  function loadOutbox() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(outboxPath, 'utf8'));
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = Date.now() - OUTBOX_TTL_MS;
+      return parsed.filter((it) => it && typeof it === 'object' && Number(it.createdAt || 0) >= cutoff).slice(-OUTBOX_MAX);
+    } catch {
+      return [];
+    }
+  }
+
+  function flushOutboxFile() {
+    try {
+      const cutoff = Date.now() - OUTBOX_TTL_MS;
+      outbox = outbox.filter((it) => it && Number(it.createdAt || 0) >= cutoff).slice(-OUTBOX_MAX);
+      atomicWritePrivate(outboxPath, `${JSON.stringify(outbox, null, 2)}\n`);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function enqueuePending(toUserId, item) {
+    if (!toUserId || !item || typeof item !== 'object') return outbox.length;
+    const cutoff = Date.now() - OUTBOX_TTL_MS;
+    outbox = outbox.filter((it) => it && Number(it.createdAt || 0) >= cutoff);
+    const key =
+      item.kind === 'media'
+        ? `media:${toUserId}:${item.filePath || ''}`
+        : `text:${toUserId}:${String(item.text || '').slice(0, 120)}`;
+    if (!outbox.some((it) => it.dedupKey === key)) {
+      outbox.push({
+        dedupKey: key,
+        toUserId,
+        kind: item.kind === 'media' ? 'media' : 'text',
+        ...(item.kind === 'media' ? { filePath: item.filePath, caption: item.caption || '' } : { text: String(item.text || '') }),
+        createdAt: Date.now(),
+      });
+      if (outbox.length > OUTBOX_MAX) outbox = outbox.slice(-OUTBOX_MAX);
+      flushOutboxFile();
+    }
+    return outbox.filter((it) => it.toUserId === toUserId).length;
+  }
+
+  async function flushPending(toUserId) {
+    if (flushingOutbox || !toUserId) return { flushed: 0, remaining: outbox.length };
+    const cutoff = Date.now() - OUTBOX_TTL_MS;
+    outbox = outbox.filter((it) => it && Number(it.createdAt || 0) >= cutoff);
+    const targets = outbox.filter((it) => it.toUserId === toUserId);
+    if (targets.length === 0) return { flushed: 0, remaining: outbox.length };
+    flushingOutbox = true;
+    let flushed = 0;
+    try {
+      for (const entry of targets) {
+        try {
+          if (entry.kind === 'media') {
+            if (entry.filePath && fs.existsSync(entry.filePath)) {
+              await sendMediaFile(toUserId, entry.filePath, entry.caption || '');
+            }
+          } else if (entry.text) {
+            await sendText(toUserId, entry.text);
+          }
+          outbox = outbox.filter((it) => it !== entry);
+          flushed += 1;
+          flushOutboxFile();
+        } catch (err) {
+          log(`[gateway:weixin] 自动补发待发队列中断: ${err?.message ?? err}`);
+          if (err?.ret === -2) break;
+        }
+      }
+      if (flushed > 0) {
+        log(`[gateway:weixin] 收到新 context_token，已自动补发 ${flushed} 条待发消息/附件`);
+      }
+    } finally {
+      flushingOutbox = false;
+    }
+    return { flushed, remaining: outbox.filter((it) => it.toUserId === toUserId).length };
   }
 
   function flushState() {
@@ -432,7 +520,15 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
           try {
             const parsed = await parseInbound(raw);
             if (!parsed) continue;
-            if (parsed.contextToken) state.contextTokens[parsed.chatId] = parsed.contextToken;
+            if (parsed.contextToken) {
+              state.contextTokens[parsed.chatId] = parsed.contextToken;
+              if (!state.contextTokenUpdatedAt) state.contextTokenUpdatedAt = {};
+              state.contextTokenUpdatedAt[parsed.chatId] = Date.now();
+              flushState();
+              if (outbox.some((it) => it.toUserId === parsed.chatId)) {
+                void flushPending(parsed.chatId).catch(() => undefined);
+              }
+            }
             if (state.allowedUserId && parsed.userId !== state.allowedUserId) continue;
             if (!parsed.text && parsed.media.length === 0) continue;
             await onMessage?.(parsed);
@@ -580,6 +676,14 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
         }
       }
       sendFailCount += 1;
+      if (lastErr?.ret === -2) {
+        const friendly = new Error(
+          '微信回复额度已耗尽或 context_token 已过期（ret=-2，prepare failed；并非通道断开，无需重新扫码）。请在手机微信给机器人发任意一条消息刷新会话窗口。',
+        );
+        friendly.ret = -2;
+        friendly.code = 'WEIXIN_CONTEXT_QUOTA';
+        lastErr = friendly;
+      }
       lastSendError = `${new Date().toISOString()} ${lastErr?.message ?? String(lastErr)}`;
       throw lastErr;
     });
@@ -742,6 +846,11 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
       lastSendAt,
       lastSendError,
       sendFailCount,
+      pendingOutboxCount: outbox.filter((it) => it && Number(it.createdAt || 0) >= Date.now() - OUTBOX_TTL_MS).length,
+      contextTokenUpdatedAt:
+        state.allowedUserId && state.contextTokenUpdatedAt?.[state.allowedUserId]
+          ? new Date(state.contextTokenUpdatedAt[state.allowedUserId]).toISOString()
+          : '',
     };
   }
 
@@ -753,6 +862,8 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     sendText,
     sendMediaFile,
     sendTyping,
+    enqueuePending,
+    flushPending,
     getStatus,
   };
 }

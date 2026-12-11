@@ -45,6 +45,7 @@ export const DEFAULT_GATEWAY_CONFIG = {
   segmentReply: false,
   segmentDelayMinSecs: 1,
   segmentDelayMaxSecs: 2,
+  mirrorDesktopReplies: true,
   quietHoursEnabled: false,
   quietStart: '23:30',
   quietEnd: '08:00',
@@ -91,6 +92,7 @@ function sanitizeGatewayConfig(raw, base = DEFAULT_GATEWAY_CONFIG) {
   }
   if (raw.sendMode === 'queue' || raw.sendMode === 'steer') out.sendMode = raw.sendMode;
   if (typeof raw.segmentReply === 'boolean') out.segmentReply = raw.segmentReply;
+  if (typeof raw.mirrorDesktopReplies === 'boolean') out.mirrorDesktopReplies = raw.mirrorDesktopReplies;
   if (raw.segmentDelayMinSecs !== undefined) {
     const n = Number(raw.segmentDelayMinSecs);
     if (Number.isFinite(n)) out.segmentDelayMinSecs = Math.max(0, Math.min(10, Math.round(n)));
@@ -359,11 +361,11 @@ export function createGatewayBridge({
     return String(chatId || '').startsWith('tg:') ? telegramChannel : channel;
   }
 
-  async function deliverReply(chatId, text) {
+  async function deliverReply(chatId, text, { allowSegment = true } = {}) {
     const clean = String(text ?? '').trim();
     if (!clean) return;
     const ch = channelFor(chatId);
-    if (config.segmentReply) {
+    if (config.segmentReply && allowSegment) {
       const segs = splitNaturalSegments(clean, 3);
       for (let i = 0; i < segs.length; i += 1) {
         await ch.sendText(chatId, segs[i]);
@@ -875,6 +877,12 @@ export function createGatewayBridge({
         const reply = SILENT_REPLY_RE.test(rawReply) ? '' : rawReply.replace(TRAILING_SILENT_RE, '').trim();
         if (!reply) return;
 
+        // 桌面端对话防消耗微信额度：关闭 mirrorDesktopReplies 时，非 IM 入站触发的回合不自动镜像到微信
+        if (!wasInbound && config.mirrorDesktopReplies === false) {
+          log(`[gateway:bridge] 已关闭桌面端同步推微信，跳过镜像推送 (${sid})`);
+          return;
+        }
+
         // 免打扰时段门禁：主动推送（桌面端/心跳/定时任务）在免打扰期间静默；完全免打扰时全部静默
         if (config.quietHoursEnabled && isInQuietHours(config)) {
           if (config.quietMode === 'mute-all' || !wasInbound) {
@@ -887,7 +895,8 @@ export function createGatewayBridge({
           binding.lastActiveAt = new Date().toISOString();
           saveSessions();
         }
-        void deliverReply(targetChatId, reply).catch((err) => {
+        // 非入站推送（桌面端/心跳）在微信通道不拆段发送，减少 context_token 额度消耗
+        void deliverReply(targetChatId, reply, { allowSegment: wasInbound }).catch((err) => {
           console.warn(`[dsh-muninn:gateway] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
           log(`[gateway:bridge] 回复发送失败 (${targetChatId}): ${err?.message ?? err}`);
         });
@@ -1100,10 +1109,16 @@ export function createGatewayBridge({
     if (st.hasToken === false) {
       return { ok: false, error: `${plat} 尚未登录或未配置 Token，无法主动发送` };
     }
+    let textSent = !clean;
+    const sentFiles = [];
+    let fileIdx = 0;
     try {
-      if (clean) await deliverReply(targetChatId, clean);
-      const sentFiles = [];
-      for (const fp of files) {
+      if (clean) {
+        await deliverReply(targetChatId, clean, { allowSegment: false });
+        textSent = true;
+      }
+      for (; fileIdx < files.length; fileIdx += 1) {
+        const fp = files[fileIdx];
         if (typeof ch.sendMediaFile !== 'function') {
           throw new Error(`${plat} 通道暂不支持发送文件附件`);
         }
@@ -1113,6 +1128,30 @@ export function createGatewayBridge({
       return { ok: true, delivered: true, platform: plat, chatId: targetChatId, length: clean.length, files: sentFiles };
     } catch (err) {
       const msg = err?.message ?? String(err);
+      if (err?.ret === -2 && typeof ch.enqueuePending === 'function') {
+        let pendingCount = 0;
+        if (!textSent && clean) {
+          pendingCount = ch.enqueuePending(targetChatId, { kind: 'text', text: clean });
+        }
+        const queuedFiles = [];
+        for (let j = fileIdx; j < files.length; j += 1) {
+          pendingCount = ch.enqueuePending(targetChatId, { kind: 'media', filePath: files[j] });
+          queuedFiles.push(path.basename(files[j]));
+        }
+        log(`[gateway:bridge] 微信额度耗尽(ret=-2)，已暂存待补发队列 (${targetChatId}, 待发 ${pendingCount} 项)`);
+        return {
+          ok: true,
+          delivered: false,
+          queued: true,
+          pendingCount,
+          platform: plat,
+          chatId: targetChatId,
+          sentFiles,
+          queuedFiles,
+          message:
+            '微信回复额度已耗尽或 context_token 已过期（ret=-2，并非通道断开，无需重新扫码）。已自动暂存至待补发队列，手机微信给机器人发任意一条消息后将自动补发。',
+        };
+      }
       console.warn(`[dsh-muninn:gateway] 主动发送失败 (${targetChatId}): ${msg}`);
       log(`[gateway:bridge] 主动发送失败 (${targetChatId}): ${msg}`);
       return { ok: false, error: msg };
