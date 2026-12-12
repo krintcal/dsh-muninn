@@ -305,3 +305,16 @@ test('skillAction 在 library 缺省时仍报 skills are disabled', async () => 
   assert.equal(out.ok, false);
   assert.match(out.error, /disabled/);
 });
+
+/* ------------------------ 客户端用例区接线（静态断言） ------------------------ */
+
+test('client.js 的用例区把增删接到 skillAction 上', () => {
+  const client = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  for (const action of ['case_add', 'case_remove']) {
+    assert.ok(client.includes(`"${action}"`), `client.js 应发 ${action}`);
+  }
+  assert.ok(client.includes('Array.isArray(res.cases)'), '读技能时要把 cases 带进内容缓存');
+  assert.ok(client.includes('API.skills'), '用例操作走 /skills 路由，不新开路由');
+  assert.ok(client.includes('runSkillCase'), '需要统一的用例 action 包装');
+  assert.ok(/代理分[\s\S]{0,40}不代表真实效果/.test(client), '界面上必须标明代理分不是真实效果分');
+});

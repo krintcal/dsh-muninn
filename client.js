@@ -4444,6 +4444,8 @@ window.__ModuleLoader__.load({
 			const [groupTab, setGroupTab] = react.useState("all"); // 'all' | 'active' | 'pinned' | 'disabled' | 'risky'
 			const [sortBy, setSortBy] = react.useState("recent"); // 'recent' | 'uses' | 'name'
 			const [moreMenuFor, setMoreMenuFor] = react.useState("");
+			const [casePrompt, setCasePrompt] = react.useState("");
+			const [caseExpect, setCaseExpect] = react.useState("");
 
 			const loadSkills = react.useCallback(async () => {
 				setLoading(true);
@@ -4485,7 +4487,7 @@ window.__ModuleLoader__.load({
 						} else {
 							setContents((prev) => ({
 								...prev,
-								[name]: { text: String(res.text ?? ""), path: res.path || "", history: Array.isArray(res.history) ? res.history : [] },
+								[name]: { text: String(res.text ?? ""), path: res.path || "", history: Array.isArray(res.history) ? res.history : [], cases: Array.isArray(res.cases) ? res.cases : [], score: typeof res.score === "number" ? res.score : undefined },
 							}));
 						}
 					} catch (err) {
@@ -4599,6 +4601,34 @@ window.__ModuleLoader__.load({
 					}
 				},
 				[loadSkills],
+			);
+
+			const runSkillCase = react.useCallback(
+				async (name, body, okText) => {
+					setBusyName(name);
+					setError("");
+					setNotice("");
+					try {
+						const payload = { action: body.action, name };
+						if (body.id) payload.id = body.id;
+						if (body.case) payload.case = body.case;
+						const res = await fetchJson(API.skills, payload);
+						if (!res || res.ok === false) {
+							setError((res && res.error) || "用例操作失败");
+							return;
+						}
+						setContents((prev) => ({
+							...prev,
+							[name]: { ...(prev[name] || {}), cases: Array.isArray(res.cases) ? res.cases : [] },
+						}));
+						setNotice(okText);
+					} catch (err) {
+						setError((err && err.message) || String(err));
+					} finally {
+						setBusyName("");
+					}
+				},
+				[],
 			);
 
 			const runDelete = react.useCallback(
@@ -5218,6 +5248,95 @@ window.__ModuleLoader__.load({
 																						`历史 (${contentEntry.history.length})`,
 																					)
 																				: null,
+																			h(
+																				"div",
+																				{
+																					style: {
+																						padding: T.space[4],
+																						borderRadius: T.radius.md,
+																						border: `1px solid ${T.border.subtle}`,
+																						background: T.color.bgBase,
+																						display: "flex",
+																						flexDirection: "column",
+																						gap: T.space[2],
+																					},
+																				},
+																				h(
+																					"div",
+																					{ style: { ...row, justifyContent: "space-between", gap: T.space[3] } },
+																					h("span", { style: muted }, `用例 ${(contentEntry.cases || []).length} 条`),
+																					h(
+																						"span",
+																						{ style: muted },
+																						contentEntry.score === undefined ? "代理分 —" : `代理分 ${contentEntry.score}/100（只量文本，不代表真实效果）`,
+																					),
+																				),
+																				(contentEntry.cases || []).map((item) =>
+																					h(
+																						"div",
+																						{ key: item.id, style: { ...row, justifyContent: "space-between", gap: T.space[3] } },
+																						h(
+																							"span",
+																							{ style: { ...muted, flex: "1 1 auto" } },
+																							`${item.prompt}${Array.isArray(item.expect) && item.expect.length ? ` · 关键词 ${item.expect.join(" / ")}` : ""}`,
+																						),
+																						h(
+																							"button",
+																							withFocus({
+																								type: "button",
+																								className: "dmn-ghost",
+																								style: ghostBtn,
+																								disabled: isBusy,
+																								onClick: () => void runSkillCase(skill.name, { action: "case_remove", id: item.id }, "已删除用例"),
+																							}),
+																							"删",
+																						),
+																					),
+																				),
+																				h(
+																					"div",
+																					{ style: { ...row, gap: T.space[2] } },
+																					h(
+																						"input",
+																						withFocus({
+																							value: casePrompt,
+																							"aria-label": `给 ${skill.name} 加一条用例`,
+																							placeholder: "这条技能该应付的请求…",
+																							onChange: (e) => setCasePrompt(e.target.value),
+																							style: { ...textarea, minHeight: 0, height: "28px", flex: "1 1 auto" },
+																						}),
+																					),
+																					h(
+																						"input",
+																						withFocus({
+																							value: caseExpect,
+																							"aria-label": `给 ${skill.name} 的用例填关键词`,
+																							placeholder: "关键词，逗号分隔",
+																							onChange: (e) => setCaseExpect(e.target.value),
+																							style: { ...textarea, minHeight: 0, height: "28px", width: "180px" },
+																						}),
+																					),
+																					h(
+																						"button",
+																						withFocus({
+																							type: "button",
+																							className: "dmn-ghost",
+																							style: ghostBtn,
+																							disabled: isBusy || !casePrompt.trim(),
+																							onClick: () => {
+																								const prompt = casePrompt.trim();
+																								if (!prompt) return;
+																								const expect = caseExpect.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+																								void runSkillCase(skill.name, { action: "case_add", case: { prompt, expect } }, "已添加用例").then(() => {
+																									setCasePrompt("");
+																									setCaseExpect("");
+																								});
+																							},
+																						}),
+																						"追加",
+																					),
+																				),
+																			),
 																			editingName === skill.name
 																				? h(
 																						"div",
