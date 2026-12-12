@@ -733,6 +733,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             return { ok: true, name, needsConfirm: true, estimate: plan, proxyOnly: false };
           }
           if (!plan.allowed) return { ok: false, error: plan.reason, estimate: plan };
+          // 总开关：默认关。没开就不许真跑，哪怕带了 confirm。
+          if (settings?.get?.().backtestEnabled !== true) {
+            return { ok: false, error: '真回测开关还没打开（设置里的 backtestEnabled）', estimate: plan };
+          }
           const current = library.read(name);
           if (!current) return { ok: false, error: `skill ${name} not found` };
           const draft = typeof input.text === 'string' ? input.text : '';

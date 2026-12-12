@@ -230,16 +230,17 @@ test('adoptionVerdict：真回测未退步才放行', () => {
 
 /* ---------------------------- API 串起来（B1+B2） ---------------------------- */
 
-async function apiWith(root, text = GOOD_SKILL) {
+async function apiWith(root, text = GOOD_SKILL, { backtestEnabled = true } = {}) {
   const { createWebApi } = await import('../src/web.js');
   const cases = createSkillCases({ root });
+  const settings = { get: () => ({ backtestEnabled }) };
   const library = {
     read: (name) => (fs.existsSync(path.join(root, name, 'SKILL.md'))
       ? { name, text: fs.readFileSync(path.join(root, name, 'SKILL.md'), 'utf8'), path: path.join(root, name, 'SKILL.md') }
       : null),
     listHistory: () => [],
   };
-  return { api: createWebApi({ library, skillCases: cases }), cases };
+  return { api: createWebApi({ library, skillCases: cases, settings }), cases };
 }
 
 test('skillAction read 顺手带回 cases 与代理分', async () => {
@@ -451,7 +452,7 @@ test('backtest 配上通道才真跑，并把 estimate 与结果一起回', asyn
     seen.push(input);
     return { ok: true, calls: 2, current: { score: 0 }, draft: { score: 100 }, delta: 100, realBacktest: true };
   };
-  const api2 = createWebApi({ library, skillCases: cases, backtester });
+  const api2 = createWebApi({ library, skillCases: cases, backtester, settings: { get: () => ({ backtestEnabled: true }) } });
 
   const out = await api2.skillAction({ action: 'backtest', name: 'demo', text: GOOD_SKILL, confirm: true });
   assert.equal(out.ok, true);
@@ -469,4 +470,27 @@ test('backtest 缺少草案时拒跑', async () => {
   const out = await api.skillAction({ action: 'backtest', name: 'demo', text: '   ', confirm: true });
   assert.equal(out.ok, false);
   assert.match(out.error, /草案是空的/);
+});
+
+test('backtest 总开关默认关：带了 confirm 也不许真跑', async () => {
+  const root = tempRoot();
+  makeSkill(root, 'demo', GOOD_SKILL);
+  let calls = 0;
+  const { createWebApi } = await import('../src/web.js');
+  const cases = createSkillCases({ root });
+  cases.add('demo', { prompt: 'p1', expect: ['opencode'] });
+  const library = {
+    read: (n) => ({ name: n, text: fs.readFileSync(path.join(root, n, 'SKILL.md'), 'utf8'), path: '' }),
+    listHistory: () => [],
+  };
+  const api = createWebApi({
+    library,
+    skillCases: cases,
+    settings: { get: () => ({ backtestEnabled: false }) },
+    backtester: async () => { calls += 1; return { ok: true }; },
+  });
+  const out = await api.skillAction({ action: 'backtest', name: 'demo', text: GOOD_SKILL, confirm: true });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /开关还没打开/);
+  assert.equal(calls, 0, '开关关着就一次都不许调');
 });

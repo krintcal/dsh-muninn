@@ -1,96 +1,149 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EFFORTS, collectStreamText, createBacktestModel, describeBacktestModel, normalizeModels, normalizeProviders } from '../src/backtest-llm.js';
+import {
+  collectStreamText,
+  createBacktestModel,
+  describeBacktestModel,
+  normalizeEfforts,
+  normalizeModels,
+  normalizeProviders,
+  streamFailure,
+} from '../src/backtest-llm.js';
 
-const fakeLlm = ({ models = [{ id: 'deepseek-flash', name: 'Flash' }], reply = 'ok' } = {}) => ({
-  seen: [],
-  listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }, 'qwen-token-plan-cn'],
-  listModels: async (provider) => models.map((m) => ({ ...m, provider })),
-  stream(options) {
-    this.seen.push(options);
-    return (async function* () {
-      yield { type: 'delta', text: '答' };
-      yield { type: 'delta', text: reply };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    })();
-  },
-});
+/**
+ * 这些形状按 rc.5 宿主源码核对：
+ * - listProviders → [{id,name}]；listModels → 无 efforts
+ * - 档位在 resolveModelInfo().reasoning.efforts
+ * - 正文 chunk 是 text-delta；reasoning-delta 不算答案
+ * - 失败/取消是 finish chunk，不抛异常
+ */
+const fakeLlm = ({ chunks, models = [{ id: 'deepseek-chat', name: 'Chat', provider: 'deepseek' }], efforts } = {}) => {
+  const seen = [];
+  return {
+    seen,
+    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }, { id: 'qwen-token-plan-cn', name: 'Qwen' }],
+    listModels: async () => models,
+    resolveModelInfo: async () => ({
+      reasoning: efforts ?? { efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] },
+    }),
+    stream(options) {
+      seen.push(options);
+      const list = chunks ?? [{ type: 'text-delta', index: 0, text: '答' }, { type: 'finish', reason: { kind: 'stop' } }];
+      return (async function* () { yield* list; })();
+    },
+  };
+};
 
-test('normalizeProviders：字符串与对象都认，去重不做多余假设', () => {
-  assert.deepEqual(normalizeProviders([{ id: 'a', name: 'A' }, 'b', { nope: 1 }]), [
-    { id: 'a', label: 'A' },
-    { id: 'b', label: 'b' },
-  ]);
+test('normalizeProviders：只认 id/name，脏项丢掉', () => {
+  assert.deepEqual(normalizeProviders([{ id: 'a', name: 'A' }, { nope: 1 }, null]), [{ id: 'a', label: 'A' }]);
   assert.deepEqual(normalizeProviders(null), []);
 });
 
-test('normalizeModels：没写强度档位就回落到全档', () => {
-  const [m] = normalizeModels([{ id: 'm1', provider: 'p' }]);
-  assert.deepEqual(m.efforts, EFFORTS);
-  const [custom] = normalizeModels([{ id: 'm2', provider: 'p', reasoningEfforts: ['low', 'high'] }]);
-  assert.deepEqual(custom.efforts, ['low', 'high']);
+test('normalizeModels：不再假造 efforts（listModels 里没有这个字段）', () => {
+  const [m] = normalizeModels([{ id: 'm1', name: 'M', provider: 'p' }]);
+  assert.equal(m.id, 'm1');
+  assert.equal('efforts' in m, false, '档位必须来自 resolveModelInfo，不能在这里编');
 });
 
-test('collectStreamText：认 text 也认 delta.text，无关 chunk 跳过', () => {
-  assert.equal(collectStreamText([{ type: 'delta', text: 'a' }, { type: 'finish' }, { delta: { text: 'b' } }]), 'ab');
-  assert.equal(collectStreamText(null), '');
+test('normalizeEfforts：从 reasoning.efforts 取，空则回落 off', () => {
+  assert.deepEqual(normalizeEfforts({ efforts: [{ id: 'off', name: 'Off' }, { id: 'max', name: 'Max' }] }), [
+    { id: 'off', label: 'Off' },
+    { id: 'max', label: 'Max' },
+  ]);
+  assert.deepEqual(normalizeEfforts(undefined), [{ id: 'off', label: 'off' }]);
+  assert.deepEqual(normalizeEfforts({ efforts: [] }), [{ id: 'off', label: 'off' }]);
 });
 
-test('createBacktestModel：没有 llm 服务就明说不可用，callModel 为 null', () => {
+test('collectStreamText：只收 text-delta，思考过程不算答案', () => {
+  const text = collectStreamText([
+    { type: 'reasoning-delta', index: 0, text: '我在想 opencode --dir' },
+    { type: 'text-delta', index: 1, text: '答案' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]);
+  assert.equal(text, '答案', 'reasoning 混进来会让关键词判分虚高');
+});
+
+test('collectStreamText：不认旧的 delta / delta.text 形状（那是我先前猜错的）', () => {
+  assert.equal(collectStreamText([{ type: 'delta', text: 'x' }, { delta: { text: 'y' } }]), '');
+});
+
+test('streamFailure：error / aborted 都要认出来', () => {
+  assert.equal(streamFailure([{ type: 'finish', reason: { kind: 'stop' } }]), null);
+  const err = streamFailure([{ type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXCEEDED', message: '额度用尽' } } }]);
+  assert.equal(err.kind, 'error');
+  assert.match(err.message, /额度用尽/);
+  assert.equal(streamFailure([{ type: 'finish', reason: { kind: 'aborted' } }]).kind, 'aborted');
+});
+
+test('createBacktestModel：没有 llm 服务就明说不可用', () => {
   const m = createBacktestModel(null);
   assert.equal(m.available, false);
   assert.equal(m.callModel, null);
-  assert.match(m.reason, /llm/);
 });
 
-test('createBacktestModel：能列 provider / 模型', async () => {
-  const m = createBacktestModel(fakeLlm(), { provider: 'deepseek', model: 'deepseek-flash' });
-  assert.equal(m.available, true);
-  assert.deepEqual(m.listProviders().map((p) => p.id), ['deepseek', 'qwen-token-plan-cn']);
-  const models = await m.listModelsAsync('qwen-token-plan-cn');
-  assert.equal(models[0].id, 'deepseek-flash');
-});
-
-test('createBacktestModel：调用时把 provider/model/强度与消息带给宿主', async () => {
+test('createBacktestModel：请求带 provider/model/messages，消息有 id 与 source', async () => {
   const llm = fakeLlm();
-  const m = createBacktestModel(llm, { provider: 'deepseek', model: 'deepseek-flash', effort: 'high' });
-  const text = await m.callModel({ system: '你是技能', user: '怎么派活' });
-  assert.equal(text, '答ok');
+  const m = createBacktestModel(llm, { provider: 'deepseek', model: 'deepseek-chat', effort: 'high' });
+  assert.equal(await m.callModel({ system: '你是技能', user: '怎么派活' }), '答');
   const req = llm.seen[0];
   assert.equal(req.provider, 'deepseek');
-  assert.equal(req.model, 'deepseek-flash');
+  assert.equal(req.model, 'deepseek-chat');
   assert.equal(req.reasoningEffort, 'high');
   assert.equal(req.messages[0].role, 'system');
-  assert.equal(req.messages[0].content[0].text, '你是技能');
+  assert.equal(req.messages[0].source.kind, 'system-prompt');
+  assert.equal(typeof req.messages[0].id, 'string');
+  assert.ok(req.messages[0].id.length > 0, 'DeepSeek 适配器读 message.source，消息要像宿主造的那样');
   assert.equal(req.messages[1].role, 'user');
 });
 
-test('createBacktestModel：非法强度不发，未选模型要报清楚的错', async () => {
+test('createBacktestModel：未选强度就不发 reasoningEffort（交给适配器默认）', async () => {
   const llm = fakeLlm();
-  await createBacktestModel(llm, { provider: 'deepseek', model: 'x', effort: 'turbo' }).callModel({ system: 's', user: 'u' });
+  await createBacktestModel(llm, { provider: 'p', model: 'm' }).callModel({ system: 's', user: 'u' });
   assert.equal('reasoningEffort' in llm.seen[0], false);
-
-  const bare = createBacktestModel(llm, {});
-  await assert.rejects(() => bare.callModel({ system: 's', user: 'u' }), /还没选/);
 });
 
-test('createBacktestModel：模型一个字没吐就报错，不当成空答案', async () => {
-  const llm = { stream: () => (async function* () { yield { type: 'finish' }; })() };
+test('createBacktestModel：调用失败要抛错，不能当成空答案静默通过', async () => {
+  const llm = fakeLlm({ chunks: [{ type: 'finish', reason: { kind: 'error', failure: { message: '401 InvalidApiKey' } } }] });
+  const m = createBacktestModel(llm, { provider: 'p', model: 'm' });
+  await assert.rejects(() => m.callModel({ system: 's', user: 'u' }), /401 InvalidApiKey/);
+});
+
+test('createBacktestModel：取消也要报出来', async () => {
+  const llm = fakeLlm({ chunks: [{ type: 'finish', reason: { kind: 'aborted' } }] });
+  const m = createBacktestModel(llm, { provider: 'p', model: 'm' });
+  await assert.rejects(() => m.callModel({ system: 's', user: 'u' }), /取消/);
+});
+
+test('createBacktestModel：只有思考没有正文 → 报错', async () => {
+  const llm = fakeLlm({ chunks: [{ type: 'reasoning-delta', text: '想了想' }, { type: 'finish', reason: { kind: 'stop' } }] });
   const m = createBacktestModel(llm, { provider: 'p', model: 'm' });
   await assert.rejects(() => m.callModel({ system: 's', user: 'u' }), /没有返回可见正文/);
 });
 
-test('describeBacktestModel：一次给出 provider / 模型 / 强度三层选项', async () => {
+test('createBacktestModel：未选模型报清楚的错，且不调用', async () => {
+  const llm = fakeLlm();
+  await assert.rejects(() => createBacktestModel(llm, {}).callModel({ system: 's', user: 'u' }), /还没选/);
+  assert.equal(llm.seen.length, 0);
+});
+
+test('describeBacktestModel：三层选项齐全，档位来自 exact-model 元信息', async () => {
   const out = await describeBacktestModel(fakeLlm(), {});
   assert.equal(out.available, true);
   assert.equal(out.selectedProvider, 'deepseek');
-  assert.equal(out.selectedModel, 'deepseek-flash');
-  assert.deepEqual(out.efforts, EFFORTS);
+  assert.equal(out.selectedModel, 'deepseek-chat');
+  assert.deepEqual(out.efforts.map((e) => e.id), ['off', 'low', 'high', 'max']);
   assert.equal(out.selectedEffort, 'off');
+});
+
+test('describeBacktestModel：thinking 被禁的模型只给 off', async () => {
+  const out = await describeBacktestModel(fakeLlm({ efforts: { efforts: [{ id: 'off', name: 'Off' }] } }), { effort: 'high' });
+  assert.deepEqual(out.efforts.map((e) => e.id), ['off']);
+  assert.equal(out.selectedEffort, 'off', '选了不支持的档位要回落到可用项');
 });
 
 test('describeBacktestModel：没有 llm 服务时如实报不可用', async () => {
   const out = await describeBacktestModel(null, {});
   assert.equal(out.available, false);
   assert.deepEqual(out.providers, []);
+  assert.deepEqual(out.efforts, []);
 });

@@ -61,8 +61,9 @@ import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
 export const name = 'memory-notes';
 export const inject = ['tools', 'systemPrompt'];
-/** llm 是可选的：没有它插件照跑，只是真回测跑不了。 */
-export const optional = ['llm'];
+// llm 不进 inject：cordis 没有 optional 声明，写进去会变成硬依赖。
+// 用 ctx.get('llm') 读（ReflectService.get 明确「without the inject requirement」），
+// 拿不到就只是回测不可用，插件其余部分照跑。
 
 /** 本机桌面端会设置 DSH_PROFILE_DIR（如 …/profiles/desktop）；只设 DSH_PROFILE 时按约定推导。 */
 function resolveProfileDir() {
