@@ -21,7 +21,6 @@ import { findConflictGroups } from './conflicts.js';
 import { buildConstellationGraph } from './graph.js';
 import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
 import { adoptionVerdict, scoreSkill } from './skill-score.js';
-import { estimateBacktest } from './skill-backtest.js';
 import { searchMemory } from './search.js';
 import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
@@ -111,7 +110,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -684,27 +683,6 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     async skillAction(body) {
       const input = body && typeof body === 'object' ? body : {};
       const name = typeof input.name === 'string' ? input.name : '';
-        /* B2(b) 的选项：provider / 模型清单 / 强度档位，全部问宿主要。 */
-        if (input.action === 'backtest_options') {
-          if (typeof backtestOptions !== 'function') {
-            return { ok: false, error: '宿主没有可用的 llm 服务' };
-          }
-          const options = await backtestOptions({ provider: input.provider, model: input.model, effort: input.effort });
-          if (options && options.available === false) {
-            return { ok: false, error: options.reason || '宿主没有可用的 llm 服务', options };
-          }
-          // llm 在但一个模型都没有：这不是「不可用」，是「还没配 key / 目录为空」。
-          // 分开报，免得界面只显示一句笼统的「不可用」让人无从下手。
-          const total = (options?.providers ?? []).reduce((n, p) => n + (Number(p.modelCount) || 0), 0);
-          if (total === 0) {
-            return {
-              ok: true,
-              options,
-              warning: 'llm 服务在，但所有 provider 的模型目录都是空的——通常是这个 profile 还没配 API key',
-            };
-          }
-          return { ok: true, options };
-        }
       if (!library) return { ok: false, error: 'skills are disabled' };
 
       try {
@@ -736,35 +714,6 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           return { ok: true, name, cases: skillCases.list(name) };
         }
 
-        /* B2(b)：真回测。不带 confirm 只报「本次约 N 次调用」，一次模型都不调。 */
-        if (input.action === 'backtest') {
-          if (!skillCases) return { ok: false, error: 'cases are disabled' };
-          const cases = skillCases.list(name);
-          const plan = estimateBacktest({ cases });
-          if (input.confirm !== true) {
-            return { ok: true, name, needsConfirm: true, estimate: plan, proxyOnly: false };
-          }
-          if (!plan.allowed) return { ok: false, error: plan.reason, estimate: plan };
-          // 总开关：默认关。没开就不许真跑，哪怕带了 confirm。
-          if (settings?.get?.().backtestEnabled !== true) {
-            return { ok: false, error: '真回测开关还没打开（设置里的 backtestEnabled）', estimate: plan };
-          }
-          const current = library.read(name);
-          if (!current) return { ok: false, error: `skill ${name} not found` };
-          const draft = typeof input.text === 'string' ? input.text : '';
-          if (!draft.trim()) return { ok: false, error: '草案是空的，没法回测' };
-          if (typeof backtester !== 'function') {
-            return { ok: false, error: '回测通道还没接上（宿主模型未配置），没有任何调用发生', estimate: plan };
-          }
-          const run = await backtester({
-            skill: name,
-            cases,
-            currentText: current.text,
-            draftText: draft,
-            estimate: plan,
-          });
-          return run && run.ok === false ? { ok: false, error: run.error ?? '回测失败', estimate: plan } : { ok: true, name, estimate: plan, ...run };
-        }
         /* B2(a)：离线代理分。给了 draft 就评草案，否则评当前 SKILL.md。 */
         if (input.action === 'score') {
           if (!skillCases) return { ok: false, error: 'cases are disabled' };
@@ -1389,9 +1338,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');

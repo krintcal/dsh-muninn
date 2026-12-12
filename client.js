@@ -5893,9 +5893,6 @@ window.__ModuleLoader__.load({
 			const [query, setQuery] = react.useState("");
 			const [advRecallOpen, setAdvRecallOpen] = react.useState(false);
 			const [advCuratorOpen, setAdvCuratorOpen] = react.useState(false);
-			const [btOptions, setBtOptions] = react.useState(null);
-			const [btLoading, setBtLoading] = react.useState(false);
-			const [btNotice, setBtNotice] = react.useState("");
 
 			const formRef = react.useRef(form);
 			formRef.current = form;
@@ -5927,32 +5924,6 @@ window.__ModuleLoader__.load({
 					if (savedBadgeRef.current) clearTimeout(savedBadgeRef.current);
 				};
 			}, [loadSettings]);
-
-			/** 回测的 provider / 模型 / 强度全部问宿主要，插件不存凭据。 */
-			const loadBacktestOptions = react.useCallback(async (select = {}) => {
-				setBtLoading(true);
-				try {
-					const res = await fetchJson(API.skills, { action: "backtest_options", ...select });
-					if (res && res.ok !== false) {
-						setBtOptions(res.options ?? null);
-						setBtNotice(typeof res.warning === "string" ? res.warning : "");
-					} else {
-						setBtOptions({ available: false, reason: (res && res.error) || "宿主没有可用的 llm 服务" });
-						setBtNotice("");
-					}
-				} catch (err) {
-					setBtOptions({ available: false, reason: (err && err.message) || String(err) });
-				} finally {
-					setBtLoading(false);
-				}
-			}, []);
-
-			// 打开回测页签就自动读一次：三个下拉不该先点按钮才有内容。
-			react.useEffect(() => {
-				if (activeTab !== "backtest") return;
-				if (btOptions || btLoading) return;
-				void loadBacktestOptions({});
-			}, [activeTab, btOptions, btLoading, loadBacktestOptions]);
 
 			const persistSettings = react.useCallback(
 				async (nextForm, { prevSnap = null, toast = "" } = {}) => {
@@ -6050,58 +6021,9 @@ window.__ModuleLoader__.load({
 				void persistSettings(snap, { toast: "已撤销上次批量更改" });
 			};
 
-			const PRESETS = [
-				{
-					id: "lite",
-					label: "轻量省流",
-					desc: "更低 Token 占用，适合快速日常对话",
-					patch: {
-						memoryCharLimit: 2500,
-						userCharLimit: 1800,
-						keyCharLimit: 1500,
-						entryCharLimit: 500,
-						prefetchMaxFacts: 4,
-						prefetchMaxSessions: 1,
-						prefetchMaxChars: 900,
-						decayHalfLifeDays: 14,
-					},
-				},
-				{
-					id: "balanced",
-					label: "平衡推荐",
-					desc: "记忆深度与上下文预算均衡",
-					patch: {
-						memoryCharLimit: 4000,
-						userCharLimit: 3000,
-						keyCharLimit: 2000,
-						entryCharLimit: 800,
-						prefetchMaxFacts: 6,
-						prefetchMaxSessions: 2,
-						prefetchMaxChars: 1600,
-						decayHalfLifeDays: 30,
-					},
-				},
-				{
-					id: "deep",
-					label: "深度记忆",
-					desc: "大配额与长周期衰减，适合长期陪伴",
-					patch: {
-						memoryCharLimit: 8000,
-						userCharLimit: 5000,
-						keyCharLimit: 4000,
-						entryCharLimit: 1200,
-						prefetchMaxFacts: 12,
-						prefetchMaxSessions: 4,
-						prefetchMaxChars: 3200,
-						decayHalfLifeDays: 90,
-					},
-				},
-			];
-
 			const TABS = [
 				{ id: "memory", label: "记忆与召回" },
 				{ id: "ruminate", label: "定时整理" },
-				{ id: "backtest", label: "技能回测" },
 				{ id: "persona", label: "人格与安全" },
 				{ id: "sync", label: "同步与维护" },
 			];
@@ -6284,15 +6206,13 @@ window.__ModuleLoader__.load({
 							: T.color.textTertiary;
 
 			// 渲染各独立设置卡片
-			const showPresets = matchBlock("memory", "场景 预设 轻量 平衡 深度 省流 推荐 memory user key");
 			const showQuota = matchBlock("memory", "记忆 配额 上限 字符 memory user key 审批 门控 approval 写入");
 			const showRecall = matchBlock("memory", "召回 预取 抽取 时效 衰减 半衰期 prefetch extract decay");
 			const showRuminate = matchBlock("ruminate", "定时 整理 自反刍 每日 周期 归档 过期 反思 22:00 ruminate");
 			const showCurator = matchBlock("ruminate", "技能 curator 自动 整理 陈旧 归档 暂停 巡检");
-			const showBacktest = matchBlock("backtest", "回测 backtest 用例 模型 provider 强度 effort 技能 评分 采纳");
 			const showSoul = matchBlock("persona", "soul 人格 注入 闸门 子代理 严格 先读后写 sha256 安全");
 			const showSync = matchBlock("sync", "同步 导出 导入 合并 冲突 恢复 默认 重置 维护");
-			const anyMatch = showPresets || showQuota || showRecall || showRuminate || showCurator || showBacktest || showSoul || showSync;
+			const anyMatch = showQuota || showRecall || showRuminate || showCurator || showSoul || showSync;
 
 			return h(
 				"div",
@@ -6404,49 +6324,6 @@ window.__ModuleLoader__.load({
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
 								// ---- Tab 1: 记忆与召回 ----
-								form && showPresets
-									? h(
-											"section",
-											{ style: groupCard },
-											renderCardHead("一键场景预设", null, "快速填入常用配额与召回预算，随时可微调或撤销"),
-											h(
-												"div",
-												{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: T.space[3] } },
-												...PRESETS.map((pr) => {
-													const matched =
-														Number(form.memoryCharLimit) === pr.patch.memoryCharLimit &&
-														Number(form.prefetchMaxFacts) === pr.patch.prefetchMaxFacts;
-													return h(
-														"button",
-														withFocus({
-															key: pr.id,
-															type: "button",
-															style: {
-																textAlign: "left",
-																padding: `${T.space[4]} ${T.space[5]}`,
-																borderRadius: T.radius.md,
-																border: `1px solid ${matched ? T.palette.accent : T.border.subtle}`,
-																background: matched ? T.palette.accentSoft : T.color.bgBase,
-																color: T.color.text,
-																cursor: "pointer",
-																display: "flex",
-																flexDirection: "column",
-																gap: T.space[1],
-																font: "inherit",
-															},
-															onClick: () => applyImmediate(pr.patch, { toast: `已切换为「${pr.label}」预设`, recordUndo: true }),
-														}),
-														h(
-															"span",
-															{ style: { fontSize: T.font.sm, fontWeight: 600, color: matched ? T.palette.accent : T.color.text } },
-															pr.label,
-														),
-														h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, pr.desc),
-													);
-												}),
-											),
-										)
-									: null,
 								form && showQuota
 									? h(
 											"section",
@@ -6647,92 +6524,6 @@ window.__ModuleLoader__.load({
 												: null,
 										)
 									: null,
-								// ---- Tab: 技能回测（真回测要额度，默认关）----
-								form && showBacktest
-									? h(
-										"section",
-										{ id: "sec-backtest", style: groupCard },
-										renderCardHead("技能真回测", ["backtestEnabled", "backtestProvider", "backtestModel", "backtestEffort"], "用宿主已配好的模型跑用例；插件不保存任何 key"),
-										renderToggle("backtestEnabled", "允许真回测（会消耗额度）", "关闭时只能看代理分，一次模型都不会调"),
-										h(
-											"div",
-											{ style: { display: "flex", alignItems: "center", gap: T.space[3], flexWrap: "wrap" } },
-											h(
-												"button",
-												withFocus({
-													type: "button",
-													className: "dmn-ghost",
-													style: ghostBtn,
-													disabled: btLoading,
-													onClick: () => void loadBacktestOptions({
-														provider: form?.backtestProvider || "",
-														model: form?.backtestModel || "",
-														effort: form?.backtestEffort || "",
-													}),
-												}),
-												btLoading ? "读取中…" : "读取可用模型",
-											),
-											h(
-												"span",
-												{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-												btNotice
-													? btNotice
-													: btOptions
-														? btOptions.available
-															? `宿主给出 ${(btOptions.providers || []).length} 个 provider`
-															: btOptions.reason || "宿主没有可用的 llm 服务"
-														: "点一下读取，列表与强度都来自宿主"
-											),
-										),
-										h(
-											"div",
-											{ style: fieldGrid },
-											renderSelect(
-												"backtestProvider",
-												"Provider",
-												(btOptions && btOptions.providers) || [],
-												"你已配好的通道",
-												(value) => {
-													applyImmediate({ backtestProvider: value, backtestModel: "", backtestEffort: "" });
-													void loadBacktestOptions({ provider: value });
-												},
-											),
-											renderSelect(
-												"backtestModel",
-												"模型",
-												(btOptions && btOptions.models) || [],
-												"先选 provider",
-												(value) => {
-													applyImmediate({ backtestModel: value, backtestEffort: "" });
-													void loadBacktestOptions({ provider: form?.backtestProvider || "", model: value });
-												},
-											),
-											// 目录拿不到时（provider 不上报 catalog）仍然要能跑：手填模型 id。
-											h(
-												"input",
-												withFocus({
-													value: (form && form.backtestModel) || "",
-													"aria-label": "手填回测模型 id",
-													placeholder: "或手填模型 id，如 deepseek-v4-flash",
-													style: numInput,
-													onChange: (e) => applyImmediate({ backtestModel: e.target.value.trim() }),
-												}),
-											),
-											renderSelect(
-												"backtestEffort",
-												"思考强度",
-												(btOptions && btOptions.efforts) || [],
-												"档位由模型决定",
-												(value) => applyImmediate({ backtestEffort: value }),
-											),
-										),
-										h(
-											"span",
-											{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-											"成本＝用例数 × 2 次调用（当前版与草案各一次）。单次上限 20 条用例 / 40 次调用。"
-										),
-									)
-								: null,
 								// ---- Tab 3: 人格与安全 ----
 								form && showSoul
 									? h(
