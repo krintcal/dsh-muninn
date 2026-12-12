@@ -111,9 +111,52 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
   const dir = stateDir;
   const statePath = path.join(dir, 'weixin-state.json');
   const outboxPath = path.join(dir, 'weixin-outbox.json');
+  const leasePath = path.join(dir, 'weixin-poller.lease.json');
   const mediaDir = path.join(dir, 'media');
   const OUTBOX_TTL_MS = 12 * 60 * 60 * 1000;
   const OUTBOX_MAX = 12;
+  const LEASE_TTL_MS = 35_000;
+  const processRole = process.argv.some((a) => /profiles[\\/]desktop/i.test(String(a))) ? 'desktop' : 'web';
+
+  function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 跨进程单 poller 租约：desktop 优先级高于 web 后台守护，防止双进程同时拉取 getupdates 产生重复对话。 */
+  function tryAcquirePollerLease() {
+    try {
+      const now = Date.now();
+      if (fs.existsSync(leasePath)) {
+        const cur = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
+        if (cur && cur.pid && cur.pid !== process.pid && isPidAlive(cur.pid) && now - Number(cur.updatedAt || 0) < LEASE_TTL_MS) {
+          if (cur.role === 'desktop' || cur.role === processRole) {
+            return false;
+          }
+        }
+      }
+      atomicWritePrivate(leasePath, `${JSON.stringify({ pid: process.pid, role: processRole, updatedAt: now })}\n`);
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  function releasePollerLease() {
+    try {
+      if (!fs.existsSync(leasePath)) return;
+      const cur = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
+      if (cur && cur.pid === process.pid) fs.unlinkSync(leasePath);
+    } catch {
+      /* ignore */
+    }
+  }
 
   let state = loadState();
   let outbox = loadOutbox();
@@ -477,6 +520,10 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
 
     let staleCount = 0;
     while (alive()) {
+      if (!tryAcquirePollerLease()) {
+        await sleep(4000, gen?.signal);
+        continue;
+      }
       let data;
       try {
         data = await request(
@@ -558,6 +605,7 @@ export function createWeixinChannel({ stateDir, onMessage, onStatusChange, log =
     loopPromise = null;
     lifecycle = null;
     setStatus(state.botToken ? 'disconnected' : 'unpaired', state.botToken ? '已断开（保留登录态）' : '未连接', { qrUrl: '' });
+    releasePollerLease();
     flushState();
   }
 

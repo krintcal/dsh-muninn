@@ -511,6 +511,15 @@ export function createGatewayBridge({
   }
 
   async function ensureAgent(chatId) {
+    // 跨进程（web 守护 ↔ desktop 桌面端）交接前先从磁盘刷新最新窗口映射，避免覆盖默认窗口
+    try {
+      const diskState = loadSessions();
+      if (diskState && Array.isArray(diskState.windows) && diskState.windows.length > 0) {
+        sessionState = diskState;
+      }
+    } catch {
+      /* ignore */
+    }
     const activeWin = activeWindowFor(chatId);
     let sessionId = activeWin?.sessionId && isValidImSessionId(activeWin.sessionId) ? activeWin.sessionId : undefined;
     const agents = getService('agents');
@@ -874,7 +883,13 @@ export function createGatewayBridge({
         const rawReply = buf?.silent
           ? ''
           : (buf?.finalText || (buf?.deltaChunks ? buf.deltaChunks.join('') : '')).trim();
-        const reply = SILENT_REPLY_RE.test(rawReply) ? '' : rawReply.replace(TRAILING_SILENT_RE, '').trim();
+        let reply = SILENT_REPLY_RE.test(rawReply) ? '' : rawReply.replace(TRAILING_SILENT_RE, '').trim();
+        if (!reply && type === 'turn/error' && wasInbound) {
+          const errDetail = String(event?.data?.error?.message ?? event?.data?.message ?? event?.data?.error ?? '').trim();
+          reply = errDetail
+            ? `本轮模型运行失败：${errDetail.slice(0, 180)}`
+            : '本轮模型运行失败，请检查模型配置或稍后重试。';
+        }
         if (!reply) return;
 
         // 桌面端对话防消耗微信额度：关闭 mirrorDesktopReplies 时，非 IM 入站触发的回合不自动镜像到微信

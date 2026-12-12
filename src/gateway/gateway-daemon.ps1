@@ -31,13 +31,22 @@ if (-not $createdNew) {
   exit 0
 }
 
-try {
-  # 2. 检测桌面端是否已打开（避免双实例同时写 memories）
-  $guiProc = Get-Process -Name "DeepSeek Harness" -ErrorAction SilentlyContinue
-  if ($guiProc) {
-    Write-DaemonLog "检测到 DeepSeek Harness 桌面端正在运行（PID=$($guiProc[0].Id)），为保护记忆库单实例一致性，跳过启动后台守护。"
-    exit 0
+function Test-DesktopGuiRunning {
+  try {
+    $procs = Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+      if ($p.CommandLine -and ($p.CommandLine -match 'dsh-desktop-host[\\/]lib[\\/]index\.js' -or $p.CommandLine -match 'profiles[\\/]desktop')) {
+        return $p.ProcessId
+      }
+    }
+  } catch {
+    /* ignore */
   }
+  return $null
+}
+
+try {
+  # 2. 定位 dsh CLI（提前查找，避免在桌面端退出后才发现路径缺失）
 
   $dshSrc = $null
   $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
@@ -71,6 +80,17 @@ try {
   Write-DaemonLog "启动 DSH 纯后台网关守护：profile=$ProfileName port=$Port DSH_HOME=$DshHome"
 
   while ($true) {
+    # 桌面端正在运行时，守护进程静默待命（不启动 dsh web，防止双 poller 抢微信消息与写锁冲突）
+    $guiPid = Test-DesktopGuiRunning
+    if ($guiPid) {
+      Write-DaemonLog "检测到 DeepSeek Harness 桌面端运行中（PID=$guiPid），后台网关静默让位，等待桌面端关闭后自动接管…"
+      while (Test-DesktopGuiRunning) {
+        Start-Sleep -Seconds 5
+      }
+      Write-DaemonLog "桌面端已关闭，3 秒后由后台网关接管微信通道…"
+      Start-Sleep -Seconds 3
+    }
+
     $startedAt = Get-Date
     $today = $startedAt.ToString("yyyy-MM-dd")
     $outLog = Join-Path $logDir "dsh-web-$today.log"
@@ -90,6 +110,8 @@ try {
       $psi.FileName = $dshSrc
       $psi.Arguments = $dshArgs
     }
+    $workDir = Join-Path (Split-Path -Parent $DshHome) "work"
+    $psi.WorkingDirectory = if (Test-Path $workDir) { $workDir } else { $DshHome }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -99,16 +121,37 @@ try {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
-    Write-DaemonLog "dsh web 已启动（PID=$($proc.Id)），控制台地址 http://127.0.0.1:$Port"
+    Write-DaemonLog "dsh web 已启动（PID=$($proc.Id)，cwd=$($psi.WorkingDirectory)），控制台地址 http://127.0.0.1:$Port"
 
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $proc.WaitForExit()
+    $yieldedToDesktop = $false
+    while (-not $proc.HasExited) {
+      Start-Sleep -Seconds 3
+      if ($proc.HasExited) { break }
+      $liveGui = Test-DesktopGuiRunning
+      if ($liveGui) {
+        $yieldedToDesktop = $true
+        Write-DaemonLog "检测到桌面端已启动（PID=$liveGui），主动停止后台 dsh web（PID=$($proc.Id)）将微信通道无缝移交桌面端。"
+        try {
+          & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
+        } catch {
+          try { $proc.Kill() } catch {}
+        }
+        break
+      }
+    }
+    $proc.WaitForExit(5000) | Out-Null
 
-    $outText = $stdoutTask.Result
-    $errText = $stderrTask.Result
+    $outText = try { $stdoutTask.Result } catch { "" }
+    $errText = try { $stderrTask.Result } catch { "" }
     if ($outText) { Add-Content -Path $outLog -Value $outText -Encoding UTF8 }
     if ($errText) { Add-Content -Path $errLog -Value $errText -Encoding UTF8 }
+
+    if ($yieldedToDesktop) {
+      $attempt = 0
+      continue
+    }
 
     $elapsed = ((Get-Date) - $startedAt).TotalSeconds
     Write-DaemonLog "dsh web 已退出（ExitCode=$($proc.ExitCode)，运行 $([math]::Round($elapsed, 1))s）"
