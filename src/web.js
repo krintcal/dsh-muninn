@@ -9,6 +9,7 @@
  * Host 是回环、不是转发来的、浏览器同源标记正常）。GUI 的 token 由 web 服务自己
  * 兜住，这里只负责「不是本机浏览器就别进」。
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -886,8 +887,27 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
 
 /* --------------------------------- HTTP ---------------------------------- */
 
-function writeJson(res, status, payload) {
+export function writeJson(res, status, payload, { req, cacheable = false } = {}) {
   const body = JSON.stringify(payload);
+  // 0.26.0 C1：GET 用 ETag 协商缓存。内容没变就回 304 空体，省掉整份 state 的传输。
+  // 注意：省的是带宽，state() 本身仍每次现算（ETag 必须在算完之后才能比）。
+  if (cacheable && status === 200) {
+    const tag = `W/"${createHash('sha1').update(body).digest('hex').slice(0, 27)}"`;
+    const inm = req?.headers?.['if-none-match'];
+    if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(tag)) {
+      res.writeHead(304, { etag: tag, 'cache-control': 'no-cache' });
+      res.end();
+      return;
+    }
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-cache',
+      etag: tag,
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+    return;
+  }
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -934,7 +954,7 @@ function handler(api, fn, method, authorize) {
         }
       }
       const body = method === 'POST' ? await readJsonBody(req) : undefined;
-      writeJson(res, 200, fn(api, body));
+      writeJson(res, 200, fn(api, body), { req, cacheable: method === 'GET' });
     } catch (err) {
       writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
     }
