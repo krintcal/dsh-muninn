@@ -5895,6 +5895,7 @@ window.__ModuleLoader__.load({
 			const [advCuratorOpen, setAdvCuratorOpen] = react.useState(false);
 			const [btOptions, setBtOptions] = react.useState(null);
 			const [btLoading, setBtLoading] = react.useState(false);
+			const [btNotice, setBtNotice] = react.useState("");
 
 			const formRef = react.useRef(form);
 			formRef.current = form;
@@ -5932,7 +5933,13 @@ window.__ModuleLoader__.load({
 				setBtLoading(true);
 				try {
 					const res = await fetchJson(API.skills, { action: "backtest_options", ...select });
-					setBtOptions(res && res.ok !== false ? (res.options ?? null) : { available: false, reason: (res && res.error) || "宿主没有可用的 llm 服务" });
+					if (res && res.ok !== false) {
+						setBtOptions(res.options ?? null);
+						setBtNotice(typeof res.warning === "string" ? res.warning : "");
+					} else {
+						setBtOptions({ available: false, reason: (res && res.error) || "宿主没有可用的 llm 服务" });
+						setBtNotice("");
+					}
 				} catch (err) {
 					setBtOptions({ available: false, reason: (err && err.message) || String(err) });
 				} finally {
@@ -6661,11 +6668,13 @@ window.__ModuleLoader__.load({
 											h(
 												"span",
 												{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-												btOptions
-													? btOptions.available
-														? `宿主给出 ${(btOptions.providers || []).length} 个 provider`
-														: btOptions.reason || "宿主没有可用的 llm 服务"
-													: "点一下读取，列表与强度都来自宿主"
+												btNotice
+													? btNotice
+													: btOptions
+														? btOptions.available
+															? `宿主给出 ${(btOptions.providers || []).length} 个 provider`
+															: btOptions.reason || "宿主没有可用的 llm 服务"
+														: "点一下读取，列表与强度都来自宿主"
 											),
 										),
 										h(

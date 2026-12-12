@@ -494,3 +494,42 @@ test('backtest 总开关默认关：带了 confirm 也不许真跑', async () =>
   assert.match(out.error, /开关还没打开/);
   assert.equal(calls, 0, '开关关着就一次都不许调');
 });
+
+test('backtest_options：llm 在但目录全空 → ok:true + warning，不是笼统的不可用', async () => {
+  const { createWebApi } = await import('../src/web.js');
+  const api = createWebApi({
+    backtestOptions: async () => ({
+      available: true,
+      providers: [{ id: 'p1', label: 'P1', modelCount: 0 }, { id: 'p2', label: 'P2', modelCount: 0 }],
+      models: [],
+      efforts: [],
+    }),
+  });
+  const out = await api.skillAction({ action: 'backtest_options' });
+  assert.equal(out.ok, true);
+  assert.match(out.warning, /模型目录都是空的/);
+  assert.match(out.warning, /API key/);
+});
+
+test('backtest_options：有模型时不带 warning', async () => {
+  const { createWebApi } = await import('../src/web.js');
+  const api = createWebApi({
+    backtestOptions: async () => ({
+      available: true,
+      providers: [{ id: 'p1', label: 'P1', modelCount: 2 }],
+      models: [{ id: 'm1', name: 'M1' }],
+      efforts: [{ id: 'off', label: 'Off' }],
+    }),
+  });
+  const out = await api.skillAction({ action: 'backtest_options' });
+  assert.equal(out.ok, true);
+  assert.equal(out.warning, undefined);
+});
+
+test('backtest_options：真的没有 llm 服务才报 ok:false', async () => {
+  const { createWebApi } = await import('../src/web.js');
+  const api = createWebApi({ backtestOptions: async () => ({ available: false, reason: '宿主没有可用的 llm 服务' }) });
+  const out = await api.skillAction({ action: 'backtest_options' });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /llm/);
+});

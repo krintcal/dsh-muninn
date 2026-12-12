@@ -580,11 +580,21 @@ export function apply(ctx, config = {}) {
    * 拿不到 llm 服务就让 backtester 保持 null，面板会显示「回测通道还没接上」。
    */
   function readLlm() {
-    try {
-      return ctx.get?.('llm') ?? null;
-    } catch {
-      return null;
+    // strict=true 只认「provider fiber 当前 active」的实现；宿主启动顺序或
+    // 作用域隔离都可能让它一时取不到。依次退到 strict=false 与 root，全都拿不到才算没有。
+    for (const read of [
+      () => ctx.get?.('llm'),
+      () => ctx.get?.('llm', false),
+      () => ctx.root?.get?.('llm'),
+    ]) {
+      try {
+        const value = read();
+        if (value && typeof value.stream === 'function') return value;
+      } catch {
+        /* 换下一种读法 */
+      }
     }
+    return null;
   }
 
   function buildBacktester() {

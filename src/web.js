@@ -682,9 +682,31 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     },
 
     async skillAction(body) {
-      if (!library) return { ok: false, error: 'skills are disabled' };
       const input = body && typeof body === 'object' ? body : {};
       const name = typeof input.name === 'string' ? input.name : '';
+        /* B2(b) 的选项：provider / 模型清单 / 强度档位，全部问宿主要。 */
+        if (input.action === 'backtest_options') {
+          if (typeof backtestOptions !== 'function') {
+            return { ok: false, error: '宿主没有可用的 llm 服务' };
+          }
+          const options = await backtestOptions({ provider: input.provider, model: input.model, effort: input.effort });
+          if (options && options.available === false) {
+            return { ok: false, error: options.reason || '宿主没有可用的 llm 服务', options };
+          }
+          // llm 在但一个模型都没有：这不是「不可用」，是「还没配 key / 目录为空」。
+          // 分开报，免得界面只显示一句笼统的「不可用」让人无从下手。
+          const total = (options?.providers ?? []).reduce((n, p) => n + (Number(p.modelCount) || 0), 0);
+          if (total === 0) {
+            return {
+              ok: true,
+              options,
+              warning: 'llm 服务在，但所有 provider 的模型目录都是空的——通常是这个 profile 还没配 API key',
+            };
+          }
+          return { ok: true, options };
+        }
+      if (!library) return { ok: false, error: 'skills are disabled' };
+
       try {
         if (input.action === 'read') {
           const skill = library.read(name);
@@ -712,16 +734,6 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           const result = skillCases.remove(name, input.id);
           if (result.success === false) return { ok: false, error: result.error ?? 'remove case failed' };
           return { ok: true, name, cases: skillCases.list(name) };
-        }
-        /* B2(b) 的选项：provider / 模型清单 / 强度档位，全部问宿主要。 */
-        if (input.action === 'backtest_options') {
-          if (typeof backtestOptions !== 'function') {
-            return { ok: false, error: '宿主没有可用的 llm 服务' };
-          }
-          const options = await backtestOptions({ provider: input.provider, model: input.model, effort: input.effort });
-          return options && options.available === false
-            ? { ok: false, error: options.reason || '宿主没有可用的 llm 服务', options }
-            : { ok: true, options };
         }
 
         /* B2(b)：真回测。不带 confirm 只报「本次约 N 次调用」，一次模型都不调。 */
