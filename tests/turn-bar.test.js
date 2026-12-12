@@ -101,3 +101,67 @@ test("回合记忆栏注册到 conversation.chat.turnTail，id/order/inject 契�
   assert.deepEqual(tail.definition.inject("session-x"), { sessionId: "session-x" });
   assert.equal(typeof tail.component, "function");
 });
+
+/* ------------------------------ A2 客户端契约 ------------------------------ */
+
+test("saveTargets：三条轨的键与中文标签固定", async () => {
+  const { saveTargets } = await loadTest();
+  assert.deepEqual(saveTargets().map((t) => t.key), ["memory", "user", "key"]);
+  assert.deepEqual(saveTargets().map((t) => t.label), ["记忆", "偏好", "项目"]);
+});
+
+test("SaveToMemoryAction：缺 sessionId 不渲染", async () => {
+  const { SaveToMemoryAction } = await loadTest();
+  assert.equal(SaveToMemoryAction({}), null);
+  assert.equal(SaveToMemoryAction({ messageId: "m1" }), null);
+});
+
+test("SaveToMemoryAction：有 sessionId 时渲染一个「存记忆」按钮（默认收起）", async () => {
+  const { SaveToMemoryAction } = await loadTest();
+  const node = SaveToMemoryAction({ sessionId: "s1", messageId: "m1" });
+  assert.ok(node, "应当渲染");
+  // fakeReact 的 useState 返回初值，open=false → 只有按钮，没有浮层
+  const flat = [];
+  const walk = (n) => {
+    if (!n || typeof n !== "object") { if (typeof n === "string") flat.push(n); return; }
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    walk(n.children);
+  };
+  walk(node);
+  assert.ok(flat.includes("存记忆"), "收起态应显示「存记忆」");
+  assert.ok(!flat.includes("保存"), "收起态不该有保存按钮");
+});
+
+test("一键存入注册到 conversation.chat.assistant-actions，id/order/inject 契约固定", async () => {
+  const loaded = [];
+  globalThis.window = { __ModuleLoader__: { load: (bundle) => loaded.push(bundle) } };
+  await import(`${CLIENT_ENTRY}?save=${Date.now()}`);
+  const react = fakeReact();
+  const registrations = [];
+  const ctx = {
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (definition, component) => {
+        registrations.push({ definition, component });
+        return () => {};
+      },
+    },
+    effect: (fn) => fn(),
+    get: () => null,
+  };
+  const mod = loaded[0].factory((name) => {
+    if (name === "react") return react;
+    if (name === "react/jsx-runtime") return { jsx: react.createElement, jsxs: react.createElement, Fragment: "Fragment" };
+    throw new Error(`unexpected require: ${name}`);
+  });
+  if (typeof mod.apply === "function") {
+    try { mod.apply(ctx); } catch { /* 其余注册可能因缺服务失败，只关心本插槽 */ }
+  }
+  const reg = registrations.find((r) => r.definition?.name === "conversation.chat.assistant-actions");
+  assert.ok(reg, "必须注册 assistant-actions");
+  assert.equal(reg.definition.id, "muninn-save");
+  assert.equal(reg.definition.order, 30);
+  assert.deepEqual(reg.definition.inject("session-y"), { sessionId: "session-y" });
+  // turnTail 与 assistant-actions 两个插槽必须同时注册，不能互相顶掉
+  assert.ok(registrations.some((r) => r.definition?.name === "conversation.chat.turnTail"), "turnTail 仍在");
+});

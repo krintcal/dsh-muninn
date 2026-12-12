@@ -165,7 +165,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
 
   return {
     /** 0.26.0 A1：某会话某回合的记忆读写账（回合记忆栏用）。只读，不改记忆。 */
-    turns({ sessionId, turn } = {}) {
+    turns({ sessionId, turn, messageId = '' } = {}) {
       const sid = String(sessionId ?? '').trim();
       if (!sid) return { ok: false, error: 'sessionId required' };
       if (!turnLedger || typeof turnLedger.forTurn !== 'function') {
@@ -173,11 +173,16 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       }
       const t = Number(turn);
       if (!Number.isFinite(t)) return { ok: false, error: 'turn must be a number' };
+      // 0.26.0 A2：带 messageId 时附带该条回复的候选正文（一键存入预填）。
+      const reply = messageId && typeof turnLedger.replyText === 'function'
+        ? turnLedger.replyText(sid, messageId)
+        : '';
       return {
         ok: true,
         sessionId: sid,
         turn: t,
         available: true,
+        ...(messageId ? { messageId, reply } : {}),
         items: turnLedger.forTurn(sid, t),
         summary: turnLedger.summary(sid, t),
       };
@@ -970,7 +975,11 @@ function turnsRouteHandler(api, authorize) {
         return;
       }
       const params = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams;
-      const out = api.turns({ sessionId: params.get('sessionId'), turn: params.get('turn') });
+      const out = api.turns({
+        sessionId: params.get('sessionId'),
+        turn: params.get('turn'),
+        messageId: params.get('messageId') ?? '',
+      });
       writeJson(res, out.ok === false ? 400 : 200, out, { req, cacheable: true });
     } catch (err) {
       writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });

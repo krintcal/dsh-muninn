@@ -13,6 +13,28 @@
 const MEMORY_TOOLS = new Set(['memory', 'memory_review_status']);
 const READ_ACTIONS = new Set(['search', 'search_sessions', 'graph_search', 'graph_expand', 'list_pending']);
 const WRITE_ACTIONS = new Set(['add', 'patch', 'remove', 'replace', 'suggest', 'stage', 'apply_pending', 'discard_pending']);
+/** 一键存入的候选文本上限：够写进一条记忆，又不至于把整篇塞进内存账本。 */
+const MAX_REPLY_CHARS = 4000;
+
+/** 从 assistant/message 事件里抽纯文本（content 可能是字符串或 block 数组）。 */
+export function extractReplyText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content.slice(0, MAX_REPLY_CHARS);
+  if (Array.isArray(content)) {
+    const text = content
+      .map((block) => {
+        if (typeof block === 'string') return block;
+        if (block && typeof block === 'object' && typeof block.text === 'string' && (block.type ?? 'text') === 'text') {
+          return block.text;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+    return text.slice(0, MAX_REPLY_CHARS);
+  }
+  return '';
+}
 
 /** arguments 可能是对象，也可能是尚未解析的 JSON 字符串。 */
 function parseArgs(raw) {
@@ -43,13 +65,13 @@ function describe(args) {
 }
 
 export function createTurnLedger({ maxSessions = 20, maxPerSession = 240 } = {}) {
-  /** sid -> { items: [], calls: Map<callId, item> } */
+  /** sid -> { items: [], calls: Map<callId, item>, replies: Map<messageId, {t,turn,step}> } */
   const sessions = new Map();
 
   function bucket(sid) {
     let b = sessions.get(sid);
     if (!b) {
-      b = { items: [], calls: new Map() };
+      b = { items: [], calls: new Map(), replies: new Map() };
       sessions.set(sid, b);
       // 会话数超限时淘汰最早插入的（Map 保持插入序）
       while (sessions.size > maxSessions) {
@@ -73,9 +95,23 @@ export function createTurnLedger({ maxSessions = 20, maxPerSession = 240 } = {})
     observe(session, event) {
       try {
         const type = event?.type;
-        if (type !== 'tool/call' && type !== 'tool/result') return;
+        if (type !== 'tool/call' && type !== 'tool/result' && type !== 'assistant/message') return;
         const sid = String(session?.id || session?.sessionId || 'default');
         const data = event?.data ?? {};
+
+        // 0.26.0 A2：顺手记下回复正文，供「一键存入」预填候选。
+        // 只在 message 带字符串 id 时记（id 是否与客户端 messageId 一致尚未实测，故仅作尽力而为）。
+        if (type === 'assistant/message') {
+          const msg = data.message ?? {};
+          const id = typeof msg.id === 'string' ? msg.id : '';
+          if (!id) return;
+          const text = extractReplyText(msg);
+          if (!text) return;
+          const b = bucket(sid);
+          b.replies.set(id, { text, turn: Number(data.turn) || 0, step: Number(data.step) || 0 });
+          while (b.replies.size > 40) b.replies.delete(b.replies.keys().next().value);
+          return;
+        }
 
         if (type === 'tool/call') {
           if (!MEMORY_TOOLS.has(String(data.name ?? ''))) return;
@@ -135,6 +171,14 @@ export function createTurnLedger({ maxSessions = 20, maxPerSession = 240 } = {})
         if (it.target) targets.add(it.target);
       }
       return { turn: Number(turn) || 0, total: items.length, reads, written, rejected, targets: [...targets].sort() };
+    },
+
+    /** 一键存入的候选正文。命中不了就返回空串，客户端退化为手填。 */
+    replyText(sid, messageId) {
+      const id = String(messageId ?? '');
+      if (!id) return '';
+      const hit = sessions.get(String(sid))?.replies.get(id);
+      return hit ? hit.text : '';
     },
 
     /** 测试与诊断用。 */

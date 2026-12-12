@@ -10104,6 +10104,153 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		/** 一键存入的轨道选项与文案（纯函数，便于测试）。 */
+		function saveTargets() {
+			return [
+				{ key: "memory", label: "记忆" },
+				{ key: "user", label: "偏好" },
+				{ key: "key", label: "项目" },
+			];
+		}
+
+		/**
+		 * 0.26.0 A2：一键存入。挂在 conversation.chat.assistant-actions（回合末常显）。
+		 * props 实测只有 { sessionId, messageId }，没有正文——所以候选正文从
+		 * /turns?...&messageId= 取（宿主侧从 assistant/message 事件抄的），取不到就手填。
+		 */
+		function SaveToMemoryAction(props) {
+			const sid = String(props?.sessionId || "");
+			const mid = String(props?.messageId || "");
+			const [open, setOpen] = react.useState(false);
+			const [target, setTarget] = react.useState("memory");
+			const [text, setText] = react.useState("");
+			const [busy, setBusy] = react.useState(false);
+			const [notice, setNotice] = react.useState("");
+
+			const begin = async () => {
+				setOpen(true);
+				setNotice("");
+				if (!sid || !mid) return;
+				try {
+					const res = await fetchJson(
+						`${API.turns}?sessionId=${encodeURIComponent(sid)}&messageId=${encodeURIComponent(mid)}`,
+					);
+					if (res && res.ok && typeof res.reply === "string" && res.reply.trim()) {
+						setText(res.reply.trim());
+					}
+				} catch {
+					/* 取不到就留空，让人手填 */
+				}
+			};
+
+			const submit = async () => {
+				const content = text.trim();
+				if (!content || busy) return;
+				setBusy(true);
+				try {
+					const res = await fetchJson(API.write, { action: "add", target, content });
+					if (res && res.ok !== false) {
+						const label = saveTargets().find((t) => t.key === target)?.label || target;
+						setNotice(`已存入${label}`);
+						setText("");
+						setOpen(false);
+					} else {
+						setNotice((res && res.error) || "没存进去");
+					}
+				} catch (err) {
+					setNotice(`没存进去：${err?.message || err}`);
+				} finally {
+					setBusy(false);
+				}
+			};
+
+			if (!sid) return null;
+			const btn = {
+				fontSize: T.font.xs,
+				color: T.color.textTertiary,
+				background: "transparent",
+				border: "none",
+				padding: `${T.space[1]} ${T.space[3]}`,
+				borderRadius: T.radius.sm,
+				cursor: "pointer",
+			};
+			const field = {
+				fontSize: T.font.xs,
+				color: T.color.text,
+				background: T.color.bgLayer1,
+				border: `1px solid ${T.border.subtle}`,
+				borderRadius: T.radius.sm,
+				padding: T.space[3],
+				width: "100%",
+				boxSizing: "border-box",
+				fontFamily: "inherit",
+				resize: "vertical",
+			};
+
+			return h(
+				"span",
+				{ "data-dsh-muninn-save": "", style: { display: "inline-flex", alignItems: "center", gap: T.space[2] } },
+				h("button", withFocus({ style: btn, title: "把这条回复存入记忆", onClick: begin }), notice || "存记忆"),
+				open
+					? h(
+							"span",
+							{
+								style: {
+									display: "flex",
+									flexDirection: "column",
+									gap: T.space[3],
+									position: "absolute",
+									zIndex: 30,
+									right: 0,
+									width: "320px",
+									marginTop: T.space[4],
+									padding: T.space[5],
+									background: T.color.bgBase,
+									border: `1px solid ${T.border.base}`,
+									borderRadius: T.radius.md,
+									boxShadow: T.shadow.pop,
+								},
+							},
+							h(
+								"span",
+								{ style: { display: "flex", gap: T.space[2] } },
+								saveTargets().map((t) =>
+									h(
+										"button",
+										withFocus({
+											key: t.key,
+											style: {
+												...btn,
+												color: target === t.key ? T.color.text : T.color.textTertiary,
+												background: target === t.key ? T.color.fillQuiet : "transparent",
+											},
+											onClick: () => setTarget(t.key),
+										}),
+										t.label,
+									),
+								),
+							),
+							h("textarea", {
+								style: { ...field, minHeight: "72px" },
+								value: text,
+								placeholder: "写一句要记住的结论（留空就手填）",
+								onInput: (e) => setText(e.target?.value ?? ""),
+							}),
+							h(
+								"span",
+								{ style: { display: "flex", gap: T.space[3], justifyContent: "flex-end" } },
+								h("button", withFocus({ style: btn, onClick: () => setOpen(false) }), "取消"),
+								h(
+									"button",
+									withFocus({ style: { ...btn, color: T.color.brand }, onClick: () => void submit() }),
+									busy ? "保存中…" : "保存",
+								),
+							),
+						)
+					: null,
+			);
+		}
+
 		function registerMemoryEntrypoints(ctx) {
 			const slots = ctx.slots;
 			if (!slots || typeof slots.inject !== "function" || typeof slots.register !== "function") return () => {};
@@ -10150,6 +10297,29 @@ window.__ModuleLoader__.load({
 							);
 						} catch (err) {
 							console.warn("[dsh-muninn] turnTail registration failed:", err);
+							return () => {};
+						}
+					}),
+				);
+			} catch {
+				/* 宿主没有该 slot 时跳过 */
+			}
+			/* 0.26.0 A2：一键存入。assistant-actions 也是 list slot，props 只有 sessionId/messageId。 */
+			try {
+				disposers.push(
+					slots.inject("conversation.chat.assistant-actions", () => {
+						try {
+							return slots.register(
+								{
+									name: "conversation.chat.assistant-actions",
+									id: "muninn-save",
+									order: 30,
+									inject: (sessionId) => ({ sessionId }),
+								},
+								SaveToMemoryAction,
+							);
+						} catch (err) {
+							console.warn("[dsh-muninn] assistant-actions registration failed:", err);
 							return () => {};
 						}
 					}),
@@ -11385,7 +11555,7 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar };
+		exports.__test = { PAGE_SIZE, sameState, SkillsView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
 		return module.exports;
 	},
 });

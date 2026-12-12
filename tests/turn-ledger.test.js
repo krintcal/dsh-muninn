@@ -227,3 +227,68 @@ test('/turns 参与 ETag 协商：同回合重复请求回 304', async () => {
   assert.equal(second.statusCode, 304);
   assert.equal(second.body, '');
 });
+
+/* -------------------- A2：回复正文捕获 + 一键存入候选正文 -------------------- */
+
+test('extractReplyText 支持字符串与 block 数组，只取 text 块', async () => {
+  const { extractReplyText } = await import('../src/turn-ledger.js');
+  assert.equal(extractReplyText({ content: 'plain' }), 'plain');
+  assert.equal(
+    extractReplyText({ content: [{ type: 'text', text: 'a' }, { type: 'tool-call' }, { type: 'text', text: 'b' }] }),
+    'a\nb',
+  );
+  assert.equal(extractReplyText({ content: [{ type: 'text', text: 'only' }] }), 'only');
+  assert.equal(extractReplyText({}), '');
+  assert.equal(extractReplyText(null), '');
+});
+
+test('extractReplyText 截断到上限，避免把整篇塞进内存账本', async () => {
+  const { extractReplyText } = await import('../src/turn-ledger.js');
+  const out = extractReplyText({ content: 'x'.repeat(9000) });
+  assert.equal(out.length, 4000);
+});
+
+test('assistant/message 落进 replyText；缺 id 或空正文则不记', () => {
+  const L = createTurnLedger();
+  const msg = (id, content) => ({
+    type: 'assistant/message', seq: 5, data: { turn: 4, step: 1, message: { id, content } },
+  });
+  L.observe(S, msg('m1', [{ type: 'text', text: '结论：先收敛存量再降额度' }]));
+  assert.equal(L.replyText('session-a', 'm1'), '结论：先收敛存量再降额度');
+  L.observe(S, msg('', 'no id'));
+  L.observe(S, msg('m2', []));
+  assert.equal(L.replyText('session-a', 'm2'), '');
+  assert.equal(L.replyText('session-a', 'unknown'), '');
+  assert.equal(L.replyText('other-session', 'm1'), '', '会话之间不串');
+});
+
+test('回复正文不影响记忆读写账（两条独立通道）', () => {
+  const L = createTurnLedger();
+  L.observe(S, { type: 'assistant/message', data: { turn: 1, message: { id: 'm1', content: 'hi' } } });
+  assert.equal(L.forSession('session-a').length, 0, '回复不该被当成记忆动作');
+});
+
+test('/turns 带 messageId 时回 reply；不带则不回该字段', async () => {
+  const L = createTurnLedger();
+  L.observe(S, { type: 'assistant/message', data: { turn: 1, message: { id: 'mid-9', content: '一条结论' } } });
+  const route = await turnsRoute(L);
+
+  const withId = fakeRes();
+  await route.handler(fakeReq('/api/dsh-memory-notes/turns?sessionId=session-a&turn=1&messageId=mid-9'), withId);
+  const a = JSON.parse(withId.body);
+  assert.equal(a.reply, '一条结论');
+  assert.equal(a.messageId, 'mid-9');
+
+  const withoutId = fakeRes();
+  await route.handler(fakeReq('/api/dsh-memory-notes/turns?sessionId=session-a&turn=1'), withoutId);
+  const b = JSON.parse(withoutId.body);
+  assert.equal(b.reply, undefined);
+  assert.equal(b.messageId, undefined);
+});
+
+test('/turns 命中不了的 messageId 回空串（客户端退化为手填）', async () => {
+  const route = await turnsRoute(createTurnLedger());
+  const res = fakeRes();
+  await route.handler(fakeReq('/api/dsh-memory-notes/turns?sessionId=s&turn=1&messageId=nope'), res);
+  assert.equal(JSON.parse(res.body).reply, '');
+});
