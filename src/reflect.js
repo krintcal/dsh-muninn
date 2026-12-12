@@ -124,9 +124,9 @@ export function createReflector({ db, engineConfig, suggestions, auxModel, store
   }
 
   async function reflect({ topic = '', enqueueSuggestions = false, deliveryMode } = {}) {
-    if (!db) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0 };
+    if (!db) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0, skipped: 0 };
     const facts = db.listFacts(200);
-    if (facts.length === 0) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0 };
+    if (facts.length === 0) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0, skipped: 0 };
 
     let mode = 'local';
     let insights = null;
@@ -148,6 +148,7 @@ export function createReflector({ db, engineConfig, suggestions, auxModel, store
 
     let enqueued = 0;
     let autoWritten = 0;
+    let skipped = 0;
     if (enqueueSuggestions) {
       for (const ins of insights.slice(0, 3)) {
         const text = ins.summary.replace(/§/g, ' ').trim();
@@ -159,9 +160,13 @@ export function createReflector({ db, engineConfig, suggestions, auxModel, store
             const res = store.add(target, text);
             if (res && res.success !== false && !String(res.message || '').includes('already exists')) {
               autoWritten += 1;
+            } else {
+              // 0.26.0：被写入门拦下或已存在的，如实计数，不再静默无痕。
+              skipped += 1;
             }
           } catch {
-            /* 近似重复或配额约束时静默跳过，不污染记忆库 */
+            // 近似重复或配额约束时不污染记忆库，但要让调用方看得见被拒了几条。
+            skipped += 1;
           }
         } else if (suggestions && typeof suggestions.enqueue === 'function') {
           try {
@@ -174,7 +179,7 @@ export function createReflector({ db, engineConfig, suggestions, auxModel, store
       }
     }
 
-    return { mode, factsAnalyzed: facts.length, insights, enqueued, autoWritten };
+    return { mode, factsAnalyzed: facts.length, insights, enqueued, autoWritten, skipped };
   }
 
   return { reflect };
