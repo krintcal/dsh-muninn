@@ -19,6 +19,7 @@ import { createPendingStore } from './src/pending.js';
 import { createCurator } from './src/curator.js';
 import { createMetaStore } from './src/meta.js';
 import { createSoulStore } from './src/soul.js';
+import { createSkillCases } from './src/skill-cases.js';
 import { createNudgeScheduler } from './src/nudge.js';
 import { createReviewLog } from './src/review-log.js';
 import { loadReviewState, reviewStatus } from './src/review-state.js';
@@ -557,12 +558,16 @@ export function apply(ctx, config = {}) {
   // Phase 3：技能写入（自我进化的「写」半边；读的技能索引仍由 DSH 自带 skills 提供方负责）。
   // 提前创建以便左侧栏「记忆」面板的「技能」视图复用同一份 SkillLibrary 实例。
   let library;
+  let skillCases;
   if (config.skillsEnabled !== false) {
+    const skillsDir = resolveSkillsDir(config);
     library = createSkillLibrary({
-      dir: resolveSkillsDir(config),
+      dir: skillsDir,
       usageFile: path.join(store.dir, 'skill-usage.json'),
       strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
     });
+    // B1：用例集随技能目录走（skills/<name>/cases.jsonl）。
+    skillCases = createSkillCases({ root: skillsDir });
   }
 
   // 左侧栏「记忆」面板的宿主半边（可选服务 webServer，CLI 宿主没有就自动跳过）。
@@ -577,6 +582,7 @@ export function apply(ctx, config = {}) {
       soul,
       memoryManager,
       library,
+      skillCases,
       settings: settingsStore,
       ruminator,
       gateway,

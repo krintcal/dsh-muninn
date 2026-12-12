@@ -20,6 +20,7 @@ import { buildImportBundle } from './importers.js';
 import { findConflictGroups } from './conflicts.js';
 import { buildConstellationGraph } from './graph.js';
 import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
+import { adoptionVerdict, scoreSkill } from './skill-score.js';
 import { searchMemory } from './search.js';
 import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
@@ -109,7 +110,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -688,7 +689,41 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           const skill = library.read(name);
           if (!skill) return { ok: false, error: `skill ${name} not found` };
           const history = typeof library.listHistory === 'function' ? library.listHistory(name) : [];
-          return { ok: true, name: skill.name, text: skill.text, path: skill.path, history };
+          const cases = skillCases ? skillCases.list(name) : [];
+          const score = skillCases && typeof scoreSkill === 'function'
+            ? scoreSkill({ text: skill.text, cases }).score
+            : undefined;
+          return { ok: true, name: skill.name, text: skill.text, path: skill.path, history, cases, score };
+        }
+        /* B1：用例集增删查。 */
+        if (input.action === 'case_list') {
+          if (!skillCases) return { ok: false, error: 'cases are disabled' };
+          return { ok: true, name, cases: skillCases.list(name) };
+        }
+        if (input.action === 'case_add') {
+          if (!skillCases) return { ok: false, error: 'cases are disabled' };
+          const result = skillCases.add(name, input.case ?? input);
+          if (result.success === false) return { ok: false, error: result.error ?? 'add case failed' };
+          return { ok: true, name, case: result.case, cases: skillCases.list(name) };
+        }
+        if (input.action === 'case_remove') {
+          if (!skillCases) return { ok: false, error: 'cases are disabled' };
+          const result = skillCases.remove(name, input.id);
+          if (result.success === false) return { ok: false, error: result.error ?? 'remove case failed' };
+          return { ok: true, name, cases: skillCases.list(name) };
+        }
+        /* B2(a)：离线代理分。给了 draft 就评草案，否则评当前 SKILL.md。 */
+        if (input.action === 'score') {
+          if (!skillCases) return { ok: false, error: 'cases are disabled' };
+          const cases = skillCases.list(name);
+          const current = library.read(name);
+          if (!current) return { ok: false, error: `skill ${name} not found` };
+          const proposal = typeof input.text === 'string' && input.text.trim() ? input.text : '';
+          const base = scoreSkill({ text: current.text, cases });
+          if (!proposal) return { ok: true, name, current: base, cases: cases.length, proxyOnly: true };
+          const next = scoreSkill({ text: proposal, cases, previousText: current.text });
+          const verdict = adoptionVerdict({ current: base, proposal: next });
+          return { ok: true, name, current: base, proposal: next, verdict, cases: cases.length, proxyOnly: true };
         }
         if (input.action === 'pin' || input.action === 'unpin') {
           const result = library.pin(name, input.action === 'pin');
@@ -1301,9 +1336,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');
