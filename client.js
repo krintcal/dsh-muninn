@@ -129,6 +129,7 @@ window.__ModuleLoader__.load({
 			settings: "api/dsh-memory-notes/settings",
 			gateway: "api/dsh-memory-notes/gateway",
 			heartbeat: "api/dsh-memory-notes/heartbeat",
+			turns: "api/dsh-memory-notes/turns",
 		};
 
 		async function fetchJson(url, body) {
@@ -9990,6 +9991,119 @@ window.__ModuleLoader__.load({
 			return layoutFace;
 		}
 
+		/** 回合记忆栏的文案（纯函数，便于测试）。无活动返回空串。 */
+		function turnBarLabel(summary) {
+			const s = summary;
+			if (!s || !s.total) return "";
+			const parts = [];
+			if (s.reads) parts.push(`读 ${s.reads}`);
+			if (s.written) parts.push(`写 ${s.written}`);
+			if (s.rejected) parts.push(`被拒 ${s.rejected}`);
+			return parts.length ? parts.join(" · ") : `${s.total} 次`;
+		}
+
+		/**
+		 * 0.26.0 A1：回合记忆栏。挂在 conversation.chat.turnTail（常显）。
+		 * props 已在 rc.5 实测：{ turn: { turn, status, start:{seq}, end:{seq}, … }, seq, sessionId }
+		 * 只在「这一轮真的动过记忆」时出现，不动就返回 null，不占视觉。
+		 */
+		function TurnMemoryBar(props) {
+			const turnNo = Number(props?.turn?.turn) || 0;
+			const sid = String(props?.sessionId || "");
+			const closed = props?.turn?.status === "closed";
+			const [data, setData] = react.useState(null);
+			const [expanded, setExpanded] = react.useState(false);
+
+			react.useEffect(() => {
+				if (!sid || !turnNo) return undefined;
+				let alive = true;
+				const load = async () => {
+					try {
+						const res = await fetchJson(`${API.turns}?sessionId=${encodeURIComponent(sid)}&turn=${turnNo}`);
+						if (alive && res && res.ok) setData(res);
+					} catch {
+						/* 账本读不到就不显示，绝不打扰对话 */
+					}
+				};
+				void load();
+				if (closed) return () => { alive = false; };
+				const timer = setInterval(() => void load(), 2000);
+				return () => { alive = false; clearInterval(timer); };
+			}, [sid, turnNo, closed]);
+
+			if (!sid || !turnNo) return null;
+			const s = data && data.summary;
+			if (!s || !s.total) return null;
+
+			const label = turnBarLabel(s);
+
+			const chip = {
+				display: "inline-flex",
+				alignItems: "center",
+				gap: T.space[2],
+				fontSize: T.font.xs,
+				color: s.rejected ? T.color.warn : T.color.textTertiary,
+				background: T.color.bgLayer1,
+				border: `1px solid ${T.border.subtle}`,
+				borderRadius: T.radius.pill,
+				padding: `${T.space[1]} ${T.space[4]}`,
+				cursor: "pointer",
+			};
+			const itemRow = {
+				display: "flex",
+				gap: T.space[3],
+				fontSize: T.font.xs,
+				color: T.color.textSecondary,
+				padding: `${T.space[1]} 0`,
+			};
+
+			return h(
+				"div",
+				{ "data-dsh-muninn-turnbar": "", style: { padding: `${T.space[2]} 0` } },
+				h(
+					"button",
+					withFocus({
+						style: chip,
+						title: "这一轮对记忆做了什么；点开看明细",
+						onClick: () => setExpanded(!expanded),
+					}),
+					h("span", null, "记忆"),
+					h("span", { style: { color: T.color.textSecondary } }, label),
+					s.targets && s.targets.length ? h("span", null, `· ${s.targets.join("/")}`) : null,
+				),
+				expanded
+					? h(
+							"div",
+							{ style: { padding: `${T.space[3]} ${T.space[4]}` } },
+							(data.items || []).map((it, i) =>
+								h(
+									"div",
+									{ key: `${it.callId || i}`, style: itemRow },
+									h("span", { style: { color: T.color.textTertiary } }, it.kind === "write" ? "写" : it.kind === "read" ? "读" : "·"),
+									h("span", null, `${it.action}${it.batch ? ` ×${it.count}` : ""}`),
+									it.target ? h("span", { style: { color: T.color.textTertiary } }, it.target) : null,
+									it.ok === false ? h("span", { style: { color: T.color.danger } }, "被拒") : null,
+								),
+							),
+							h(
+								"button",
+								withFocus({
+									style: { ...chip, marginTop: T.space[3] },
+									onClick: () => {
+										try {
+											resolveLayoutFace()?.selectPanel?.(PANEL_ID);
+										} catch {
+											/* 打不开面板就算了 */
+										}
+									},
+								}),
+								"打开记忆面板",
+							),
+						)
+					: null,
+			);
+		}
+
 		function registerMemoryEntrypoints(ctx) {
 			const slots = ctx.slots;
 			if (!slots || typeof slots.inject !== "function" || typeof slots.register !== "function") return () => {};
@@ -10019,6 +10133,30 @@ window.__ModuleLoader__.load({
 			/* 注意：sidebar.toggle.badge 是 single slot 且被宿主占用（replaceRisk shadows-shipped-ui），
 			   注册会抛 "single slot already has a registration"，曾经把 apply 整块打断、dock 都不出现。
 			   待确认数量已经显示在 dock 上，这里不再注册徽标。 */
+			/* 0.26.0 A1：回合记忆栏。turnTail 是 list slot（可共存），常显；
+			   单独 try 包住，注册失败绝不能连带打断上面的 dock。 */
+			try {
+				disposers.push(
+					slots.inject("conversation.chat.turnTail", () => {
+						try {
+							return slots.register(
+								{
+									name: "conversation.chat.turnTail",
+									id: "muninn-memory",
+									order: 20,
+									inject: (sessionId) => ({ sessionId }),
+								},
+								TurnMemoryBar,
+							);
+						} catch (err) {
+							console.warn("[dsh-muninn] turnTail registration failed:", err);
+							return () => {};
+						}
+					}),
+				);
+			} catch {
+				/* 宿主没有该 slot 时跳过 */
+			}
 			return () => {
 				for (const dispose of disposers.splice(0)) {
 					try {
@@ -11247,7 +11385,7 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout };
+		exports.__test = { PAGE_SIZE, sameState, SkillsView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar };
 		return module.exports;
 	},
 });

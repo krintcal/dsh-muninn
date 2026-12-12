@@ -38,6 +38,7 @@ import { createHttpEmbedder } from './src/search.js';
 import { createTracks, primeBranch } from './src/tracks.js';
 import { registerWebPanel } from './src/web.js';
 import { createWriteLog } from './src/write-log.js';
+import { createTurnLedger } from './src/turn-ledger.js';
 import { openMemoryDb } from './src/db.js';
 import { createEngineConfigStore } from './src/engine-config.js';
 import { createSettingsStore } from './src/settings.js';
@@ -211,6 +212,11 @@ export function apply(ctx, config = {}) {
   const meta = createMetaStore(resolved.dir);
   const soul = createSoulStore(resolved.dir, { charLimit: eff.soulCharLimit });
   liveSoul = soul;
+  // 0.26.0 A1：回合记忆账本（纯内存，供聊天区回合记忆栏；不落盘、不进注入）
+  const turnLedger = createTurnLedger();
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() => ctx.on('session/event', (session, event) => turnLedger.observe(session, event), { global: true }));
+  }
   let memDb = null;
   if (config.sqliteEnabled !== false) {
     try {
@@ -575,6 +581,7 @@ export function apply(ctx, config = {}) {
       ruminator,
       gateway,
       heartbeat,
+      turnLedger,
       review: () => {
         if (!scheduler) return { due: false, turns_since: 0, interval: reviewInterval, mode: 'off' };
         const status = reviewStatus(loadReviewState(store.dir), reviewInterval);

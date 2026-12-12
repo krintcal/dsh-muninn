@@ -42,6 +42,7 @@ const ROUTES = {
   settings: '/api/dsh-memory-notes/settings',
   gateway: '/api/dsh-memory-notes/gateway',
   heartbeat: '/api/dsh-memory-notes/heartbeat',
+  turns: '/api/dsh-memory-notes/turns',
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -108,7 +109,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -163,6 +164,25 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
   }
 
   return {
+    /** 0.26.0 A1：某会话某回合的记忆读写账（回合记忆栏用）。只读，不改记忆。 */
+    turns({ sessionId, turn } = {}) {
+      const sid = String(sessionId ?? '').trim();
+      if (!sid) return { ok: false, error: 'sessionId required' };
+      if (!turnLedger || typeof turnLedger.forTurn !== 'function') {
+        return { ok: true, sessionId: sid, turn: Number(turn) || 0, items: [], summary: null, available: false };
+      }
+      const t = Number(turn);
+      if (!Number.isFinite(t)) return { ok: false, error: 'turn must be a number' };
+      return {
+        ok: true,
+        sessionId: sid,
+        turn: t,
+        available: true,
+        items: turnLedger.forTurn(sid, t),
+        summary: turnLedger.summary(sid, t),
+      };
+    },
+
     state() {
       const targets = {};
       const conflicts = [];
@@ -933,6 +953,31 @@ function isJsonContentType(value) {
   return typeof value === 'string' && value.trim().toLowerCase().startsWith('application/json');
 }
 
+/**
+ * 0.26.0 A1：GET /turns?sessionId=…&turn=…
+ * 沿用与其余路由一致的鉴权/回环/方法校验；参数走 query，故单独一个 handler。
+ */
+function turnsRouteHandler(api, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      if (String(req.method ?? '').toUpperCase() !== 'GET') {
+        writeJson(res, 405, { ok: false, error: `method ${req.method} not allowed` });
+        return;
+      }
+      const params = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams;
+      const out = api.turns({ sessionId: params.get('sessionId'), turn: params.get('turn') });
+      writeJson(res, out.ok === false ? 400 : 200, out, { req, cacheable: true });
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
 function handler(api, fn, method, authorize) {
   return async (req, res) => {
     try {
@@ -1235,6 +1280,7 @@ export function buildRoutes(api, options = {}) {
     { kind: 'exact', path: ROUTES.settings, handler: settingsRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.gateway, handler: gatewayRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.heartbeat, handler: heartbeatRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.turns, handler: turnsRouteHandler(api, authorize) },
   ];
 }
 
@@ -1246,9 +1292,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');
