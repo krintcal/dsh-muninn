@@ -5947,6 +5947,13 @@ window.__ModuleLoader__.load({
 				}
 			}, []);
 
+			// 打开回测页签就自动读一次：三个下拉不该先点按钮才有内容。
+			react.useEffect(() => {
+				if (activeTab !== "backtest") return;
+				if (btOptions || btLoading) return;
+				void loadBacktestOptions({});
+			}, [activeTab, btOptions, btLoading, loadBacktestOptions]);
+
 			const persistSettings = react.useCallback(
 				async (nextForm, { prevSnap = null, toast = "" } = {}) => {
 					if (!nextForm) return;
@@ -6699,6 +6706,17 @@ window.__ModuleLoader__.load({
 													applyImmediate({ backtestModel: value, backtestEffort: "" });
 													void loadBacktestOptions({ provider: form?.backtestProvider || "", model: value });
 												},
+											),
+											// 目录拿不到时（provider 不上报 catalog）仍然要能跑：手填模型 id。
+											h(
+												"input",
+												withFocus({
+													value: (form && form.backtestModel) || "",
+													"aria-label": "手填回测模型 id",
+													placeholder: "或手填模型 id，如 deepseek-v4-flash",
+													style: numInput,
+													onChange: (e) => applyImmediate({ backtestModel: e.target.value.trim() }),
+												}),
 											),
 											renderSelect(
 												"backtestEffort",

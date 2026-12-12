@@ -945,6 +945,8 @@ test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按
 	// UiSwitch 是函数组件，textOf 不展开它；总开关的存在性用源码断言。
 	const clientSrc = fs.readFileSync(new URL("../client.js", import.meta.url), "utf8");
 	assert.ok(clientSrc.includes('renderToggle("backtestEnabled"'), "要有 backtestEnabled 总开关");
+	assert.ok(clientSrc.includes('手填回测模型 id'), "目录为空时要能手填模型 id，否则永远配不起来");
+	assert.ok(/activeTab !== "backtest"[\s\S]{0,200}loadBacktestOptions/.test(clientSrc), "打开页签要自动读一次选项");
 	assert.ok(clientSrc.includes('action: "backtest_options"'), "选项要从宿主 backtest_options 拿");
 	// UiField 同样是函数组件，label 不进 textOf；三个下拉的存在性走源码断言。
 	for (const key of ["backtestProvider", "backtestModel", "backtestEffort"]) {
