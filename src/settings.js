@@ -20,6 +20,12 @@ export const DEFAULT_SETTINGS = {
 
   // 1b. 注入预算（0.26.0 新增）：管每轮真正进上下文的字符数，与存储额度分离。
   // key 存 4000 但只注 2200；超总预算时按 memory > user > key 顺序截断。
+  // 1c. 真回测（0.26.0 新增）：走宿主 llm 服务，插件不存凭据；默认关。
+  backtestEnabled: false,
+  backtestProvider: '',
+  backtestModel: '',
+  backtestEffort: 'off',
+
   injectBudgetChars: 9000,
   keyInjectCharLimit: 2200,
   soulCharLimit: 3000,
@@ -74,6 +80,7 @@ const INT_BOUNDS = {
 };
 
 const BOOL_KEYS = [
+  'backtestEnabled',
   'autoEvictOnLimit',
   'autoPrefetch',
   'autoExtract',
@@ -98,6 +105,10 @@ function sanitizePatch(raw) {
   }
   for (const key of BOOL_KEYS) {
     if (typeof raw[key] === 'boolean') out[key] = raw[key];
+  }
+  // 0.26.0：回测的 provider / model / effort 都是字符串，空串表示「用宿主的默认选择」。
+  for (const key of ['backtestProvider', 'backtestModel', 'backtestEffort']) {
+    if (typeof raw[key] === 'string') out[key] = raw[key].slice(0, 200);
   }
   if (raw.approvalMode === 'ask' || raw.approvalMode === 'auto') {
     out.approvalMode = raw.approvalMode;

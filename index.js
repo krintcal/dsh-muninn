@@ -20,6 +20,8 @@ import { createCurator } from './src/curator.js';
 import { createMetaStore } from './src/meta.js';
 import { createSoulStore } from './src/soul.js';
 import { createSkillCases } from './src/skill-cases.js';
+import { createBacktestModel, describeBacktestModel } from './src/backtest-llm.js';
+import { runBacktest } from './src/skill-backtest.js';
 import { createNudgeScheduler } from './src/nudge.js';
 import { createReviewLog } from './src/review-log.js';
 import { loadReviewState, reviewStatus } from './src/review-state.js';
@@ -59,6 +61,8 @@ import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
 export const name = 'memory-notes';
 export const inject = ['tools', 'systemPrompt'];
+/** llm 是可选的：没有它插件照跑，只是真回测跑不了。 */
+export const optional = ['llm'];
 
 /** 本机桌面端会设置 DSH_PROFILE_DIR（如 …/profiles/desktop）；只设 DSH_PROFILE 时按约定推导。 */
 function resolveProfileDir() {
@@ -570,6 +574,47 @@ export function apply(ctx, config = {}) {
     skillCases = createSkillCases({ root: skillsDir });
   }
 
+  /**
+   * B2(b) 的模型通道：全程走宿主已配好的 provider，插件不碰凭据。
+   * 拿不到 llm 服务就让 backtester 保持 null，面板会显示「回测通道还没接上」。
+   */
+  function readLlm() {
+    try {
+      return ctx.get?.('llm') ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildBacktester() {
+    const llm = readLlm();
+    const channel = createBacktestModel(llm, {
+      provider: settings.get?.().backtestProvider ?? '',
+      model: settings.get?.().backtestModel ?? '',
+      effort: settings.get?.().backtestEffort ?? 'off',
+    });
+    if (!channel.available || typeof channel.callModel !== 'function') return null;
+    return channel;
+  }
+
+  /** 面板要的下拉数据：provider / 模型 / 强度。列表全部来自宿主，插件不存凭据。 */
+  async function backtestOptions(select = {}) {
+    const live = settings.get?.() ?? {};
+    return describeBacktestModel(readLlm(), {
+      provider: select.provider || live.backtestProvider || '',
+      model: select.model || live.backtestModel || '',
+      effort: select.effort || live.backtestEffort || 'off',
+    });
+  }
+
+  /** 真回测的执行器：把宿主的 callModel 塞进引擎。没通道就明确拒绝，不假装跑过。 */
+  async function backtester(input) {
+    const channel = buildBacktester();
+    if (!channel) return { ok: false, error: '回测通道还没接上（宿主没有可用的 llm 服务，或还没选模型）' };
+    if (!channel.provider || !channel.model) return { ok: false, error: '还没选回测用的 provider / 模型' };
+    return runBacktest({ ...input, callModel: channel.callModel });
+  }
+
   // 左侧栏「记忆」面板的宿主半边（可选服务 webServer，CLI 宿主没有就自动跳过）。
   if (config.webPanelEnabled !== false) {
     registerWebPanel(ctx, {
@@ -583,6 +628,8 @@ export function apply(ctx, config = {}) {
       memoryManager,
       library,
       skillCases,
+      backtester,
+      backtestOptions,
       settings: settingsStore,
       ruminator,
       gateway,

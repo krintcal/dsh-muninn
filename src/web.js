@@ -111,7 +111,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -713,6 +713,17 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           if (result.success === false) return { ok: false, error: result.error ?? 'remove case failed' };
           return { ok: true, name, cases: skillCases.list(name) };
         }
+        /* B2(b) 的选项：provider / 模型清单 / 强度档位，全部问宿主要。 */
+        if (input.action === 'backtest_options') {
+          if (typeof backtestOptions !== 'function') {
+            return { ok: false, error: '宿主没有可用的 llm 服务' };
+          }
+          const options = await backtestOptions({ provider: input.provider, model: input.model, effort: input.effort });
+          return options && options.available === false
+            ? { ok: false, error: options.reason || '宿主没有可用的 llm 服务', options }
+            : { ok: true, options };
+        }
+
         /* B2(b)：真回测。不带 confirm 只报「本次约 N 次调用」，一次模型都不调。 */
         if (input.action === 'backtest') {
           if (!skillCases) return { ok: false, error: 'cases are disabled' };
@@ -1362,9 +1373,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, backtestOptions, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');
