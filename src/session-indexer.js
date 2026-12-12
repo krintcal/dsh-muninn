@@ -56,10 +56,41 @@ function extractMessageText(obj) {
   return '';
 }
 
+/**
+ * DSH 的 session.v4.jsonl.zstd 是**多个 zstd frame 顺序拼接**的（每次追加写一帧）。
+ * zlib.zstdDecompressSync 只解第一帧就停，于是整个会话只能读到开头那行 session 头，
+ * 一条消息都索引不进去 —— search_sessions 会长期是空的。
+ * 所以按 frame magic 切段逐帧解，再拼回完整 JSONL。
+ */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+
+export function decompressSessionBuffer(buf) {
+  const offsets = [];
+  let at = 0;
+  while (true) {
+    const found = buf.indexOf(ZSTD_MAGIC, at);
+    if (found === -1) break;
+    offsets.push(found);
+    at = found + 4;
+  }
+  // 没有 magic（不是 zstd）或只有一帧：直接整块解，失败就抛给上层跳过这个文件。
+  if (offsets.length <= 1) return zlib.zstdDecompressSync(buf).toString('utf8');
+  const parts = [];
+  for (let i = 0; i < offsets.length; i += 1) {
+    const end = i + 1 < offsets.length ? offsets[i + 1] : buf.length;
+    try {
+      parts.push(zlib.zstdDecompressSync(buf.subarray(offsets[i], end)).toString('utf8'));
+    } catch {
+      /* 尾部可能是写到一半的帧：丢掉这一帧，别把整个会话废掉 */
+    }
+  }
+  return parts.join('');
+}
+
 function parseSessionFile(filePath, sessionId) {
   const rawBuf = fs.readFileSync(filePath);
   const text = filePath.endsWith('.zstd') || filePath.endsWith('.zst')
-    ? zlib.zstdDecompressSync(rawBuf).toString('utf8')
+    ? decompressSessionBuffer(rawBuf)
     : rawBuf.toString('utf8');
 
   const lines = text.split('\n');
