@@ -147,3 +147,28 @@ test('describeBacktestModel：没有 llm 服务时如实报不可用', async () 
   assert.deepEqual(out.providers, []);
   assert.deepEqual(out.efforts, []);
 });
+
+test('describeBacktestModel：跳过没有模型的 provider（未配 key 的目录是空的）', async () => {
+  const llm = {
+    listProviders: () => [{ id: 'empty-one', name: 'Empty' }, { id: 'real-one', name: 'Real' }],
+    listModels: async (p) => (p === 'real-one' ? [{ id: 'm1', name: 'M1', provider: p }] : []),
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off', name: 'Off' }] } }),
+    stream: () => (async function* () {})(),
+  };
+  const out = await describeBacktestModel(llm, {});
+  assert.equal(out.selectedProvider, 'real-one', '不能盲取第一个 provider');
+  assert.equal(out.selectedModel, 'm1');
+  assert.deepEqual(out.providers.map((p) => p.modelCount), [0, 1], '要把每个 provider 的模型数报出来便于诊断');
+});
+
+test('describeBacktestModel：显式指定的 provider 优先，即使它是空的', async () => {
+  const llm = {
+    listProviders: () => [{ id: 'empty-one', name: 'Empty' }, { id: 'real-one', name: 'Real' }],
+    listModels: async (p) => (p === 'real-one' ? [{ id: 'm1', name: 'M1', provider: p }] : []),
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'off', name: 'Off' }] } }),
+    stream: () => (async function* () {})(),
+  };
+  const out = await describeBacktestModel(llm, { provider: 'empty-one' });
+  assert.equal(out.selectedProvider, 'empty-one', '用户选了就尊重，不偷偷换掉');
+  assert.deepEqual(out.models, []);
+});

@@ -196,15 +196,23 @@ export async function describeBacktestModel(llm, select = {}) {
     return { available: false, reason: channel.reason, providers: [], models: [], efforts: [] };
   }
   const providers = channel.listProviders();
-  const selectedProvider = select.provider || providers[0]?.id || '';
-  const models = selectedProvider ? await channel.listModelsAsync(selectedProvider) : [];
+  // 没配 key 的 provider 目录是空的（实测 deepseek-official 在未配置时返回 0 个模型）。
+  // 所以不能盲取第一个 provider，要挑真有模型的那个，否则面板下拉全是空的。
+  const catalogs = new Map();
+  for (const p of providers) {
+    catalogs.set(p.id, await channel.listModelsAsync(p.id));
+  }
+  const explicit = typeof select.provider === 'string' && select.provider ? select.provider : '';
+  const firstNonEmpty = providers.find((p) => (catalogs.get(p.id) ?? []).length > 0)?.id ?? '';
+  const selectedProvider = explicit || firstNonEmpty || providers[0]?.id || '';
+  const models = catalogs.get(selectedProvider) ?? [];
   const selectedModel = select.model || models[0]?.id || '';
   const efforts = await channel.listEffortsAsync(selectedProvider, selectedModel);
   const selectedEffort = efforts.some((e) => e.id === select.effort) ? select.effort : efforts[0]?.id || 'off';
   return {
     available: true,
     reason: '',
-    providers,
+    providers: providers.map((p) => ({ ...p, modelCount: (catalogs.get(p.id) ?? []).length })),
     selectedProvider,
     models,
     selectedModel,
