@@ -149,3 +149,31 @@ test('createSoulStore 支持传入 charLimit', () => {
   const soul = createSoulStore(dir, { charLimit: 1200 });
   assert.equal(soul.get().limit, 1200);
 });
+
+/* --------------------- planInjection：面板与渲染共用同一口径 --------------------- */
+
+test('planInjection 报出每轨 injected/stored/dropped/cap，与渲染口径一致', async () => {
+  const { planInjection } = await import('../src/snapshot.js');
+  const { layout, store } = fixture({ keyCharLimit: 4000 });
+  store.add('memory', 'm'.repeat(300));
+  const long = 'k'.repeat(900);
+  for (let i = 0; i < 4; i += 1) store.add('key', `${long}${i} [branch:main]`);
+
+  const plan = planInjection({
+    store, targets: ['memory', 'user', 'key'], branch: 'main', injectBudget: 9000, keyInjectCap: 2200,
+  });
+  assert.equal(plan.perTarget.memory.injected ?? plan.perTarget.memory.chars, 300);
+  assert.ok(plan.perTarget.key.chars <= 2200, 'key 注入不得超上限');
+  assert.ok(plan.perTarget.key.total > plan.perTarget.key.chars, '存量应大于注入量');
+  assert.ok(plan.perTarget.key.dropped > 0);
+  assert.equal(plan.perTarget.key.cap, 2200);
+  assert.equal(plan.droppedTotal, plan.perTarget.key.dropped);
+  assert.equal(plan.usedChars, plan.perTarget.memory.chars + plan.perTarget.user.chars + plan.perTarget.key.chars);
+});
+
+test('planInjection 无 store 时不抛错', async () => {
+  const { planInjection } = await import('../src/snapshot.js');
+  const plan = planInjection({ targets: ['memory'] });
+  assert.equal(plan.usedChars, 0);
+  assert.equal(plan.droppedTotal, 0);
+});

@@ -2010,7 +2010,7 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function TrackSection({ target, title: heading, hint, view, pinnedList, expiryMap, tempMap, onPin, busyKey, savedKey, onWrite, onAdd, onEditingChange, onDeleted, limit, onMore }) {
+		function TrackSection({ target, title: heading, hint, view, pinnedList, expiryMap, tempMap, onPin, busyKey, savedKey, onWrite, onAdd, onEditingChange, onDeleted, limit, onMore, injectInfo }) {
 			const [tempFilter, setTempFilter] = react.useState("all");
 			const entries = Array.isArray(view.entries) ? view.entries : [];
 			const pinnedSet = new Set(Array.isArray(pinnedList) ? pinnedList : []);
@@ -2071,6 +2071,16 @@ window.__ModuleLoader__.load({
 								})
 							: null,
 						h("span", { style: muted, title: view.usage }, `${keyed.length}${tempFilter !== "all" ? `/${entries.length}` : ""} 条 · ${view.percent}%`),
+						view.percent > 100
+							? h("span", { style: { ...muted, color: T.color.danger, fontWeight: T.weight.semibold }, title: "存量已超存储额度：新写入会被预算闸拦住，先收敛存量" }, "超额")
+							: null,
+						injectInfo
+							? h(
+									"span",
+									{ style: muted, title: `本轮真正进上下文 ${injectInfo.injected} 字符${injectInfo.cap ? `（上限 ${injectInfo.cap}）` : ""}${injectInfo.dropped ? `；另有 ${injectInfo.dropped} 条未注入，可用 search 取回` : ""}` },
+									`· 注入 ${injectInfo.injected}${injectInfo.dropped ? ` (未注 ${injectInfo.dropped})` : ""}`,
+								)
+							: null,
 					),
 				),
 				h("div", { style: { ...row, marginBottom: T.space[5] } }, h("div", { style: thinTrack }, h("div", { style: barFill(view.percent) }))),
@@ -9506,6 +9516,7 @@ window.__ModuleLoader__.load({
 											onDeleted: handleDeleted,
 											limit: pageLimit,
 											onMore: () => setPageLimit(pageLimit + PAGE_SIZE),
+											injectInfo: state.inject && state.inject.perTarget ? state.inject.perTarget[activeKey] : null,
 										})
 									: null,
 								h(SuggestionsSection, { items: state.suggestions, busy, onDecide: onSuggest }),

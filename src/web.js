@@ -20,6 +20,7 @@ import { findConflictGroups } from './conflicts.js';
 import { buildConstellationGraph } from './graph.js';
 import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
 import { searchMemory } from './search.js';
+import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
 import { querySessionIndex, syncSessionIndex } from './session-indexer.js';
 import { computeTemperature } from './meta.js';
@@ -179,6 +180,32 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       const temperature = {};
       const nowMs = Date.now();
       const halfLifeDays = Number(settings?.get?.()?.decayHalfLifeDays) || 30;
+      // 0.26.0：把「本轮注入多少 / 丢了多少」也报给面板，口径与真实注入共用 planInjection。
+      let inject = null;
+      try {
+        const st = settings?.get?.() ?? {};
+        const snapshotTargets = (store?.targets ?? []).filter((t) => ['memory', 'user', 'key'].includes(t));
+        const plan = planInjection({
+          store,
+          targets: snapshotTargets,
+          injectBudget: st.injectBudgetChars,
+          keyInjectCap: st.keyInjectCharLimit,
+        });
+        const perTarget = {};
+        for (const [t, info] of Object.entries(plan.perTarget)) {
+          perTarget[t] = { injected: info.chars, stored: info.total, dropped: info.dropped, cap: Number.isFinite(info.cap) ? info.cap : null };
+        }
+        inject = {
+          budget: st.injectBudgetChars ?? null,
+          keyCap: st.keyInjectCharLimit ?? null,
+          soulCap: st.soulCharLimit ?? null,
+          used: plan.usedChars,
+          dropped: plan.droppedTotal,
+          perTarget,
+        };
+      } catch {
+        /* 注入规划失败不影响面板其余部分 */
+      }
       if (meta && typeof meta.isPinned === 'function') {
         for (const target of Object.keys(targets)) {
           const entries = targets[target].entries ?? [];
@@ -217,6 +244,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
         ...(ruminate ? { ruminate } : {}),
         ...(recall && recall.count > 0 ? { lastRecall: recall } : {}),
         ...(engine ? { engine: { provider: memoryManager.provider.name, ...engine } } : {}),
+        ...(inject ? { inject } : {}),
         pending: pendingItems(),
         suggestions: suggestionItems(),
         review: reviewView(),

@@ -81,6 +81,39 @@ function loadEntries(store, target) {
 }
 
 /**
+ * 0.26.0：算出「本轮各轨注入多少、丢了多少」。渲染与面板共用同一份规划，避免两边口径分叉。
+ * 返回 { perTarget: { [target]: { kept, dropped, cap, chars, total } }, droppedTotal, usedChars }
+ */
+export function planInjection({ store, targets = ['memory', 'user'], branch, activePaths, injectBudget, keyInjectCap } = {}) {
+  const perTarget = {};
+  let remaining = Number.isFinite(injectBudget) && injectBudget > 0 ? injectBudget : Infinity;
+  const ordered = [
+    ...INJECT_PRIORITY.filter((t) => targets.includes(t)),
+    ...targets.filter((t) => !INJECT_PRIORITY.includes(t)),
+  ];
+  let droppedTotal = 0;
+  let usedChars = 0;
+  for (const target of ordered) {
+    let entries = [];
+    try {
+      entries = loadEntries(store, target);
+      if (target === 'key') entries = filterKeyEntries(entries, branch, activePaths);
+    } catch (error) {
+      console.warn(`[memory-notes] failed to load ${target} snapshot: ${error?.message ?? error}`);
+    }
+    const own = target === 'key' && Number.isFinite(keyInjectCap) && keyInjectCap > 0 ? keyInjectCap : Infinity;
+    const { kept, dropped } = clipEntriesToBudget(entries, Math.min(own, remaining));
+    const chars = kept.length ? kept.reduce((s, e, i) => s + (i ? ENTRY_SEP.length : 0) + e.length, 0) : 0;
+    const total = entries.length ? entries.reduce((s, e, i) => s + (i ? ENTRY_SEP.length : 0) + e.length, 0) : 0;
+    perTarget[target] = { kept, dropped, cap: own, chars, total };
+    droppedTotal += dropped;
+    usedChars += chars;
+    if (Number.isFinite(remaining)) remaining = Math.max(0, remaining - chars);
+  }
+  return { perTarget, droppedTotal, usedChars };
+}
+
+/**
  * 现算快照。任何存储异常都退化为跳过该段；调用方（index.js）再包一层 try/catch。
  * `branch` 显式传入时优先（测试/宿主已知分支），否则读 tracks 的分支缓存并在后台刷新。
  */
@@ -95,37 +128,15 @@ export function renderLiveSnapshot({ store, layout, branch, activePaths, review,
     void primeBranch(cwd).catch(() => undefined);
   }
 
-  // 0.26.0：先按优先级给各轨分配注入预算，再渲染。
-  // key 有独立的注入上限（存 4000 只注 2200）；总预算超了从优先级最低的轨开始砍。
-  const perTargetCap = {};
-  let remaining = Number.isFinite(injectBudget) && injectBudget > 0 ? injectBudget : Infinity;
-  const ordered = [...INJECT_PRIORITY.filter((t) => targets.includes(t)), ...targets.filter((t) => !INJECT_PRIORITY.includes(t))];
-  const loaded = {};
-  for (const target of ordered) {
-    try {
-      let entries = loadEntries(store, target);
-      if (target === 'key') entries = filterKeyEntries(entries, effectiveBranch, activePaths);
-      loaded[target] = entries;
-      const own = target === 'key' && Number.isFinite(keyInjectCap) && keyInjectCap > 0 ? keyInjectCap : Infinity;
-      const cap = Math.min(own, remaining);
-      const { kept, dropped } = clipEntriesToBudget(entries, cap);
-      perTargetCap[target] = { kept, dropped, cap: own };
-      const usedChars = kept.length ? kept.reduce((s, e, i) => s + (i ? ENTRY_SEP.length : 0) + e.length, 0) : 0;
-      if (Number.isFinite(remaining)) remaining = Math.max(0, remaining - usedChars);
-    } catch (error) {
-      console.warn(`[memory-notes] failed to load ${target} snapshot: ${error?.message ?? error}`);
-      loaded[target] = [];
-      perTargetCap[target] = { kept: [], dropped: 0, cap: Infinity };
-    }
-  }
+  const { perTarget, droppedTotal } = planInjection({
+    store, targets, branch: effectiveBranch, activePaths, injectBudget, keyInjectCap,
+  });
 
   const blocks = [];
-  let droppedTotal = 0;
   for (const target of targets) {
     try {
-      const info = perTargetCap[target];
+      const info = perTarget[target];
       if (!info) continue;
-      droppedTotal += info.dropped;
       const block = store.renderEntries(target, info.kept, { injectLimit: info.cap });
       if (block) blocks.push(block);
     } catch (error) {
