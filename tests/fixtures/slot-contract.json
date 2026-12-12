@@ -1,0 +1,33 @@
+{
+  "dshVersion": "0.2.2-rc.5",
+  "source": "node_modules/@deepseek-ai/dsh-cordis-client-runner/src/client/slot-catalog.ts",
+  "refreshedAt": "2026-12-12",
+  "slots": {
+    "conversation.chat.assistant-actions": {
+      "kind": "list",
+      "scope": "session",
+      "ownerProps": [
+        "messageId"
+      ],
+      "probedProps": [
+        "sessionId",
+        "messageId"
+      ]
+    },
+    "conversation.chat.turnTail": {
+      "kind": "list",
+      "scope": "session",
+      "ownerProps": [
+        "turn",
+        "seq",
+        "openFile"
+      ],
+      "probedProps": [
+        "turn",
+        "seq",
+        "sessionId",
+        "openFile"
+      ]
+    }
+  }
+}

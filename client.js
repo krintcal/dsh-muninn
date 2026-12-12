@@ -10283,7 +10283,9 @@ window.__ModuleLoader__.load({
 				}
 			};
 
-			if (!sid) return null;
+			// 只要拿到 messageId 就能存（POST /write 不需要 sessionId）；
+			// sessionId 只用来取候选正文，拿不到就退化成手填。
+			if (!mid) return null;
 			const btn = {
 				fontSize: T.font.xs,
 				color: T.color.textTertiary,

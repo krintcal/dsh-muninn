@@ -110,10 +110,15 @@ test("saveTargets：三条轨的键与中文标签固定", async () => {
   assert.deepEqual(saveTargets().map((t) => t.label), ["记忆", "偏好", "项目"]);
 });
 
-test("SaveToMemoryAction：缺 sessionId 不渲染", async () => {
+test("SaveToMemoryAction：没有 messageId 不渲染；只有 messageId 也能存（sessionId 只影响预填）", async () => {
   const { SaveToMemoryAction } = await loadTest();
   assert.equal(SaveToMemoryAction({}), null);
-  assert.equal(SaveToMemoryAction({ messageId: "m1" }), null);
+  assert.equal(SaveToMemoryAction({ sessionId: "s1" }), null, "没有 messageId 就没东西可存");
+  // catalog 对 assistant-actions 只声明 messageId；sessionId 是探针实测的。
+  // 少 sessionId 时不能整块消失，否则存记忆入口会静默失效。
+  const node = SaveToMemoryAction({ messageId: "m1" });
+  assert.ok(node, "只有 messageId 时也要能渲染");
+  assert.ok(SaveToMemoryAction({ sessionId: "s1", messageId: "m1" }), "两个都有时正常渲染");
 });
 
 test("SaveToMemoryAction：有 sessionId 时渲染一个「存记忆」按钮（默认收起）", async () => {
