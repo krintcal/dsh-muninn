@@ -134,14 +134,18 @@ export function apply(ctx, config = {}) {
   const cwd = resolveCwd(config, ctx);
   let liveStore = null;
   let liveToolConfig = null;
+  let liveSoul = null;
   const settingsStore = createSettingsStore(
     resolved.dir,
     {
-      memoryCharLimit: config.memoryCharLimit ?? 3200,
-      userCharLimit: config.userCharLimit ?? 2000,
-      keyCharLimit: config.keyCharLimit ?? 2200,
-      entryCharLimit: config.entryCharLimit ?? 650,
+      memoryCharLimit: config.memoryCharLimit ?? 2200,
+      userCharLimit: config.userCharLimit ?? 1375,
+      keyCharLimit: config.keyCharLimit ?? 4000,
+      entryCharLimit: config.entryCharLimit ?? 300,
       budgetGatePercent: config.budgetGatePercent ?? 85,
+      injectBudgetChars: config.injectBudgetChars ?? 9000,
+      keyInjectCharLimit: config.keyInjectCharLimit ?? 2200,
+      soulCharLimit: config.soulCharLimit ?? 3000,
       approvalMode: config.approvalMode ?? 'ask',
       autoPrefetch: config.autoPrefetch !== false,
       autoExtract: config.autoExtract !== false,
@@ -181,6 +185,10 @@ export function apply(ctx, config = {}) {
           liveToolConfig.approvalMode = next.approvalMode;
           liveToolConfig.searchDecayHalfLifeDays = next.decayHalfLifeDays;
         }
+        // 0.26.0：SOUL 注入上限热生效。
+        if (liveSoul && typeof liveSoul.setCharLimit === 'function') {
+          liveSoul.setCharLimit(next.soulCharLimit);
+        }
       },
     },
   );
@@ -201,7 +209,8 @@ export function apply(ctx, config = {}) {
   const writeLog = createWriteLog(resolved.dir);
   const reviewLog = createReviewLog(resolved.dir);
   const meta = createMetaStore(resolved.dir);
-  const soul = createSoulStore(resolved.dir);
+  const soul = createSoulStore(resolved.dir, { charLimit: eff.soulCharLimit });
+  liveSoul = soul;
   let memDb = null;
   if (config.sqliteEnabled !== false) {
     try {
@@ -661,6 +670,7 @@ export function apply(ctx, config = {}) {
     try {
       if (cwd) void primeBranch(cwd).catch(() => undefined);
       const activePaths = activePathSet.size ? [...activePathSet].sort() : undefined;
+      const live = settingsStore?.get?.() ?? {};
       return renderLiveSnapshot({
         store,
         layout: tracks,
@@ -669,6 +679,8 @@ export function apply(ctx, config = {}) {
         reviewMode,
         skillsHint,
         flushDue: Boolean(scheduler?.isFlushDue?.()),
+        injectBudget: live.injectBudgetChars,
+        keyInjectCap: live.keyInjectCharLimit,
       });
     } catch (error) {
       console.warn(`[memory-notes] live snapshot failed: ${error?.message ?? error}`);

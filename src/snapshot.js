@@ -10,6 +10,28 @@
  */
 import { cachedBranch, filterKeyEntries, primeBranch } from './tracks.js';
 
+/**
+ * 0.26.0 注入预算：存储额度管写入门，注入预算管每轮真正进上下文的字符数。
+ * 截断优先级 = 数组顺序（越靠前越优先保住）：偏好与工作事实先保，长期证据后让位。
+ */
+export const INJECT_PRIORITY = ['memory', 'user', 'key'];
+
+const ENTRY_SEP = '\n§\n';
+
+/** 按字符预算保留整条条目（不切半条），返回保留集与被丢弃条数。 */
+export function clipEntriesToBudget(entries, cap) {
+  if (!Number.isFinite(cap) || cap <= 0) return { kept: entries, dropped: 0 };
+  const kept = [];
+  let used = 0;
+  for (const entry of entries) {
+    const add = kept.length === 0 ? entry.length : ENTRY_SEP.length + entry.length;
+    if (used + add > cap) break;
+    kept.push(entry);
+    used += add;
+  }
+  return { kept, dropped: entries.length - kept.length };
+}
+
 export const SNAPSHOT_NOTE =
   'Persistent memory is injected as a runtime context message. When its contents change, a new message is ' +
   'appended at the end of the conversation, so writes made in this session are visible from the next turn. Use ' +
@@ -62,7 +84,7 @@ function loadEntries(store, target) {
  * 现算快照。任何存储异常都退化为跳过该段；调用方（index.js）再包一层 try/catch。
  * `branch` 显式传入时优先（测试/宿主已知分支），否则读 tracks 的分支缓存并在后台刷新。
  */
-export function renderLiveSnapshot({ store, layout, branch, activePaths, review, reviewMode = 'suggest', skillsHint = '', flushDue = false } = {}) {
+export function renderLiveSnapshot({ store, layout, branch, activePaths, review, reviewMode = 'suggest', skillsHint = '', flushDue = false, injectBudget, keyInjectCap } = {}) {
   if (!store) return '';
   const targets = layout?.snapshotTargets ?? ['memory', 'user'];
   const cwd = layout?.cwd;
@@ -73,12 +95,38 @@ export function renderLiveSnapshot({ store, layout, branch, activePaths, review,
     void primeBranch(cwd).catch(() => undefined);
   }
 
-  const blocks = [];
-  for (const target of targets) {
+  // 0.26.0：先按优先级给各轨分配注入预算，再渲染。
+  // key 有独立的注入上限（存 4000 只注 2200）；总预算超了从优先级最低的轨开始砍。
+  const perTargetCap = {};
+  let remaining = Number.isFinite(injectBudget) && injectBudget > 0 ? injectBudget : Infinity;
+  const ordered = [...INJECT_PRIORITY.filter((t) => targets.includes(t)), ...targets.filter((t) => !INJECT_PRIORITY.includes(t))];
+  const loaded = {};
+  for (const target of ordered) {
     try {
       let entries = loadEntries(store, target);
       if (target === 'key') entries = filterKeyEntries(entries, effectiveBranch, activePaths);
-      const block = store.renderEntries(target, entries);
+      loaded[target] = entries;
+      const own = target === 'key' && Number.isFinite(keyInjectCap) && keyInjectCap > 0 ? keyInjectCap : Infinity;
+      const cap = Math.min(own, remaining);
+      const { kept, dropped } = clipEntriesToBudget(entries, cap);
+      perTargetCap[target] = { kept, dropped, cap: own };
+      const usedChars = kept.length ? kept.reduce((s, e, i) => s + (i ? ENTRY_SEP.length : 0) + e.length, 0) : 0;
+      if (Number.isFinite(remaining)) remaining = Math.max(0, remaining - usedChars);
+    } catch (error) {
+      console.warn(`[memory-notes] failed to load ${target} snapshot: ${error?.message ?? error}`);
+      loaded[target] = [];
+      perTargetCap[target] = { kept: [], dropped: 0, cap: Infinity };
+    }
+  }
+
+  const blocks = [];
+  let droppedTotal = 0;
+  for (const target of targets) {
+    try {
+      const info = perTargetCap[target];
+      if (!info) continue;
+      droppedTotal += info.dropped;
+      const block = store.renderEntries(target, info.kept, { injectLimit: info.cap });
       if (block) blocks.push(block);
     } catch (error) {
       console.warn(`[memory-notes] failed to render ${target} snapshot: ${error?.message ?? error}`);
@@ -88,6 +136,9 @@ export function renderLiveSnapshot({ store, layout, branch, activePaths, review,
   const lines = [];
   // layeredTargets:false 时没有 project/daily 轨，别提示模型去写不存在的 target。
   lines.push(SEARCH_HINT);
+  if (droppedTotal > 0) {
+    lines.push(`本轮注入预算已满，另有 ${droppedTotal} 条未注入（仍在库里）：需要时用 memory 的 action:'search' 取回。`);
+  }
   if (layout?.layered !== false) lines.push(CLOSING_HINT);
   const statusLine = review ? reviewStatusLine(review, reviewMode) : '';
   if (statusLine) lines.push(statusLine);

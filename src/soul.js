@@ -18,6 +18,8 @@ const HISTORY_FILE = 'soul-history.jsonl';
 const STATE_FILE = 'soul-state.json';
 const MAX_HISTORY = 20;
 const MAX_SOUL_CHARS = 8000;
+/** 0.26.0 默认注入上限：可由 settings.soulCharLimit 覆盖。MAX_SOUL_CHARS 保留为绝对硬顶。 */
+const DEFAULT_SOUL_CHARS = 3000;
 
 export const SOUL_PRESETS = [
   {
@@ -120,8 +122,10 @@ export function buildEvolutionTimeline(historyNewestFirst, currentContent = '', 
   });
 }
 
-export function createSoulStore(dir) {
+export function createSoulStore(dir, { charLimit } = {}) {
   if (!dir) throw new Error('createSoulStore requires a dir');
+  // 0.26.0：SOUL 上限可配（默认 3000，原硬编码 8000 是 token 大头）。
+  let soulLimit = Number.isFinite(charLimit) && charLimit > 0 ? Math.round(charLimit) : DEFAULT_SOUL_CHARS;
   const soulPath = path.join(dir, SOUL_FILE);
   const historyPath = path.join(dir, HISTORY_FILE);
   const statePath = path.join(dir, STATE_FILE);
@@ -208,13 +212,20 @@ export function createSoulStore(dir) {
         content,
         enabled: st.enabled,
         chars: content.length,
-        limit: MAX_SOUL_CHARS,
+        limit: soulLimit,
         updated_at: st.updated_at,
         history,
         evolution: buildEvolutionTimeline(history, content, st.updated_at),
         presets: SOUL_PRESETS,
         hermes_available: fs.existsSync(hermesPath),
       };
+    },
+
+    /** 0.26.0：设置热改时更新注入上限（不超过绝对硬顶 MAX_SOUL_CHARS）。 */
+    setCharLimit(n) {
+      const v = Number(n);
+      if (Number.isFinite(v) && v > 0) soulLimit = Math.min(MAX_SOUL_CHARS, Math.round(v));
+      return soulLimit;
     },
 
     /** 供系统提示词实时读取：未启用或空内容返回空串，并附带防回声边界标记。 */
@@ -228,8 +239,8 @@ export function createSoulStore(dir) {
 
     save(content, { enabled, note = 'save' } = {}) {
       const text = typeof content === 'string' ? content.trim() : '';
-      if (text.length > MAX_SOUL_CHARS) {
-        throw new Error(`SOUL.md exceeds ${MAX_SOUL_CHARS} chars (got ${text.length})`);
+      if (text.length > soulLimit) {
+        throw new Error(`SOUL.md exceeds ${soulLimit} chars (got ${text.length})`);
       }
       const prev = readContent().trim();
       if (prev && prev !== text) appendHistory(prev, 'before-edit');

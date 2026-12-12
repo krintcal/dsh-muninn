@@ -394,11 +394,12 @@ export class MemoryStore {
     return `${fmt(this.charCount(target))}/${fmt(this.limit(target))}`;
   }
 
-  /** 成功 payload 与系统提示词里的 usage：Hermes 的 _usage_pct() 口径。 */
+  /** 成功 payload 与系统提示词里的 usage：Hermes 的 _usage_pct() 口径。
+   *  0.26.0：不再把百分比夹到 100 —— 超额要如实显示（例如 183%），否则面板会骗人。 */
   usagePct(target) {
     const limit = this.limit(target);
     const current = this.charCount(target);
-    const pct = limit > 0 ? Math.min(100, Math.floor((current / limit) * 100)) : 0;
+    const pct = limit > 0 ? Math.floor((current / limit) * 100) : 0;
     return `${pct}% — ${fmt(current)}/${fmt(limit)} chars`;
   }
 
@@ -409,7 +410,7 @@ export class MemoryStore {
 
   percent(target) {
     const limit = this.limit(target);
-    return limit > 0 ? Math.min(100, Math.round((this.charCount(target) / limit) * 100)) : 100;
+    return limit > 0 ? Math.round((this.charCount(target) / limit) * 100) : 100;
   }
 
   /**
@@ -1094,13 +1095,19 @@ export class MemoryStore {
   }
 
   /** 对应 Hermes 的 _render_block：46 个 ═ 的框 + 用量百分比。 */
-  renderEntries(target, entries) {
+  renderEntries(target, entries, { injectLimit } = {}) {
     this.assertTarget(target);
     if (entries.length === 0) return '';
     const total = this.serialize(entries).length;
     const limit = this.limit(target);
-    const pct = limit > 0 ? Math.min(100, Math.floor((total / limit) * 100)) : 0;
-    const header = `${this.headers[target]} [${pct}% — ${fmt(total)}/${fmt(limit)} chars]`;
+    // 0.26.0：百分比不再夹到 100，超额如实显示。
+    const pct = limit > 0 ? Math.floor((total / limit) * 100) : 0;
+    // injectLimit 存在时，头部额外标出「本轮注入上限」，让模型知道存储与注入是两回事。
+    const injectNote =
+      Number.isFinite(injectLimit) && injectLimit > 0 && injectLimit < limit
+        ? ` · 本轮注入上限 ${fmt(injectLimit)}`
+        : '';
+    const header = `${this.headers[target]} [${pct}% — ${fmt(total)}/${fmt(limit)} chars${injectNote}]`;
     return `${SEP}\n${header}\n${SEP}\n${this.serialize(entries)}`;
   }
 

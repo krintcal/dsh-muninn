@@ -9,14 +9,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_SETTINGS = {
-  // 1. 记忆配额与写入门控
-  memoryCharLimit: 3200,
-  userCharLimit: 2000,
-  keyCharLimit: 2200,
-  entryCharLimit: 650,
+  // 1. 记忆配额与写入门控（0.26.0：存储额度对齐 Hermes；key 因分支共存放宽）
+  memoryCharLimit: 2200,
+  userCharLimit: 1375,
+  keyCharLimit: 4000,
+  entryCharLimit: 300,
   budgetGatePercent: 85,
   autoEvictOnLimit: true,
   approvalMode: 'ask', // 'ask' | 'auto'
+
+  // 1b. 注入预算（0.26.0 新增）：管每轮真正进上下文的字符数，与存储额度分离。
+  // key 存 4000 但只注 2200；超总预算时按 memory > user > key 顺序截断。
+  injectBudgetChars: 9000,
+  keyInjectCharLimit: 2200,
+  soulCharLimit: 3000,
 
   // 2. 召回与时效衰减
   autoPrefetch: true,
@@ -53,6 +59,9 @@ const INT_BOUNDS = {
   keyCharLimit: [500, 20000],
   entryCharLimit: [100, 4000],
   budgetGatePercent: [50, 100],
+  injectBudgetChars: [1000, 40000],
+  keyInjectCharLimit: [200, 20000],
+  soulCharLimit: [500, 20000],
   prefetchMaxFacts: [1, 20],
   prefetchMaxSessions: [0, 10],
   prefetchMaxChars: [200, 6000],
