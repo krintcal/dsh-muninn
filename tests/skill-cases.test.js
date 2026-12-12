@@ -248,7 +248,7 @@ test('skillAction read 顺手带回 cases 与代理分', async () => {
   const { api, cases } = await apiWith(root);
   cases.add('demo', { prompt: '怎么派活', expect: ['opencode'] });
 
-  const out = api.skillAction({ action: 'read', name: 'demo' });
+  const out = await api.skillAction({ action: 'read', name: 'demo' });
   assert.equal(out.ok, true);
   assert.equal(out.cases.length, 1);
   assert.equal(typeof out.score, 'number');
@@ -260,23 +260,23 @@ test('skillAction case_add / case_remove 走同一套校验', async () => {
   makeSkill(root, 'demo', GOOD_SKILL);
   const { api } = await apiWith(root);
 
-  const added = api.skillAction({ action: 'case_add', name: 'demo', case: { prompt: 'P', expect: ['opencode'] } });
+  const added = await api.skillAction({ action: 'case_add', name: 'demo', case: { prompt: 'P', expect: ['opencode'] } });
   assert.equal(added.ok, true);
   assert.equal(added.cases.length, 1);
   const id = added.case.id;
 
-  const removed = api.skillAction({ action: 'case_remove', name: 'demo', id });
+  const removed = await api.skillAction({ action: 'case_remove', name: 'demo', id });
   assert.equal(removed.ok, true);
   assert.equal(removed.cases.length, 0);
 
-  const bad = api.skillAction({ action: 'case_add', name: 'demo', case: {} });
+  const bad = await api.skillAction({ action: 'case_add', name: 'demo', case: {} });
   assert.equal(bad.ok, false);
 });
 
 test('skillAction case_add 对穿越技能名回 ok:false 而不是抛出去', async () => {
   const root = tempRoot();
   const { api } = await apiWith(root);
-  const out = api.skillAction({ action: 'case_add', name: '../evil', case: { prompt: 'P' } });
+  const out = await api.skillAction({ action: 'case_add', name: '../evil', case: { prompt: 'P' } });
   assert.equal(out.ok, false);
   assert.match(out.error, /invalid skill name/);
 });
@@ -287,13 +287,13 @@ test('skillAction score：不带草案只评当前分；带草案额外给 verdi
   const { api, cases } = await apiWith(root);
   cases.add('demo', { prompt: 'P', expect: ['opencode'] });
 
-  const base = api.skillAction({ action: 'score', name: 'demo' });
+  const base = await api.skillAction({ action: 'score', name: 'demo' });
   assert.equal(base.ok, true);
   assert.equal(base.current.score > 0, true);
   assert.equal(base.proposal, undefined);
   assert.equal(base.proxyOnly, true);
 
-  const withDraft = api.skillAction({ action: 'score', name: 'demo', text: '# 只有正文\n' });
+  const withDraft = await api.skillAction({ action: 'score', name: 'demo', text: '# 只有正文\n' });
   assert.equal(withDraft.ok, true);
   assert.ok(withDraft.proposal.score < withDraft.current.score);
   assert.equal(withDraft.verdict.adopt, false, '代理分退步必须拒');
@@ -301,7 +301,7 @@ test('skillAction score：不带草案只评当前分；带草案额外给 verdi
 
 test('skillAction 在 library 缺省时仍报 skills are disabled', async () => {
   const { createWebApi } = await import('../src/web.js');
-  const out = createWebApi({}).skillAction({ action: 'case_list', name: 'demo' });
+  const out = await createWebApi({}).skillAction({ action: 'case_list', name: 'demo' });
   assert.equal(out.ok, false);
   assert.match(out.error, /disabled/);
 });
@@ -317,4 +317,156 @@ test('client.js 的用例区把增删接到 skillAction 上', () => {
   assert.ok(client.includes('API.skills'), '用例操作走 /skills 路由，不新开路由');
   assert.ok(client.includes('runSkillCase'), '需要统一的用例 action 包装');
   assert.ok(/代理分[\s\S]{0,40}不代表真实效果/.test(client), '界面上必须标明代理分不是真实效果分');
+});
+
+/* ----------------------------- B2(b) 真回测引擎 ----------------------------- */
+
+const { BACKTEST_LIMITS, estimateBacktest, judgeReply, runBacktest } = await import('../src/skill-backtest.js');
+
+const mkCase = (id, prompt, expect = ['opencode'], forbid = []) => ({ id, prompt, expect, forbid });
+
+test('estimateBacktest：成本是 用例数 × 2，超限要说明原因', () => {
+  assert.deepEqual(estimateBacktest({ cases: [mkCase('a', 'p'), mkCase('b', 'q')] }), {
+    cases: 2, calls: 4, allowed: true, reason: '',
+  });
+  assert.equal(estimateBacktest({ cases: [] }).allowed, false);
+  const tooMany = estimateBacktest({ cases: Array.from({ length: BACKTEST_LIMITS.maxCases + 1 }, (_, i) => mkCase(`c${i}`, 'p')) });
+  assert.equal(tooMany.allowed, false);
+  assert.match(tooMany.reason, /超过单次上限/);
+});
+
+test('estimateBacktest：空 prompt 的用例不计成本', () => {
+  const out = estimateBacktest({ cases: [mkCase('a', 'p'), mkCase('b', '   ')] });
+  assert.equal(out.cases, 1);
+  assert.equal(out.calls, 2);
+});
+
+test('judgeReply：expect 全中且 forbid 不中才算过', () => {
+  assert.equal(judgeReply(mkCase('a', 'p', ['--dir', 'opencode']), '用 opencode --dir 干活').pass, true);
+  const miss = judgeReply(mkCase('a', 'p', ['--dir', 'kubernetes']), '用 opencode --dir');
+  assert.equal(miss.pass, false);
+  assert.deepEqual(miss.missing, ['kubernetes']);
+  const bad = judgeReply(mkCase('a', 'p', [], ['sudo']), '跑 sudo 吧');
+  assert.equal(bad.pass, false);
+  assert.deepEqual(bad.violated, ['sudo']);
+});
+
+test('judgeReply：大小写不敏感', () => {
+  assert.equal(judgeReply(mkCase('a', 'p', ['OpenCode']), 'opencode 好用').pass, true);
+});
+
+test('runBacktest：每条用例两个变体各调一次，汇总当前/草案分与 delta', async () => {
+  const calls = [];
+  const callModel = async ({ system, user, variant }) => {
+    calls.push({ variant, user });
+    // 草案写得好→回答里带关键词；当前版本漏词
+    return variant === 'draft' ? 'opencode --dir 走起' : '就那么干吧';
+  };
+  const out = await runBacktest({
+    cases: [mkCase('a', '怎么派活', ['opencode', '--dir']), mkCase('b', '再问一次', ['opencode'])],
+    currentText: '# 当前\n旧内容',
+    draftText: '# 草案\n新内容',
+    callModel,
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.calls, 4);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.map((c) => c.variant), ['current', 'draft', 'current', 'draft'], '先当前后草案，逐条推进');
+  assert.equal(out.current.score, 0);
+  assert.equal(out.draft.score, 100);
+  assert.equal(out.delta, 100);
+  assert.equal(out.realBacktest, true, '真跑过才有这个凭据');
+});
+
+test('runBacktest：没有模型通道 / 空文本 / 超限，一律不调模型', async () => {
+  let touched = 0;
+  const spy = async () => { touched += 1; return ''; };
+  assert.equal((await runBacktest({ cases: [mkCase('a', 'p')], currentText: 'x', draftText: 'y' })).ok, false);
+  assert.equal((await runBacktest({ cases: [mkCase('a', 'p')], currentText: '', draftText: 'y', callModel: spy })).ok, false);
+  assert.equal((await runBacktest({ cases: [mkCase('a', 'p')], currentText: 'x', draftText: '', callModel: spy })).ok, false);
+  const many = Array.from({ length: BACKTEST_LIMITS.maxCases + 1 }, (_, i) => mkCase(`c${i}`, 'p'));
+  assert.equal((await runBacktest({ cases: many, currentText: 'x', draftText: 'y', callModel: spy })).ok, false);
+  assert.equal(touched, 0, '任何前置校验失败都不许消耗额度');
+});
+
+test('runBacktest：进度回调拿到 (done,total)，中途取消会停下', async () => {
+  const seen = [];
+  const controller = new AbortController();
+  let n = 0;
+  const out = await runBacktest({
+    cases: [mkCase('a', 'p', ['k']), mkCase('b', 'q', ['k'])],
+    currentText: 'x',
+    draftText: 'y',
+    signal: controller.signal,
+    onProgress: (done, total) => { seen.push([done, total]); if (done === 1) controller.abort(); },
+    callModel: async () => { n += 1; return 'k'; },
+  });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /取消/);
+  assert.equal(n, 1, '取消后不该继续调用');
+  assert.deepEqual(seen[0], [1, 4]);
+});
+
+/* -------------------------- B2(b) 的 API 闸门 -------------------------- */
+
+test('backtest 不带 confirm：只报「本次约 N 次调用」，一次模型都不调', async () => {
+  const root = tempRoot();
+  makeSkill(root, 'demo', GOOD_SKILL);
+  let calls = 0;
+  const backtester = async () => { calls += 1; return { ok: true }; };
+  const { api, cases } = await apiWith(root);
+  cases.add('demo', { prompt: 'p1', expect: ['opencode'] });
+  cases.add('demo', { prompt: 'p2', expect: ['--dir'] });
+
+  const out = await api.skillAction({ action: 'backtest', name: 'demo', text: GOOD_SKILL });
+  assert.equal(out.ok, true);
+  assert.equal(out.needsConfirm, true);
+  assert.equal(out.estimate.calls, 4);
+  assert.equal(calls, 0, '没确认就不许调模型');
+});
+
+test('backtest 带 confirm 但宿主没配模型通道：明确报错，也不调模型', async () => {
+  const root = tempRoot();
+  makeSkill(root, 'demo', GOOD_SKILL);
+  const { api, cases } = await apiWith(root);
+  cases.add('demo', { prompt: 'p1', expect: ['opencode'] });
+  const out = await api.skillAction({ action: 'backtest', name: 'demo', text: GOOD_SKILL, confirm: true });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /还没接上/);
+});
+
+test('backtest 配上通道才真跑，并把 estimate 与结果一起回', async () => {
+  const root = tempRoot();
+  makeSkill(root, 'demo', GOOD_SKILL);
+  const { api, cases } = await apiWith(root);
+  cases.add('demo', { prompt: 'p1', expect: ['opencode'] });
+
+  const seen = [];
+  const { createWebApi } = await import('../src/web.js');
+  const library = {
+    read: (n) => ({ name: n, text: fs.readFileSync(path.join(root, n, 'SKILL.md'), 'utf8'), path: '' }),
+    listHistory: () => [],
+  };
+  const backtester = async (input) => {
+    seen.push(input);
+    return { ok: true, calls: 2, current: { score: 0 }, draft: { score: 100 }, delta: 100, realBacktest: true };
+  };
+  const api2 = createWebApi({ library, skillCases: cases, backtester });
+
+  const out = await api2.skillAction({ action: 'backtest', name: 'demo', text: GOOD_SKILL, confirm: true });
+  assert.equal(out.ok, true);
+  assert.equal(out.delta, 100);
+  assert.equal(seen.length, 1, '只跑一次');
+  assert.equal(seen[0].estimate.calls, 2);
+  assert.equal(seen[0].cases.length, 1);
+});
+
+test('backtest 缺少草案时拒跑', async () => {
+  const root = tempRoot();
+  makeSkill(root, 'demo', GOOD_SKILL);
+  const { api, cases } = await apiWith(root);
+  cases.add('demo', { prompt: 'p1' });
+  const out = await api.skillAction({ action: 'backtest', name: 'demo', text: '   ', confirm: true });
+  assert.equal(out.ok, false);
+  assert.match(out.error, /草案是空的/);
 });

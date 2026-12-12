@@ -21,6 +21,7 @@ import { findConflictGroups } from './conflicts.js';
 import { buildConstellationGraph } from './graph.js';
 import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
 import { adoptionVerdict, scoreSkill } from './skill-score.js';
+import { estimateBacktest } from './skill-backtest.js';
 import { searchMemory } from './search.js';
 import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
@@ -110,7 +111,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -680,7 +681,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       }
     },
 
-    skillAction(body) {
+    async skillAction(body) {
       if (!library) return { ok: false, error: 'skills are disabled' };
       const input = body && typeof body === 'object' ? body : {};
       const name = typeof input.name === 'string' ? input.name : '';
@@ -711,6 +712,31 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           const result = skillCases.remove(name, input.id);
           if (result.success === false) return { ok: false, error: result.error ?? 'remove case failed' };
           return { ok: true, name, cases: skillCases.list(name) };
+        }
+        /* B2(b)：真回测。不带 confirm 只报「本次约 N 次调用」，一次模型都不调。 */
+        if (input.action === 'backtest') {
+          if (!skillCases) return { ok: false, error: 'cases are disabled' };
+          const cases = skillCases.list(name);
+          const plan = estimateBacktest({ cases });
+          if (input.confirm !== true) {
+            return { ok: true, name, needsConfirm: true, estimate: plan, proxyOnly: false };
+          }
+          if (!plan.allowed) return { ok: false, error: plan.reason, estimate: plan };
+          const current = library.read(name);
+          if (!current) return { ok: false, error: `skill ${name} not found` };
+          const draft = typeof input.text === 'string' ? input.text : '';
+          if (!draft.trim()) return { ok: false, error: '草案是空的，没法回测' };
+          if (typeof backtester !== 'function') {
+            return { ok: false, error: '回测通道还没接上（宿主模型未配置），没有任何调用发生', estimate: plan };
+          }
+          const run = await backtester({
+            skill: name,
+            cases,
+            currentText: current.text,
+            draftText: draft,
+            estimate: plan,
+          });
+          return run && run.ok === false ? { ok: false, error: run.error ?? '回测失败', estimate: plan } : { ok: true, name, estimate: plan, ...run };
         }
         /* B2(a)：离线代理分。给了 draft 就评草案，否则评当前 SKILL.md。 */
         if (input.action === 'score') {
@@ -1200,7 +1226,7 @@ function skillsRouteHandler(api, authorize) {
         return;
       }
       const body = await readJsonBody(req);
-      writeJson(res, 200, api.skillAction(body));
+      writeJson(res, 200, await api.skillAction(body));
     } catch (err) {
       writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
     }
@@ -1336,9 +1362,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, backtester, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');
