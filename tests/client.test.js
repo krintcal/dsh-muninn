@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -935,6 +936,23 @@ test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按
 	assert.doesNotMatch(out, /最近 review/);
 	const ruminateTree = SettingsView({ initialSettings: { ruminateEnabled: true, curatorEnabled: true }, initialTab: "ruminate" });
 	assert.match(textOf(ruminateTree), /技能与 Curator 自动巡检/);
+	const backtestTree = SettingsView({
+		initialSettings: { backtestEnabled: false, backtestProvider: "", backtestModel: "", backtestEffort: "off" },
+		initialTab: "backtest",
+	});
+	const btOut = textOf(backtestTree);
+	assert.match(btOut, /技能真回测/, "回测页签要有卡片");
+	// UiSwitch 是函数组件，textOf 不展开它；总开关的存在性用源码断言。
+	const clientSrc = fs.readFileSync(new URL("../client.js", import.meta.url), "utf8");
+	assert.ok(clientSrc.includes('renderToggle("backtestEnabled"'), "要有 backtestEnabled 总开关");
+	assert.ok(clientSrc.includes('action: "backtest_options"'), "选项要从宿主 backtest_options 拿");
+	// UiField 同样是函数组件，label 不进 textOf；三个下拉的存在性走源码断言。
+	for (const key of ["backtestProvider", "backtestModel", "backtestEffort"]) {
+		assert.ok(clientSrc.includes(`"${key}",`), `要有 ${key} 下拉`);
+	}
+	assert.match(btOut, /宿主没给出可选项/, "没读取时要给一句人话而不是空白框");
+	assert.match(btOut, /用例数 × 2/, "要把成本口径写在界面上");
+	assert.match(textOf(tree), /技能回测/, "tab 列表要出现新页签");
 	const personaTree = SettingsView({ initialSettings: { soulEnabled: true, soulSkipSubagent: true }, initialTab: "persona" });
 	assert.match(textOf(personaTree), /SOUL 注入与写入安全/);
 	const syncTree = SettingsView({ initialSettings: { memoryCharLimit: 4000 }, initialTab: "sync" });
