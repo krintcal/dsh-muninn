@@ -7,7 +7,7 @@
  *  - 提炼结果可推送到 `suggestions` 队列供用户安全采纳。
  */
 
-export function createReflector({ db, engineConfig, suggestions, auxModel } = {}) {
+export function createReflector({ db, engineConfig, suggestions, auxModel, store, settingsStore } = {}) {
   function resolveAux() {
     if (engineConfig && typeof engineConfig.getRaw === 'function') {
       const cfg = engineConfig.getRaw();
@@ -123,10 +123,10 @@ export function createReflector({ db, engineConfig, suggestions, auxModel } = {}
     }
   }
 
-  async function reflect({ topic = '', enqueueSuggestions = false } = {}) {
-    if (!db) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0 };
+  async function reflect({ topic = '', enqueueSuggestions = false, deliveryMode } = {}) {
+    if (!db) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0 };
     const facts = db.listFacts(200);
-    if (facts.length === 0) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0 };
+    if (facts.length === 0) return { mode: 'local', factsAnalyzed: 0, insights: [], enqueued: 0, autoWritten: 0 };
 
     let mode = 'local';
     let insights = null;
@@ -139,21 +139,42 @@ export function createReflector({ db, engineConfig, suggestions, auxModel } = {}
       insights = localReflect(facts, topic);
     }
 
+    const effectiveDelivery =
+      deliveryMode === 'auto' || deliveryMode === 'suggest'
+        ? deliveryMode
+        : settingsStore?.get?.()?.insightDeliveryMode === 'auto'
+          ? 'auto'
+          : 'suggest';
+
     let enqueued = 0;
-    if (enqueueSuggestions && suggestions && typeof suggestions.enqueue === 'function') {
+    let autoWritten = 0;
+    if (enqueueSuggestions) {
       for (const ins of insights.slice(0, 3)) {
         const text = ins.summary.replace(/§/g, ' ').trim();
         if (text.length < 8) continue;
-        try {
-          suggestions.enqueue({ target: ins.track, text, source: 'reflect' });
-          enqueued += 1;
-        } catch {
-          /* ignore */
+        if (effectiveDelivery === 'auto' && store && typeof store.add === 'function') {
+          try {
+            const target = store.targets?.includes(ins.track) ? ins.track : 'memory';
+            store.lastSource = 'autonomous';
+            const res = store.add(target, text);
+            if (res && res.success !== false && !String(res.message || '').includes('already exists')) {
+              autoWritten += 1;
+            }
+          } catch {
+            /* 近似重复或配额约束时静默跳过，不污染记忆库 */
+          }
+        } else if (suggestions && typeof suggestions.enqueue === 'function') {
+          try {
+            suggestions.enqueue({ target: ins.track, text, source: 'reflect' });
+            enqueued += 1;
+          } catch {
+            /* ignore */
+          }
         }
       }
     }
 
-    return { mode, factsAnalyzed: facts.length, insights, enqueued };
+    return { mode, factsAnalyzed: facts.length, insights, enqueued, autoWritten };
   }
 
   return { reflect };

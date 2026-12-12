@@ -3124,10 +3124,20 @@ window.__ModuleLoader__.load({
 			};
 		}
 
-		// 实体知识图谱布局：最高度实体居中 + 一级邻居环绕 + 外圈有序排布
-		function runEntityGraphLayout(entityGraph) {
-			const rawNodes = Array.isArray(entityGraph && entityGraph.nodes) ? entityGraph.nodes : [];
-			const rawEdges = Array.isArray(entityGraph && entityGraph.edges) ? entityGraph.edges : [];
+		// 知识图谱布局：支持按轨道过滤，最高度节点居中 + 一级邻居环绕 + 外圈有序排布
+		function runEntityGraphLayout(entityGraph, filterTrack = "") {
+			const allRawNodes = Array.isArray(entityGraph && entityGraph.nodes) ? entityGraph.nodes : [];
+			const rawNodes = filterTrack
+				? allRawNodes.filter(
+						(ent) =>
+							(Array.isArray(ent.tracks) && ent.tracks.includes(filterTrack)) ||
+							(Array.isArray(ent.facts) && ent.facts.some((f) => f && f.track === filterTrack)),
+					)
+				: allRawNodes;
+			const keptIds = new Set(rawNodes.map((n) => n.id));
+			const rawEdges = (Array.isArray(entityGraph && entityGraph.edges) ? entityGraph.edges : []).filter(
+				(e) => keptIds.has(e.source) && keptIds.has(e.target),
+			);
 			if (rawNodes.length === 0) {
 				return { simNodes: [], links: [], visibleLeafCount: 0, collapsedTracks: [], bounds: { minX: -240, maxX: 240, minY: -160, maxY: 160 } };
 			}
@@ -3241,10 +3251,15 @@ window.__ModuleLoader__.load({
 			const layout = react.useMemo(
 				() =>
 					viewMode === "entities"
-						? runEntityGraphLayout(entityGraph)
+						? runEntityGraphLayout(entityGraph, filterTrack)
 						: runBidirectionalTreeLayout(allNodes, edges, filterTrack, expandedLogs, logShowAll),
 				[viewMode, entityGraph, allNodes, edges, filterTrack, expandedLogs, logShowAll],
 			);
+
+			react.useEffect(() => {
+				setNodeOffsets({});
+				setSelected(null);
+			}, [filterTrack, viewMode]);
 
 			const posNodes = react.useMemo(
 				() =>
@@ -3464,7 +3479,9 @@ window.__ModuleLoader__.load({
 										},
 									},
 									viewMode === "entities"
-										? `实体图谱 · ${layout.simNodes.length} 个核心实体 · ${layout.links.length} 条共现关系`
+										? layout.simNodes.length > 0
+											? `图谱 · ${layout.simNodes.length} 个节点 · ${layout.links.length} 条关联`
+											: "图谱 · 当前轨道暂无关联节点"
 										: `显示 ${layout.visibleLeafCount ?? 0} / ${memoryNodes.length} 条${layout.collapsedTracks && layout.collapsedTracks.length ? ` · ${layout.collapsedTracks.join("、")}已折叠` : ""} · 双击空白处适应画布`,
 								),
 								// 世界坐标层
@@ -6384,9 +6401,32 @@ window.__ModuleLoader__.load({
 																),
 															),
 														),
-														renderToggle("ruminateAutoReflect", "整理时自动归纳碎片日志", "调用反思引擎提炼高阶洞察并送入建议队列"),
+														renderToggle("ruminateAutoReflect", "整理时自动归纳碎片日志", "调用反思引擎提炼高阶认知并沉淀"),
+														h(
+															"div",
+															{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3], borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3] } },
+															h(
+																"div",
+																{ style: fieldBox },
+																h("span", { style: { fontSize: T.font.sm, fontWeight: 500 } }, "认知沉淀方式"),
+																h(
+																	"span",
+																	{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
+																	(form.insightDeliveryMode || "auto") === "auto"
+																		? "由她自主写入记忆轨（可在历史中随时撤销），不再弹审批工单"
+																		: "先进入条目页「建议」栏，等你手动点采纳后再写入",
+																),
+															),
+															h(
+																"div",
+																{ style: segWrap },
+																h("button", withFocus({ type: "button", style: segBtn((form.insightDeliveryMode || "auto") === "auto"), onClick: () => applyImmediate({ insightDeliveryMode: "auto" }) }), "自主沉淀（推荐）"),
+																h("button", withFocus({ type: "button", style: segBtn(form.insightDeliveryMode === "suggest"), onClick: () => applyImmediate({ insightDeliveryMode: "suggest" }) }), "先入建议栏确认"),
+															),
+														),
 													)
 												: h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "已暂停自动整理；打开上方开关即可配置调度时间与策略。"),
+											engine ? h(EngineConsoleSection, { engine, lastRecall, onRefreshed: onSaved }) : null,
 										)
 									: null,
 								form && showCurator
@@ -8714,6 +8754,7 @@ window.__ModuleLoader__.load({
 			const [constellationMode, setConstellationMode] = react.useState("normal");
 			const [soulData, setSoulData] = react.useState(null);
 			const [mainView, setMainView] = react.useState(typeof document !== "undefined" ? "constellation" : "memory");
+			const [settingsTabHint, setSettingsTabHint] = react.useState("memory");
 			const undoTimerRef = react.useRef(null);
 			const stateSigRef = react.useRef("");
 			const undoDoneTimerRef = react.useRef(null);
@@ -9245,15 +9286,50 @@ window.__ModuleLoader__.load({
 							targets: state.targets,
 							engine: state.engine,
 							lastRecall: state.lastRecall,
+							initialTab: settingsTabHint,
 						})
 					: null,
-				// 视图 2：「条目」（顶部记忆引擎卡片 + 左侧 180px 轨道栏 + 右侧 680px 阅读流）
+				// 视图 2：「条目」（轻量状态条 + 左侧 180px 轨道栏 + 右侧 680px 阅读流）
 				mainView === "memory"
 					? h(
 							"div",
-							{ style: { display: "flex", flexDirection: "column", gap: T.space[6] } },
+							{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
 							state.engine
-								? h(EngineConsoleSection, { engine: state.engine, lastRecall: state.lastRecall, onRefreshed: refresh })
+								? h(
+										"div",
+										{
+											style: {
+												display: "flex",
+												alignItems: "center",
+												justifyContent: "space-between",
+												gap: T.space[3],
+												padding: `${T.space[2]} ${T.space[4]}`,
+												borderRadius: T.radius.md,
+												background: T.color.bgLayer1,
+												border: `1px solid ${T.border.subtle}`,
+												fontSize: T.font.xs,
+												color: T.color.textTertiary,
+											},
+										},
+										h(
+											"span",
+											null,
+											`记忆整理：${state.engine.ruminate && state.engine.ruminate.lastRunAt ? `上次 ${formatTime(state.engine.ruminate.lastRunAt)}` : "自动待命中"} · 事实 ${state.engine.facts ?? 0} 条`,
+										),
+										h(
+											"button",
+											withFocus({
+												type: "button",
+												className: "dmn-ghost",
+												style: { ...ghostBtn, border: "none", padding: `${T.space[1]} ${T.space[2]}`, fontSize: T.font.xs, color: T.color.textSecondary },
+												onClick: () => {
+													setSettingsTabHint("ruminate");
+													setMainView("system");
+												},
+											}),
+											"定时整理与维护 →",
+										),
+									)
 								: null,
 							h(
 								"div",

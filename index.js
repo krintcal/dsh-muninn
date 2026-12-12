@@ -367,6 +367,8 @@ export function apply(ctx, config = {}) {
     db: memDb,
     engineConfig,
     suggestions,
+    store,
+    settingsStore,
   });
   ruminator = createRuminator({
     store,

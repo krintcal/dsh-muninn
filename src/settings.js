@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS = {
   ruminateDailyTime: '', // '' = 按小时周期；'HH:MM' = 每天固定时间自动整理
   expiredPolicy: 'auto-archive', // 'auto-archive' | 'ask'
   ruminateAutoReflect: true,
+  insightDeliveryMode: 'auto', // 'auto' (自主沉淀) | 'suggest' (先入建议栏确认)
 
   // 4. SOUL 与注入闸门
   soulEnabled: true,
@@ -94,6 +95,9 @@ function sanitizePatch(raw) {
   }
   if (raw.expiredPolicy === 'auto-archive' || raw.expiredPolicy === 'ask') {
     out.expiredPolicy = raw.expiredPolicy;
+  }
+  if (raw.insightDeliveryMode === 'auto' || raw.insightDeliveryMode === 'suggest') {
+    out.insightDeliveryMode = raw.insightDeliveryMode;
   }
   if (typeof raw.ruminateDailyTime === 'string') {
     const t = raw.ruminateDailyTime.trim();

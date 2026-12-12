@@ -88,18 +88,24 @@ export function buildEntityGraph(db, { maxEntities = 36, maxEdges = 90 } = {}) {
     const getFact = rawDb.prepare('SELECT id, track, content FROM facts WHERE id = ? AND archived = 0');
 
     const nodes = sortedEnts.map((e) => {
-      const fids = [...new Set(factIdsByEnt.get(e.id) ?? [])].slice(0, 6);
+      const allFids = [...new Set(factIdsByEnt.get(e.id) ?? [])];
       const facts = [];
-      for (const fid of fids) {
+      const trackSet = new Set();
+      for (const fid of allFids) {
         const row = getFact.get(fid);
-        if (row) facts.push({ id: row.id, track: row.track, content: row.content, label: cleanNodeLabel(row.content, 28) });
+        if (!row) continue;
+        if (row.track) trackSet.add(row.track);
+        if (facts.length < 6) {
+          facts.push({ id: row.id, track: row.track, content: row.content, label: cleanNodeLabel(row.content, 28) });
+        }
       }
       return {
         id: e.id,
         name: e.name,
         kind: e.kind || 'concept',
         degree: e.degree,
-        factCount: (factIdsByEnt.get(e.id) ?? []).length,
+        factCount: allFids.length,
+        tracks: [...trackSet],
         facts,
       };
     });
