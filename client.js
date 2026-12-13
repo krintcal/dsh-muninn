@@ -7514,7 +7514,7 @@ window.__ModuleLoader__.load({
 						}
 					}
 					else if (action === "configure_platform") notify.success("平台配置已保存");
-					else if (action === "set_autostart") notify.success(data.enabled ? "已开启网关守护进程开机自启动" : "已关闭网关守护进程开机自启动");
+					else if (action === "set_autostart") notify.success(data.enabled ? "已开启桌面端开机静默自启" : "已关闭桌面端开机静默自启");
 					else if (action === "reconnect") notify.info("正在重连微信网关…");
 					else if (action === "disconnect") notify.info("已断开微信连接");
 					else if (action === "logout") notify.info("已退出微信登录");
@@ -8104,9 +8104,9 @@ window.__ModuleLoader__.load({
 											? h(UiSwitch, {
 													checked: Boolean(gw.daemon.enabled),
 													disabled: Boolean(working) || !gw.daemon.supported,
-													label: "网关守护进程开机自启动",
+													label: "开机静默自启 DSH 桌面端",
 													desc: gw.daemon.supported
-														? `Windows 登录时无窗后台自启网关守护（计划任务 ${gw.daemon.taskName || "DSH-Muninn-Gateway"}，无需管理员权限）`
+														? `Windows 登录时自动最小化启动 DeepSeek Harness 桌面端，保持微信、定时任务与全部桌面插件开机即在线（计划任务 ${gw.daemon.taskName || "DSH-Muninn-Gateway"}）`
 														: gw.daemon.reason || "当前系统暂不支持计划任务开机自启",
 													onChange: (next) => void runAction("set_autostart", { enabled: next }),
 												})

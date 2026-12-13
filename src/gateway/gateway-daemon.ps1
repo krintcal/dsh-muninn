@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-  DSH + dsh-muninn 单实例纯后台守护进程（Windows）。
-  开机无窗常驻运行 `dsh web --profile <ProfileName> --no-open`，崩溃自动退避重启，
-  并在启动前检测桌面端/旧守护进程，防止双进程同时读写 MEMORY.md / memory.db。
+  DSH 桌面端开机静默自启动（Windows）。
+  开机登录后自动最小化启动 DeepSeek Harness 桌面端本体（共用 desktop profile 全部插件、
+  记忆库、模型凭据与微信通道，不再启用独立的 web profile，彻底消除双进程冲突）。
 #>
 param(
   [string]$ProfileName = "desktop",
@@ -22,147 +22,92 @@ function Write-DaemonLog([string]$Message) {
   Add-Content -Path (Join-Path $logDir "gateway-$today.log") -Value $line -Encoding UTF8
 }
 
-# 1. 单实例互斥锁：防止重复拉起多个守护进程
-$mutexName = "Local\dsh-muninn-gateway-$ProfileName"
-$createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
-if (-not $createdNew) {
-  Write-DaemonLog "检测到已有同 profile ($ProfileName) 的网关守护在运行，本次退出。"
-  exit 0
-}
-
 function Test-DesktopGuiRunning {
   try {
     $procs = Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe'" -ErrorAction SilentlyContinue
     foreach ($p in $procs) {
-      if ($p.CommandLine -and ($p.CommandLine -match 'dsh-desktop-host[\\/]lib[\\/]index\.js' -or $p.CommandLine -match 'profiles[\\/]desktop')) {
+      if ($p.CommandLine -and ($p.CommandLine -match 'dsh-desktop-host[\\/]lib[\\/]index\.js' -or $p.CommandLine -match 'profiles[\\/]desktop' -or $p.CommandLine -match '--type=renderer')) {
         return $p.ProcessId
       }
     }
   } catch {
-    /* ignore */
+    # ignore
   }
   return $null
 }
 
-try {
-  # 2. 定位 dsh CLI（提前查找，避免在桌面端退出后才发现路径缺失）
+# 1. 单实例互斥锁：防止重复并发拉起
+$mutexName = "Local\dsh-muninn-gateway-$ProfileName"
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+if (-not $createdNew) {
+  Write-DaemonLog "检测到已有开机自启引导实例在运行，本次退出。"
+  exit 0
+}
 
-  $dshSrc = $null
-  $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
-  if ($dshCmd) {
-    $dshSrc = $dshCmd.Source
-  } else {
-    $candidates = @(
-      (Join-Path (Split-Path -Parent $DshHome) "DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd"),
-      "E:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
-      "D:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
-      "C:\DeepSeekHarness\resources\runtime\cli\bin\dsh.cmd",
-      (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"),
-      "C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"
-    )
-    foreach ($c in $candidates) {
-      if ($c -and (Test-Path $c)) {
-        $dshSrc = $c
-        break
-      }
+try {
+  # 2. 若 DeepSeek Harness 桌面端已在运行，直接跳过
+  $guiPid = Test-DesktopGuiRunning
+  if ($guiPid) {
+    Write-DaemonLog "检测到 DeepSeek Harness 桌面端已在运行（PID=$guiPid），跳过重复拉起。"
+    exit 0
+  }
+
+  # 3. 定位 DeepSeek Harness.exe 桌面端本体
+  $exePath = $null
+  $candidates = @(
+    (Join-Path (Split-Path -Parent $DshHome) "DeepSeekHarness\DeepSeek Harness.exe"),
+    "E:\DeepSeekHarness\DeepSeek Harness.exe",
+    "D:\DeepSeekHarness\DeepSeek Harness.exe",
+    "C:\DeepSeekHarness\DeepSeek Harness.exe",
+    (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\DeepSeek Harness.exe"),
+    "C:\Program Files\DeepSeek Harness\DeepSeek Harness.exe"
+  )
+  foreach ($c in $candidates) {
+    if ($c -and (Test-Path $c)) {
+      $exePath = $c
+      break
     }
   }
-  if (-not $dshSrc) {
-    Write-DaemonLog "未在 PATH 或 DeepSeekHarness 安装目录中找到 dsh 命令，请先确认 DSH 已安装。"
+  if (-not $exePath) {
+    Write-DaemonLog "未找到 DeepSeek Harness.exe，请检查安装目录。"
     exit 1
   }
-  Write-DaemonLog "已定位 dsh CLI：$dshSrc"
 
-  $backoff = @(3, 10, 30)
-  $attempt = 0
+  $workDir = Join-Path (Split-Path -Parent $DshHome) "work"
+  if (-not (Test-Path $workDir)) { $workDir = $DshHome }
 
-  Write-DaemonLog "启动 DSH 纯后台网关守护：profile=$ProfileName port=$Port DSH_HOME=$DshHome"
+  Write-DaemonLog "开机自动最小化启动 DeepSeek Harness 桌面端：$exePath（cwd=$workDir）"
+  $proc = Start-Process -FilePath $exePath -WorkingDirectory $workDir -WindowStyle Minimized -PassThru
 
-  while ($true) {
-    # 桌面端正在运行时，守护进程静默待命（不启动 dsh web，防止双 poller 抢微信消息与写锁冲突）
-    $guiPid = Test-DesktopGuiRunning
-    if ($guiPid) {
-      Write-DaemonLog "检测到 DeepSeek Harness 桌面端运行中（PID=$guiPid），后台网关静默让位，等待桌面端关闭后自动接管…"
-      while (Test-DesktopGuiRunning) {
-        Start-Sleep -Seconds 5
-      }
-      Write-DaemonLog "桌面端已关闭，3 秒后由后台网关接管微信通道…"
-      Start-Sleep -Seconds 3
-    }
-
-    $startedAt = Get-Date
-    $today = $startedAt.ToString("yyyy-MM-dd")
-    $outLog = Join-Path $logDir "dsh-web-$today.log"
-    $errLog = Join-Path $logDir "dsh-web-$today.err.log"
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $dshExt = [System.IO.Path]::GetExtension($dshSrc).ToLowerInvariant()
-    # dsh 0.2.x 中 `dsh web` 本身即选定 web profile，禁止重复传 --profile（且 desktop 仅允许 Electron 启动）
-    $dshArgs = "web --port $Port --no-open"
-    if ($dshExt -eq ".ps1") {
-      $psi.FileName = Join-Path $PSHOME "powershell.exe"
-      $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$dshSrc`" $dshArgs"
-    } elseif ($dshExt -eq ".cmd" -or $dshExt -eq ".bat") {
-      $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "C:\Windows\System32\cmd.exe" }
-      $psi.Arguments = "/d /c `"`"$dshSrc`" $dshArgs`""
-    } else {
-      $psi.FileName = $dshSrc
-      $psi.Arguments = $dshArgs
-    }
-    $workDir = Join-Path (Split-Path -Parent $DshHome) "work"
-    $psi.WorkingDirectory = if (Test-Path $workDir) { $workDir } else { $DshHome }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.Environment["DSH_HOME"] = $DshHome
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    [void]$proc.Start()
-    Write-DaemonLog "dsh web 已启动（PID=$($proc.Id)，cwd=$($psi.WorkingDirectory)），控制台地址 http://127.0.0.1:$Port"
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $yieldedToDesktop = $false
-    while (-not $proc.HasExited) {
-      Start-Sleep -Seconds 3
-      if ($proc.HasExited) { break }
-      $liveGui = Test-DesktopGuiRunning
-      if ($liveGui) {
-        $yieldedToDesktop = $true
-        Write-DaemonLog "检测到桌面端已启动（PID=$liveGui），主动停止后台 dsh web（PID=$($proc.Id)）将微信通道无缝移交桌面端。"
-        try {
-          & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
-        } catch {
-          try { $proc.Kill() } catch {}
+  # 4. Electron 启动后可能自行恢复主窗，前 20 秒内捕获主窗口句柄后立即无焦点最小化（SW_SHOWMINNOACTIVE = 7）
+  try {
+    Add-Type -Namespace Win32 -Name NativeWin -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
+'@
+    $minimized = $false
+    for ($i = 0; $i -lt 100; $i++) {
+      Start-Sleep -Milliseconds 200
+      $guiProcs = Get-Process -Name "DeepSeek Harness" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
+      if ($guiProcs) {
+        foreach ($gp in $guiProcs) {
+          [Win32.NativeWin]::ShowWindowAsync($gp.MainWindowHandle, 7) | Out-Null
         }
+        $minimized = $true
+        Write-DaemonLog "已将 DeepSeek Harness 主窗口静默最小化至后台（PID=$($guiProcs[0].Id)）。"
         break
       }
     }
-    $proc.WaitForExit(5000) | Out-Null
-
-    $outText = try { $stdoutTask.Result } catch { "" }
-    $errText = try { $stderrTask.Result } catch { "" }
-    if ($outText) { Add-Content -Path $outLog -Value $outText -Encoding UTF8 }
-    if ($errText) { Add-Content -Path $errLog -Value $errText -Encoding UTF8 }
-
-    if ($yieldedToDesktop) {
-      $attempt = 0
-      continue
+    if (-not $minimized) {
+      Write-DaemonLog "已拉起 DeepSeek Harness（PID=$($proc.Id)），窗口保持后台状态。"
     }
-
-    $elapsed = ((Get-Date) - $startedAt).TotalSeconds
-    Write-DaemonLog "dsh web 已退出（ExitCode=$($proc.ExitCode)，运行 $([math]::Round($elapsed, 1))s）"
-
-    if ($elapsed -ge 60) { $attempt = 0 }
-    $waitSec = $backoff[[math]::Min($attempt, $backoff.Length - 1)]
-    $attempt += 1
-    Write-DaemonLog "${waitSec}s 后自动重启守护…"
-    Start-Sleep -Seconds $waitSec
+  } catch {
+    Write-DaemonLog "最小化辅助调用跳过（不影响桌面端运行）：$($_.Exception.Message)"
   }
 } finally {
-  $mutex.ReleaseMutex() | Out-Null
-  $mutex.Dispose()
+  if ($mutex) {
+    try { $mutex.ReleaseMutex() } catch {}
+    $mutex.Dispose()
+  }
 }
