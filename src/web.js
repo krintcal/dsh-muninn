@@ -1386,7 +1386,7 @@ export function buildRoutes(api, options = {}) {
 export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
   const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger });
-  ctx.inject({ required: ['webServer', 'connection'], optional: ['connection.authentication'] }, (webCtx) => {
+  ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.get?.('webServer') ?? webCtx.webServer;
       if (!server || typeof server.register !== 'function') return;

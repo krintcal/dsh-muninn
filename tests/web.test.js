@@ -269,7 +269,7 @@ test('registerWebPanel 通过 ctx.effect 注册路由，dispose 时调用每个 
 
   const ctx = {
     inject(services, callback) {
-      assert.deepEqual(services, { required: ['webServer', 'connection'], optional: ['connection.authentication'] });
+      assert.deepEqual(services, ['webServer', 'connection']);
       callback(webCtx);
     },
   };
@@ -839,7 +839,7 @@ test('DSH 0.3.0 适配：package.json 声明 engines.dsh 且 registerWebPanel �
   assert.equal(allowed.payload.ok, true);
 });
 
-test('DSH 0.3.0 适配：inject 声明 optional connection.authentication 且 admit 抛错时平滑降级', async () => {
+test('DSH 0.3.0 适配：inject 使用数组签名且 admit 抛错时平滑降级', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-auth-fallback-'));
   const store = new MemoryStore({ dir });
   const pending = createPendingStore(path.join(dir, 'pending'));
@@ -864,7 +864,7 @@ test('DSH 0.3.0 适配：inject 声明 optional connection.authentication 且 ad
     },
   };
   registerWebPanel(fakeCtx, { store, pending });
-  assert.ok(Array.isArray(capturedDeps?.optional) && capturedDeps.optional.includes('connection.authentication'));
+  assert.deepEqual(capturedDeps, ['webServer', 'connection']);
   const stateRoute = registered.find((r) => r.path === '/api/dsh-memory-notes/state');
   const res = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
   assert.equal(res.res.statusCode, 200);
