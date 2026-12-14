@@ -799,3 +799,42 @@ test('cleanNodeLabel 剥离 Markdown 符号并干净截断', () => {
   assert.equal(cleanNodeLabel('**普瑞塞斯**档案已迁到 `E:\\dsh`', 20), '普瑞塞斯档案已迁到 E:\\dsh');
   assert.equal(cleanNodeLabel('# 博士 - 称呼：**博士**', 18), '博士 - 称呼：博士');
 });
+
+test('DSH 0.3.0 适配：package.json 声明 engines.dsh 且 registerWebPanel 优先走 connection.admit', async () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.match(String(pkg.engines?.dsh || ''), /<0\.4\.0/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-admit-'));
+  const store = new MemoryStore({ dir });
+  const pending = createPendingStore(path.join(dir, 'pending'));
+  const registered = [];
+  let admitDecision = { rejection: 401 };
+  const fakeCtx = {
+    inject(_deps, cb) {
+      cb({
+        webServer: {
+          register(route) {
+            registered.push(route);
+            return () => {};
+          },
+        },
+        connection: {
+          admit() {
+            return admitDecision;
+          },
+        },
+      });
+    },
+  };
+  registerWebPanel(fakeCtx, { store, pending });
+  const stateRoute = registered.find((r) => r.path === '/api/dsh-memory-notes/state');
+  assert.ok(stateRoute);
+
+  const denied = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
+  assert.equal(denied.res.statusCode, 401);
+
+  admitDecision = {};
+  const allowed = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
+  assert.equal(allowed.res.statusCode, 200);
+  assert.equal(allowed.payload.ok, true);
+});

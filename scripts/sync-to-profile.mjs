@@ -10,7 +10,7 @@
  *
  * 用法：node scripts/sync-to-profile.mjs
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,9 +73,23 @@ for (const file of ['index.js', 'client.js', 'cordis.patch.yml', 'README.md', 'i
   if (existsSync(from)) copyOne(from, path.join(profileDir, file));
 }
 
-for (const dir of ['src', 'locale', 'tests', 'scripts']) {
+for (const dir of ['src', 'locale', 'scripts']) {
   const from = path.join(repo, dir);
   if (existsSync(from)) syncTree(from, path.join(profileDir, dir));
 }
 
 console.log(`synced ${repo} -> ${profileDir} (copied ${copied}, unlinked ${unlinked}, hardlinked ${skipped})`);
+
+// 自检：提醒 desktop/package.json 是否仍指向远端版本号（避免装其他插件时被 pnpm 覆回旧版）
+try {
+  const profilePkgPath = path.resolve(profileDir, '..', '..', 'package.json');
+  if (existsSync(profilePkgPath)) {
+    const profilePkg = JSON.parse(readFileSync(profilePkgPath, 'utf8'));
+    const dep = profilePkg?.dependencies?.['dsh-muninn'];
+    if (typeof dep === 'string' && !dep.startsWith('file:')) {
+      console.warn(`[sync-to-profile] 提醒：${profilePkgPath} 中 dsh-muninn 为 "${dep}"（非 file: 本地路径），后续 pnpm 安装其他插件时可能会覆盖本次同步。`);
+    }
+  }
+} catch {
+  /* ignore */
+}

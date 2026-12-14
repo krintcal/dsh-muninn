@@ -1346,15 +1346,32 @@ export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, sug
       const server = webCtx.webServer ?? webCtx.get?.('webServer');
       if (!server || typeof server.register !== 'function') return;
       const connection = webCtx.connection ?? webCtx.get?.('connection');
-      if (typeof connection?.requestRejection !== 'function') {
+      const hasAdmit = typeof connection?.admit === 'function';
+      const hasLegacyReject = typeof connection?.requestRejection === 'function';
+      if (!hasAdmit && !hasLegacyReject) {
         console.warn('[memory-notes] connection service unavailable: panel routes run without GUI token auth');
       }
       const authorize = (req, res) => {
-        if (typeof connection?.requestRejection !== 'function') return false;
-        const rejection = connection.requestRejection(req);
+        let rejection;
+        if (hasAdmit) {
+          const decision = connection.admit(req);
+          rejection =
+            typeof decision === 'number'
+              ? decision
+              : typeof decision?.rejection === 'number'
+                ? decision.rejection
+                : typeof decision?.status === 'number'
+                  ? decision.status
+                  : undefined;
+        } else if (hasLegacyReject) {
+          rejection = connection.requestRejection(req);
+        } else {
+          return false;
+        }
         if (rejection === undefined) return false;
         res.statusCode = rejection;
-        res.setHeader('cache-control', 'no-store');
+        if (typeof res.setHeader === 'function') res.setHeader('cache-control', 'no-store');
+        else if (typeof res.writeHead === 'function') res.writeHead(rejection, { 'cache-control': 'no-store' });
         res.end();
         return true;
       };
