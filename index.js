@@ -25,6 +25,7 @@ import { createReviewLog } from './src/review-log.js';
 import { loadReviewState, reviewStatus } from './src/review-state.js';
 import { reviewToolDefinition } from './src/review-tool.js';
 import { createSkillLibrary } from './src/skills.js';
+import { createSkillNudger } from './src/skill-nudge.js';
 import { skillToolDefinition } from './src/skill-tool.js';
 import { renderLiveSnapshot } from './src/snapshot.js';
 import {
@@ -140,6 +141,9 @@ export function apply(ctx, config = {}) {
   let liveStore = null;
   let liveToolConfig = null;
   let liveSoul = null;
+  let liveLibrary = null;
+  let liveCurator = null;
+  let liveSkillNudger = null;
   const settingsStore = createSettingsStore(
     resolved.dir,
     {
@@ -161,6 +165,10 @@ export function apply(ctx, config = {}) {
       decayHalfLifeDays: config.searchDecayHalfLifeDays ?? 30,
       skillsEnabled: config.skillsEnabled !== false,
       strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
+      skillNudgeEnabled: config.skillNudgeEnabled !== false,
+      skillNudgeMinTools: config.skillNudgeMinTools ?? 6,
+      skillNudgeCooldownTurns: config.skillNudgeCooldownTurns ?? 8,
+      skillNudgeErrorRecovery: config.skillNudgeErrorRecovery !== false,
       curatorEnabled: config.curatorEnabled !== false,
       curatorPaused: config.curatorPaused === true,
       curatorIntervalHours: config.curatorIntervalHours ?? 168,
@@ -193,6 +201,26 @@ export function apply(ctx, config = {}) {
         // 0.26.0：SOUL 注入上限热生效。
         if (liveSoul && typeof liveSoul.setCharLimit === 'function') {
           liveSoul.setCharLimit(next.soulCharLimit);
+        }
+        // 0.27.0：技能库、巡检器与自主沉淀提醒热生效。
+        if (liveLibrary && typeof liveLibrary.setStrictReadBeforeWrite === 'function') {
+          liveLibrary.setStrictReadBeforeWrite(next.strictReadBeforeWrite !== false);
+        }
+        if (liveCurator && typeof liveCurator.updateConfig === 'function') {
+          liveCurator.updateConfig({
+            paused: next.curatorPaused === true || next.curatorEnabled === false,
+            intervalHours: next.curatorIntervalHours,
+            staleAfterDays: next.curatorStaleAfterDays,
+            archiveAfterDays: next.curatorArchiveAfterDays,
+          });
+        }
+        if (liveSkillNudger && typeof liveSkillNudger.updateConfig === 'function') {
+          liveSkillNudger.updateConfig({
+            enabled: next.skillNudgeEnabled !== false,
+            minTools: next.skillNudgeMinTools,
+            cooldownTurns: next.skillNudgeCooldownTurns,
+            errorRecovery: next.skillNudgeErrorRecovery !== false,
+          });
         }
       },
     },
@@ -567,11 +595,39 @@ export function apply(ctx, config = {}) {
     library = createSkillLibrary({
       dir: skillsDir,
       usageFile: path.join(store.dir, 'skill-usage.json'),
-      strictReadBeforeWrite: config.strictReadBeforeWrite !== false,
+      ledgerFile: path.join(store.dir, 'skill-ledger.jsonl'),
+      strictReadBeforeWrite: eff.strictReadBeforeWrite !== false,
     });
+    liveLibrary = library;
     // B1：用例集随技能目录走（skills/<name>/cases.jsonl）。
     skillCases = createSkillCases({ root: skillsDir });
   }
+
+  // Phase 4：curator —— 每轮问一次「到点了吗」，到点才整理（14 天 stale / 30 天归档，
+  // 只归档不删，pinned 免疫，动手前留快照）。触发条件写在 src/curator.js 里。
+  const curator =
+    library && config.curatorEnabled !== false
+      ? createCurator({
+          library,
+          stateDir: store.dir,
+          ctx,
+          store,
+          reviewLog,
+          meta,
+          pending,
+          reflector,
+          config: {
+            intervalHours: eff.curatorIntervalHours ?? 168,
+            staleAfterDays: eff.curatorStaleAfterDays ?? 14,
+            archiveAfterDays: eff.curatorArchiveAfterDays ?? 30,
+            memoryArchiveAfterDays: config.memoryArchiveAfterDays ?? 60,
+            keepSnapshots: config.curatorKeepSnapshots ?? 5,
+            paused: eff.curatorPaused === true || eff.curatorEnabled === false,
+            consolidate: config.curatorConsolidate ?? 'off',
+          },
+        })
+      : undefined;
+  liveCurator = curator;
 
   // 左侧栏「记忆」面板的宿主半边（可选服务 webServer，CLI 宿主没有就自动跳过）。
   if (config.webPanelEnabled !== false) {
@@ -586,6 +642,7 @@ export function apply(ctx, config = {}) {
       memoryManager,
       library,
       skillCases,
+      curator,
       settings: settingsStore,
       ruminator,
       gateway,
@@ -603,31 +660,6 @@ export function apply(ctx, config = {}) {
   if (config.topbarRestartEnabled !== false) {
     registerTopbarRestart(ctx);
   }
-
-  // Phase 4：curator —— 每轮问一次「到点了吗」，到点才整理（14 天 stale / 30 天归档，
-  // 只归档不删，pinned 免疫，动手前留快照）。触发条件写在 src/curator.js 里。
-  const curator =
-    library && config.curatorEnabled !== false
-      ? createCurator({
-          library,
-          stateDir: store.dir,
-          ctx,
-          store,
-          reviewLog,
-          meta,
-          pending,
-          reflector,
-          config: {
-            intervalHours: config.curatorIntervalHours ?? 168,
-            staleAfterDays: config.curatorStaleAfterDays ?? 14,
-            archiveAfterDays: config.curatorArchiveAfterDays ?? 30,
-            memoryArchiveAfterDays: config.memoryArchiveAfterDays ?? 60,
-            keepSnapshots: config.curatorKeepSnapshots ?? 5,
-            paused: config.curatorPaused === true,
-            consolidate: config.curatorConsolidate ?? 'off',
-          },
-        })
-      : undefined;
 
   if (library) ctx.tools.register(skillToolDefinition({ library, curator }));
   if (heartbeat) ctx.tools.register(heartbeatToolDefinition({ heartbeat }));
@@ -712,6 +744,34 @@ export function apply(ctx, config = {}) {
   // context 是 user-role 尾部消息，只在文本变化时追加；section 会改整个系统提示词。
   if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(snapshotContext);
   else ctx.systemPrompt.section(snapshotContext);
+
+  // 0.27.0：技能自主沉淀提醒（独立于 memory:snapshot，按 session 隔离，绝不污染 9000 字前缀缓存）。
+  if (library) {
+    const skillNudger = createSkillNudger({
+      ctx,
+      enabled: eff.skillNudgeEnabled !== false,
+      minTools: eff.skillNudgeMinTools,
+      cooldownTurns: eff.skillNudgeCooldownTurns,
+      errorRecovery: eff.skillNudgeErrorRecovery !== false,
+    });
+    liveSkillNudger = skillNudger;
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => skillNudger.dispose());
+    }
+    const skillNudgeContext = {
+      name: 'memory:skill-nudge',
+      order: config.skillNudgeOrder ?? 9150,
+      text: (session) => {
+        try {
+          if (!shouldInjectFor(session, { kind: 'skill-nudge', settings: settingsStore.get(), config })) return '';
+          return skillNudger.renderContext(session, { reviewDue: Boolean(reviewView()?.due) });
+        } catch {
+          return '';
+        }
+      },
+    };
+    if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(skillNudgeContext);
+  }
 
   // 0.22.0：SOUL.md 人格灵魂注入（order 100 置顶；与 memory:recall 共用统一门禁，未启用/子代理直接返回空串）。
   if (config.soulEnabled !== false) {
@@ -832,7 +892,7 @@ export function apply(ctx, config = {}) {
       order: config.recallOrder ?? 9100,
       text: (session) => {
         try {
-          if (!shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) return '';
+          if (!shouldInjectFor(session, { kind: 'skill-nudge', settings: settingsStore.get(), config })) return '';
           return memoryManager.getLastRecall().text || '';
         } catch {
           return '';
@@ -851,6 +911,8 @@ export function shouldInjectFor(session, { kind = 'soul', settings = {}, config 
     if (config.soulEnabled === false || settings.soulEnabled === false) return false;
   } else if (kind === 'recall') {
     if (config.autoPrefetch === false || settings.autoPrefetch === false) return false;
+  } else if (kind === 'skill-nudge') {
+    if (config.skillNudgeEnabled === false || settings.skillNudgeEnabled === false) return false;
   }
   const skipSub = settings.soulSkipSubagent !== false && config.soulSkipSubagent !== false;
   if (skipSub && session && typeof session === 'object') {

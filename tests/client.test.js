@@ -336,15 +336,15 @@ test("面板用标签页一次只展示一条轨，并显示各轨条数", async
 	assert.match(text, /MEMORY · 我的工作笔记/);
 	assert.doesNotMatch(text, /USER PROFILE · 用户是谁/);
 });
-test("面板没有 review / 变更记录时隐藏这两个区块，只留诊断入口", async () => {
+test("面板没有 review / 变更记录时隐藏这两个区块，只留活动中心入口", async () => {
 	const text = await renderPanel(panelState());
 	assert.doesNotMatch(text, /最近 review/);
 	assert.doesNotMatch(text, /最近变更/);
 	assert.doesNotMatch(text, /导出 JSON/);
-	assert.match(text, /历史 \/ 同步/);
+	assert.match(text, /活动中心/);
 });
 
-test("过期的 pending 不再渲染「批准」，只留「丢弃这条过期提案」", async () => {
+test("过期的 pending 在活动中心待确认页签不再渲染「批准」，只留「丢弃这条过期提案」", async () => {
 	const now = Date.now();
 	const text = await renderPanel(
 		panelState({
@@ -361,6 +361,7 @@ test("过期的 pending 不再渲染「批准」，只留「丢弃这条过期�
 				{ id: "p-fresh", created_at: now, target: "memory", action: "patch", old_text: "old", content: "new" },
 			],
 		}),
+		[true, "pending"],
 	);
 	assert.match(text, /丢弃这条过期提案/);
 	assert.match(text, /条目自提案后已变/);
@@ -618,7 +619,7 @@ test("搜索无结果与请求失败分别给出空态和红字原因", async ()
 });
 
 test("pending 用 diff 风格展示删除行与新增行，批量 ops 也逐行展示", async () => {
-	const longOld = "o".repeat(300);
+	const longOld = "o".repeat(350);
 	const text = await renderPanel(
 		panelState({
 			pending: [
@@ -635,6 +636,7 @@ test("pending 用 diff 风格展示删除行与新增行，批量 ops 也逐行�
 				},
 			],
 		}),
+		[true, "pending"],
 	);
 	assert.match(text, /− o{50}/);
 	assert.match(text, /\+ new fact/);
@@ -729,14 +731,14 @@ test("关闭态不渲染诊断抽屉，打开后渲染 dialog 与三段导航", 
 	const tree = await renderPanelTree(panelState(), [true, "history"]);
 	const dialogs = collectNodes(tree, (node) => node.props && node.props.role === "dialog");
 	assert.equal(dialogs.length, 1);
-	assert.equal(dialogs[0].props["aria-label"], "诊断面板");
+	assert.equal(dialogs[0].props["aria-label"], "活动中心");
 	assert.equal(dialogs[0].props["aria-modal"], "false");
 	assert.ok(
 		collectNodes(tree, (node) => node.props && "data-dsh-memory-notes-drawer" in node.props).length >= 1,
 		"open drawer must expose the screenshot hook attribute",
 	);
 	const text = textOf(tree);
-	for (const label of ["历史", "冲突", "同步"]) assert.match(text, new RegExp(label));
+	for (const label of ["待确认", "变更历史", "冲突检测"]) assert.match(text, new RegExp(label));
 });
 
 test("诊断抽屉按段渲染：同步段有导出，冲突段列出冲突条目", async () => {
@@ -889,12 +891,11 @@ test("SkillsView 渲染目录总数、截断描述、状态标签与操作按钮
 	const out = textOf(tree);
 	assert.match(out, /2 个技能 · C:\\Users\\demo\\\.agents\\skills/);
 	assert.match(out, /alpha-skill/);
-	assert.match(out, /固定/);
 	assert.match(out, /取消固定/);
 	assert.match(out, /用了 4 次 · 改过 1 次/);
 	assert.match(out, /old-skill/);
-	assert.match(out, /已归档/);
-	assert.match(out, /⋯/);
+	assert.match(out, /从 Hermes 导入/);
+	assert.match(out, /自动巡检设置/);
 });
 
 test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按钮", async () => {
@@ -926,15 +927,14 @@ test("SettingsView 渲染热配置表单且不含导入 Hermes / Claude Code 按
 		},
 	});
 	const out = textOf(tree);
-	assert.match(out, /记忆与召回/);
-	assert.match(out, /定时整理/);
-	assert.match(out, /人格与安全/);
-	assert.match(out, /同步与维护/);
-	assert.match(out, /记忆配额与写入门控/);
+	assert.match(out, /记忆与配额/);
+	assert.match(out, /自主整理与沉淀/);
+	assert.match(out, /高级与维护/);
+	assert.match(out, /记忆配额与注入预算/);
 	assert.match(out, /召回与时效衰减/);
 	assert.doesNotMatch(out, /最近 review/);
-	const ruminateTree = SettingsView({ initialSettings: { ruminateEnabled: true, curatorEnabled: true }, initialTab: "ruminate" });
-	assert.match(textOf(ruminateTree), /技能与 Curator 自动巡检/);
+	const ruminateTree = SettingsView({ initialSettings: { ruminateEnabled: true, skillNudgeEnabled: true }, initialTab: "ruminate" });
+	assert.match(textOf(ruminateTree), /技能自主沉淀提醒/);
 	const personaTree = SettingsView({ initialSettings: { soulEnabled: true, soulSkipSubagent: true }, initialTab: "persona" });
 	assert.match(textOf(personaTree), /SOUL 注入与写入安全/);
 	const syncTree = SettingsView({ initialSettings: { memoryCharLimit: 4000 }, initialTab: "sync" });

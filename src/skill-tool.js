@@ -27,6 +27,7 @@ const PARAMETERS = {
     },
     name: { type: 'string', description: 'Skill name (kebab-case).' },
     description: { type: 'string', description: 'One-line description shown in the skill index (<= 60 chars).' },
+    category: { type: 'string', description: 'Optional category label (e.g. 开发调试, 日常效率, 系统运维, 内容创作).' },
     body: { type: 'string', description: 'SKILL.md body (markdown instructions) for create.' },
     old_string: { type: 'string', description: 'Exact text to replace (patch).' },
     new_string: { type: 'string', description: 'Replacement text (patch).' },
@@ -64,13 +65,14 @@ export function skillToolDefinition({ library, curator } = {}) {
             return { success: true, ...skill };
           }
           case 'create':
-            return library.create({ name: input.name, description: input.description, body: input.body });
+            return library.create({ name: input.name, description: input.description, category: input.category, body: input.body, actor: 'agent' });
           case 'patch':
             return library.patch({
               name: input.name,
               oldString: input.old_string,
               newString: input.new_string,
               description: input.description,
+              actor: 'agent',
             });
           case 'delete':
             return library.remove({ name: input.name, absorbedInto: input.absorbed_into });

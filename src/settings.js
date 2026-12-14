@@ -36,6 +36,10 @@ export const DEFAULT_SETTINGS = {
   // 3. 技能与 Curator / 自反刍整理
   skillsEnabled: true,
   strictReadBeforeWrite: true,
+  skillNudgeEnabled: true,
+  skillNudgeMinTools: 6,
+  skillNudgeCooldownTurns: 8,
+  skillNudgeErrorRecovery: true,
   curatorEnabled: true,
   curatorPaused: false,
   curatorIntervalHours: 168,
@@ -71,6 +75,8 @@ const INT_BOUNDS = {
   curatorStaleAfterDays: [1, 365],
   curatorArchiveAfterDays: [1, 730],
   ruminateIntervalHours: [1, 720],
+  skillNudgeMinTools: [2, 30],
+  skillNudgeCooldownTurns: [1, 50],
 };
 
 const BOOL_KEYS = [
@@ -79,6 +85,8 @@ const BOOL_KEYS = [
   'autoExtract',
   'skillsEnabled',
   'strictReadBeforeWrite',
+  'skillNudgeEnabled',
+  'skillNudgeErrorRecovery',
   'curatorEnabled',
   'curatorPaused',
   'ruminateEnabled',

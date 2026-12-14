@@ -401,5 +401,13 @@ export function createCurator({ library, stateDir, config = {}, ctx, store, revi
     }
   }
 
-  return { due, run, maybeRun, state: readState, paths: { statePath, ledgerPath, archiveDir, backupDir } };
+  function updateConfig(patch = {}) {
+    if (typeof patch.paused === 'boolean') settings.paused = patch.paused;
+    if (typeof patch.enabled === 'boolean') settings.paused = !patch.enabled || Boolean(patch.paused);
+    if (patch.intervalHours !== undefined) settings.intervalHours = Math.max(1, Number(patch.intervalHours) || 168);
+    if (patch.staleAfterDays !== undefined) settings.staleAfterDays = Math.max(1, Number(patch.staleAfterDays) || 14);
+    if (patch.archiveAfterDays !== undefined) settings.archiveAfterDays = Math.max(1, Number(patch.archiveAfterDays) || 30);
+  }
+
+  return { due, run, maybeRun, updateConfig, state: readState, config: () => ({ ...settings }), paths: { statePath, ledgerPath, archiveDir, backupDir } };
 }

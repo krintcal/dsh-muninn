@@ -110,7 +110,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -630,12 +630,15 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           }
         };
 
-        const descriptions = new Map((library.list() ?? []).map((skill) => [skill.name, skill.description ?? '']));
+        const listed = library.list() ?? [];
+        const descriptions = new Map(listed.map((skill) => [skill.name, skill.description ?? '']));
+        const categoriesMap = new Map(listed.map((skill) => [skill.name, skill.category || '未分类']));
         const active = (library.activity() ?? []).map((skill) => {
           const inspected = inspectSkillFile(skill.path, skill.name);
           return {
             name: skill.name,
             description: descriptions.get(skill.name) ?? '',
+            category: categoriesMap.get(skill.name) || '未分类',
             state: skill.state,
             disabled: false,
             pinned: skill.pinned === true,
@@ -654,6 +657,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           return {
             name: skill.name,
             description: skill.description ?? '',
+            category: skill.category || '未分类',
             state: 'disabled',
             disabled: true,
             pinned: false,
@@ -668,13 +672,21 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           };
         });
         const skills = [...active, ...disabled];
+        const categories = [...new Set(skills.map((s) => s.category || '未分类'))].sort();
         const enabledSkills = active.filter((s) => s.state !== 'archived');
         const metadata_budget = {
           used: enabledSkills.reduce((sum, s) => sum + (Number(s.meta_chars) || 0), 0),
           limit: 4000,
           enabled_count: enabledSkills.length,
         };
-        return { ok: true, dir: library.dir, count: skills.length, metadata_budget, skills };
+        const ledger = typeof library.listLedger === 'function' ? library.listLedger('', 50) : [];
+        const curatorInfo = curator
+          ? {
+              ...(typeof curator.status === 'function' ? curator.status() : {}),
+              ...(typeof curator.config === 'function' ? curator.config() : {}),
+            }
+          : null;
+        return { ok: true, dir: library.dir, count: skills.length, categories, metadata_budget, skills, ledger, curator: curatorInfo };
       } catch (err) {
         return { ok: false, error: err?.message ?? String(err) };
       }
@@ -690,11 +702,41 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
           const skill = library.read(name);
           if (!skill) return { ok: false, error: `skill ${name} not found` };
           const history = typeof library.listHistory === 'function' ? library.listHistory(name) : [];
+          const ledger = typeof library.listLedger === 'function' ? library.listLedger(name, 30) : [];
           const cases = skillCases ? skillCases.list(name) : [];
           const score = skillCases && typeof scoreSkill === 'function'
             ? scoreSkill({ text: skill.text, cases }).score
             : undefined;
-          return { ok: true, name: skill.name, text: skill.text, path: skill.path, history, cases, score };
+          return { ok: true, name: skill.name, category: skill.category || '未分类', text: skill.text, path: skill.path, history, ledger, cases, score };
+        }
+        if (input.action === 'create') {
+          const result = library.create({
+            name,
+            description: input.description,
+            category: input.category,
+            body: input.body,
+            actor: 'user',
+          });
+          return result?.success === false
+            ? { ok: false, error: result.error ?? 'create failed' }
+            : { ok: true, name: result.name, path: result.path, category: result.category || '未分类' };
+        }
+        if (input.action === 'scan_hermes') {
+          if (typeof library.scanHermesSkills !== 'function') return { ok: false, error: 'not supported' };
+          const result = library.scanHermesSkills(input.dir);
+          return result?.ok === false
+            ? { ok: false, error: result.error || 'scan failed', dir: result.dir }
+            : { ok: true, ...result };
+        }
+        if (input.action === 'import_hermes') {
+          if (typeof library.importHermesSkills !== 'function') return { ok: false, error: 'not supported' };
+          const result = library.importHermesSkills({
+            dir: input.dir,
+            names: Array.isArray(input.names) ? input.names : undefined,
+            enable: input.enable !== false,
+            overwrite: input.overwrite === true,
+          });
+          return result?.ok === false ? { ok: false, error: result.error || 'import failed' } : result;
         }
         /* B1：用例集增删查。 */
         if (input.action === 'case_list') {
@@ -741,10 +783,13 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             : { ok: true, name, disabled: result?.disabled === true };
         }
         if (input.action === 'save') {
-          const result = typeof library.saveRaw === 'function' ? library.saveRaw(name, input.text) : { success: false, error: 'not supported' };
+          const result =
+            typeof library.saveRaw === 'function'
+              ? library.saveRaw(name, input.text, { category: input.category, actor: 'user' })
+              : { success: false, error: 'not supported' };
           return result?.success === false
             ? { ok: false, error: result.error ?? 'save failed' }
-            : { ok: true, name, text: result.text, history: result.history ?? [] };
+            : { ok: true, name, text: result.text, category: result.category || '未分类', history: result.history ?? [] };
         }
         if (input.action === 'restore') {
           const result =
@@ -763,7 +808,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
         }
         return {
           ok: false,
-          error: `Unknown action '${String(input.action)}'. Use: read, pin, unpin, disable, enable, save, restore, delete`,
+          error: `Unknown action '${String(input.action)}'. Use: read, create, scan_hermes, import_hermes, pin, unpin, disable, enable, save, restore, delete`,
         };
       } catch (err) {
         return { ok: false, error: err?.message ?? String(err) };
@@ -1338,9 +1383,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const server = webCtx.webServer ?? webCtx.get?.('webServer');

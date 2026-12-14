@@ -10,8 +10,10 @@
  * 同样的 read-before-write 与「删除必须有去处」，只是不分 category（DSH 的技能目录是平的）。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { auditSkillText, measureSkillMetadataBudget } from './skill-audit.js';
 
 // 与宿主 dsh-skill 完全一致（/^[a-z0-9]+(?:-[a-z0-9]+)*$/）：比宿主宽松的名字写出去
 // 会被宿主 warn 后整条忽略，插件自己却列得出来 —— 那种「静默无效」最难查。
@@ -19,26 +21,94 @@ const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_BODY = 100_000;
 const MAX_DESCRIPTION = 60;
 
-/** 读取 frontmatter（只支持简单 key: value，刻意不引入 YAML 依赖）。 */
+const HERMES_CATEGORY_MAP = {
+  'software-development': '开发调试',
+  devops: '系统运维',
+  productivity: '日常效率',
+  research: '信息检索',
+  web: '信息检索',
+  media: '内容创作',
+  creative: '内容创作',
+  'social-media': '内容创作',
+  'note-taking': '笔记归档',
+  email: '日常效率',
+  apple: '系统运维',
+  'autonomous-ai-agents': '智能体协作',
+};
+
+export function normalizeCategory(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '未分类';
+  const low = s.toLowerCase();
+  return HERMES_CATEGORY_MAP[low] || s.slice(0, 24);
+}
+
+/** 读取 frontmatter（支持顶层 key: value 及 Hermes 嵌套 metadata.hermes.category / platforms）。 */
 export function parseFrontmatter(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
   if (!match) return { meta: {}, body: text, hasFrontmatter: false };
   const meta = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const pair = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
-    if (!pair) continue;
-    const raw = pair[2].trim();
-    // 我们写出去的是 JSON 字符串（YAML 的 double-quoted flow scalar），读回来按同样转义还原。
-    const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(raw);
-    if (quoted) {
-      try {
-        meta[pair[1]] = JSON.parse(`"${quoted[1]}"`);
-      } catch {
-        meta[pair[1]] = quoted[1];
+  const lines = match[1].split(/\r?\n/);
+  let inHermesMeta = false;
+  let inPlatformsList = false;
+  for (const line of lines) {
+    if (inPlatformsList) {
+      const listItem = /^\s+-\s*(.+)$/.exec(line);
+      if (listItem) {
+        if (!Array.isArray(meta.platforms)) meta.platforms = [];
+        meta.platforms.push(listItem[1].trim().replace(/^['"]|['"]$/g, ''));
+        continue;
       }
+      if (/^\S/.test(line) || /^\s+[A-Za-z][\w-]*:/.test(line)) {
+        inPlatformsList = false;
+      }
+    }
+    const topPair = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
+    if (topPair) {
+      inHermesMeta = topPair[1] === 'metadata';
+      const raw = topPair[2].trim();
+      if (topPair[1] === 'platforms') {
+        const inlineArr = /^\[([^\]]*)\]$/.exec(raw);
+        if (inlineArr) {
+          meta.platforms = inlineArr[1].split(',').map((x) => x.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+        } else if (!raw) {
+          meta.platforms = [];
+          inPlatformsList = true;
+        }
+        continue;
+      }
+      const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(raw);
+      if (quoted) {
+        try {
+          meta[topPair[1]] = JSON.parse(`"${quoted[1]}"`);
+        } catch {
+          meta[topPair[1]] = quoted[1];
+        }
+        continue;
+      }
+      meta[topPair[1]] = raw.replace(/^['"]|['"]$/g, '');
       continue;
     }
-    meta[pair[1]] = raw.replace(/^['"]|['"]$/g, '');
+    if (inHermesMeta || /^\s+/.test(line)) {
+      const nestedCat = /^\s+category:\s*(.+)$/.exec(line);
+      if (nestedCat && !meta.category) {
+        meta.category = nestedCat[1].trim().replace(/^['"]|['"]$/g, '');
+      }
+      const nestedPlat = /^\s+platforms:\s*(.*)$/.exec(line);
+      if (nestedPlat && !meta.platforms) {
+        const rawP = nestedPlat[1].trim();
+        const inlineArr = /^\[([^\]]*)\]$/.exec(rawP);
+        if (inlineArr) {
+          meta.platforms = inlineArr[1]
+            .split(',')
+            .map((x) => x.trim().replace(/^['"]|['"]$/g, ''))
+            .filter(Boolean);
+        } else if (!rawP) {
+          meta.platforms = [];
+          inPlatformsList = true;
+        }
+      }
+    }
   }
   return { meta, body: match[2], hasFrontmatter: true };
 }
@@ -63,13 +133,17 @@ export function validateSkill({ name, description, body, allowMissingBody = fals
  * frontmatter 的 description 一律写成 YAML double-quoted 标量：`:` `#` `$` 引号、以及
  * 「看起来像嵌套 map」的文本都会让宿主的 yaml 解析器报错，而插件自己的正则读回来却正常。
  */
-function renderSkill({ name, description, body }) {
-  return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n\n${(body ?? '').trim()}\n`;
+function renderSkill({ name, description, category, body }) {
+  const cat = normalizeCategory(category);
+  const catLine = cat && cat !== '未分类' ? `category: ${JSON.stringify(cat)}\n` : '';
+  return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n${catLine}---\n\n${(body ?? '').trim()}\n`;
 }
 
 /** 技能库：所有写操作都落在这里，路径一律限制在根目录内。 */
-export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = true }) {
+export function createSkillLibrary({ dir, usageFile, ledgerFile, strictReadBeforeWrite = true }) {
   const root = path.resolve(dir);
+  let strictMode = strictReadBeforeWrite !== false;
+  const resolvedLedgerFile = ledgerFile || (usageFile ? path.join(path.dirname(usageFile), 'skill-ledger.jsonl') : null);
   // read-before-write：记下「读过时」的 SKILL.md 摘要，写之前比对。
   // 抄 Hermes 的 skill_manager_guards（read-before-write 强制），但用内容哈希而不是
   // 只记「读过没」——读写之间被别人改过时，旧文本上的 patch 会悄悄写坏技能。
@@ -101,7 +175,7 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
 
   /** 写前检查：必须读过、且读完之后文件没被改过。返回错误文案或 undefined。 */
   function requireRead(name, action) {
-    if (!strictReadBeforeWrite) return undefined;
+    if (!strictMode) return undefined;
     const seen = reads.get(name);
     if (seen === undefined) {
       return `read the skill first: skill_manage(action="read", name="${name}") before ${action}`;
@@ -135,16 +209,64 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     }
   }
 
+  function recordLedger({ actor = 'agent', action = 'create', skill = '', category = '未分类', summary = '', charsAfter = 0 } = {}) {
+    if (!resolvedLedgerFile || !skill) return;
+    try {
+      const entry = {
+        id: createHash('sha256').update(`${Date.now()}:${skill}:${action}:${Math.random()}`).digest('hex').slice(0, 8),
+        at: new Date().toISOString(),
+        actor,
+        action,
+        skill,
+        category: normalizeCategory(category),
+        summary: String(summary || '').slice(0, 140),
+        chars_after: Number(charsAfter) || 0,
+      };
+      fs.mkdirSync(path.dirname(resolvedLedgerFile), { recursive: true });
+      const lines = fs.existsSync(resolvedLedgerFile)
+        ? fs.readFileSync(resolvedLedgerFile, 'utf8').split('\n').filter((l) => l.trim())
+        : [];
+      lines.push(JSON.stringify(entry));
+      const bounded = lines.slice(-200);
+      fs.writeFileSync(resolvedLedgerFile, `${bounded.join('\n')}\n`, 'utf8');
+    } catch {
+      /* 账本写失败不阻塞主流程 */
+    }
+  }
+
+  function listLedger(skillName = '', limit = 50) {
+    if (!resolvedLedgerFile || !fs.existsSync(resolvedLedgerFile)) return [];
+    try {
+      const out = [];
+      for (const line of fs.readFileSync(resolvedLedgerFile, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && (!skillName || parsed.skill === skillName)) out.push(parsed);
+        } catch {
+          /* skip */
+        }
+      }
+      return out.reverse().slice(0, Math.max(1, limit));
+    } catch {
+      return [];
+    }
+  }
+
   function list() {
     if (!fs.existsSync(root)) return [];
     const entries = [];
     for (const dirent of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!dirent.isDirectory()) continue;
-      if (dirent.name === '.archive' || dirent.name === '.curator_backups') continue;
+      if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
       const file = path.join(root, dirent.name, 'SKILL.md');
       if (!fs.existsSync(file)) continue;
       const { meta } = parseFrontmatter(fs.readFileSync(file, 'utf8'));
-      entries.push({ name: dirent.name, description: meta.description ?? '', path: file });
+      entries.push({
+        name: dirent.name,
+        description: meta.description ?? '',
+        category: normalizeCategory(meta.category),
+        path: file,
+      });
     }
     return entries.sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -213,8 +335,11 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
       const file = path.join(disabledRoot, entry.name, 'SKILL.md');
       if (!fs.existsSync(file)) continue;
       let description = '';
+      let category = '未分类';
       try {
-        description = parseFrontmatter(fs.readFileSync(file, 'utf8')).meta.description ?? '';
+        const parsed = parseFrontmatter(fs.readFileSync(file, 'utf8'));
+        description = parsed.meta.description ?? '';
+        category = normalizeCategory(parsed.meta.category);
       } catch {
         /* ignore */
       }
@@ -227,6 +352,7 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
       results.push({
         name: entry.name,
         description,
+        category,
         path: file,
         dir: path.dirname(file),
         disabled: true,
@@ -320,22 +446,36 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     fs.writeFileSync(hf, `${bounded.map((it) => JSON.stringify(it)).join('\n')}\n`, 'utf8');
   }
 
-  function saveRaw(name, text) {
-    const raw = String(text ?? '');
+  function saveRaw(name, text, { category, actor = 'user' } = {}) {
+    let raw = String(text ?? '');
     if (!raw.trim()) return { success: false, error: 'SKILL.md content cannot be empty' };
     if (Buffer.byteLength(raw, 'utf8') > 1024 * 1024) return { success: false, error: 'SKILL.md exceeds 1 MiB' };
     const activeFile = skillPath(name);
     const disFile = path.join(disabledSkillDir(name), 'SKILL.md');
     const file = fs.existsSync(activeFile) ? activeFile : fs.existsSync(disFile) ? disFile : null;
     if (!file) return { success: false, error: `skill ${name} not found` };
+    if (typeof category === 'string' && category.trim()) {
+      const parsed = parseFrontmatter(raw);
+      if (parsed.hasFrontmatter) {
+        const nextCat = normalizeCategory(category);
+        raw = renderSkill({
+          name: parsed.meta.name || name,
+          description: parsed.meta.description || name,
+          category: nextCat,
+          body: parsed.body,
+        });
+      }
+    }
     const prev = fs.readFileSync(file, 'utf8');
     if (prev !== raw) appendHistory(name, prev);
     fs.writeFileSync(file, raw, 'utf8');
+    const finalCat = normalizeCategory(parseFrontmatter(raw).meta.category);
     if (file === activeFile) {
       reads.set(name, digestOf(file));
       bumpUsage(name, 'patch_count');
     }
-    return { success: true, name, path: file, text: raw, history: listHistory(name) };
+    recordLedger({ actor, action: 'save', skill: name, category: finalCat, summary: '更新技能内容', charsAfter: raw.length });
+    return { success: true, name, category: finalCat, path: file, text: raw, history: listHistory(name) };
   }
 
   function restoreHistory(name, historyId) {
@@ -349,28 +489,33 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     if (fs.existsSync(activeFile)) {
       bumpUsage(name, 'view_count');
       reads.set(name, digestOf(activeFile));
-      return { name, path: activeFile, text: fs.readFileSync(activeFile, 'utf8') };
+      const text = fs.readFileSync(activeFile, 'utf8');
+      return { name, path: activeFile, category: normalizeCategory(parseFrontmatter(text).meta.category), text };
     }
     const disFile = path.join(disabledSkillDir(name), 'SKILL.md');
     if (fs.existsSync(disFile)) {
-      return { name, path: disFile, disabled: true, text: fs.readFileSync(disFile, 'utf8') };
+      const text = fs.readFileSync(disFile, 'utf8');
+      return { name, path: disFile, disabled: true, category: normalizeCategory(parseFrontmatter(text).meta.category), text };
     }
     return undefined;
   }
 
-  function create({ name, description, body }) {
+  function create({ name, description, category, body, actor = 'agent' }) {
     const problem = validateSkill({ name, description, body });
     if (problem) return { success: false, error: problem };
     const file = skillPath(name);
     if (fs.existsSync(file)) return { success: false, error: `skill ${name} already exists; use patch to edit it` };
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, renderSkill({ name, description, body }), 'utf8');
+    const rendered = renderSkill({ name, description, category, body });
+    fs.writeFileSync(file, rendered, 'utf8');
     reads.set(name, digestOf(file));
     bumpUsage(name, 'use_count');
-    return { success: true, name, path: file, note: 'Skill created. Edit with patch when it turns out to be wrong.' };
+    const finalCat = normalizeCategory(category);
+    recordLedger({ actor, action: 'create', skill: name, category: finalCat, summary: description, charsAfter: rendered.length });
+    return { success: true, name, category: finalCat, path: file, text: rendered, note: 'Skill created. Edit with patch when it turns out to be wrong.' };
   }
 
-  function patch({ name, oldString, newString, description, replaceAll = false }) {
+  function patch({ name, oldString, newString, description, replaceAll = false, actor = 'agent' }) {
     const file = skillPath(name);
     // 刻意不走 read()：改技能不该把 view_count 也算一次「看」。
     if (!fs.existsSync(file)) return { success: false, error: `skill ${name} not found; call skill_manage(action="create") first` };
@@ -403,6 +548,14 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     fs.writeFileSync(current.path, replaced, 'utf8');
     reads.set(name, digestOf(current.path));
     bumpUsage(name, 'patch_count');
+    recordLedger({
+      actor,
+      action: 'patch',
+      skill: name,
+      category: normalizeCategory(meta.category),
+      summary: `修补 ${hits} 处内容`,
+      charsAfter: replaced.length,
+    });
     return { success: true, name, path: current.path, replaced: hits };
   }
 
@@ -435,6 +588,189 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     return { success: true, name, path: target };
   }
 
+  function resolveHermesDir(customDir) {
+    const candidates = [
+      typeof customDir === 'string' && customDir.trim() ? customDir.trim() : '',
+      process.env.HERMES_SKILLS_DIR || '',
+      process.env.HERMES_HOME ? path.join(process.env.HERMES_HOME, 'skills') : '',
+      path.join(os.homedir(), '.hermes', 'skills'),
+      'E:\\Hermes\\core\\skills',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      try {
+        if (fs.existsSync(c) && fs.statSync(c).isDirectory()) return path.resolve(c);
+      } catch {
+        /* ignore */
+      }
+    }
+    return candidates[0] || '';
+  }
+
+  function countDirFiles(dirPath) {
+    let count = 0;
+    const walk = (cur) => {
+      let items;
+      try {
+        items = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const it of items) {
+        if (it.name.startsWith('.') || it.name === '__pycache__' || it.name === 'node_modules') continue;
+        const full = path.join(cur, it.name);
+        if (it.isDirectory()) walk(full);
+        else count += 1;
+      }
+    };
+    walk(dirPath);
+    return count;
+  }
+
+  function copySkillDirSafe(srcDir, dstDir) {
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const it of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      if (it.name.startsWith('.') || it.name === '__pycache__' || it.name === 'node_modules') continue;
+      const from = path.join(srcDir, it.name);
+      const to = path.join(dstDir, it.name);
+      if (it.isDirectory()) copySkillDirSafe(from, to);
+      else fs.copyFileSync(from, to);
+    }
+  }
+
+  function scanHermesSkills(customDir) {
+    const srcRoot = resolveHermesDir(customDir);
+    if (!srcRoot || !fs.existsSync(srcRoot)) {
+      return { dir: srcRoot, found: false, categories: [], total: 0, importable: 0 };
+    }
+    const existingSet = new Set([
+      ...list().map((s) => s.name.toLowerCase()),
+      ...listDisabled().map((s) => s.name.toLowerCase()),
+    ]);
+    const catMap = new Map();
+    const pushSkill = (rawCatName, skillDirPath, fallbackName) => {
+      const skillFile = path.join(skillDirPath, 'SKILL.md');
+      if (!fs.existsSync(skillFile)) return;
+      let rawText = '';
+      try {
+        rawText = fs.readFileSync(skillFile, 'utf8');
+      } catch {
+        return;
+      }
+      const { meta } = parseFrontmatter(rawText);
+      const candidateName = String(meta.name || fallbackName || path.basename(skillDirPath))
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (!candidateName || !NAME_RE.test(candidateName)) return;
+      const rawDesc = String(meta.description || candidateName).replace(/[\r\n]+/g, ' ').trim();
+      const clippedDesc = rawDesc.length > MAX_DESCRIPTION ? `${rawDesc.slice(0, MAX_DESCRIPTION - 1)}…` : rawDesc;
+      const mappedCat = normalizeCategory(meta.category || rawCatName || '未分类');
+      const exists = existingSet.has(candidateName);
+      const platforms = Array.isArray(meta.platforms) ? meta.platforms : [];
+      const audit = auditSkillText(rawText);
+      const metaChars = measureSkillMetadataBudget(rawText, candidateName).chars;
+      const entry = {
+        name: candidateName,
+        description: clippedDesc,
+        category: mappedCat,
+        srcDir: skillDirPath,
+        exists,
+        valid: Boolean(clippedDesc),
+        platforms,
+        files_count: countDirFiles(skillDirPath),
+        meta_chars: metaChars,
+        audit,
+      };
+      if (!catMap.has(mappedCat)) {
+        catMap.set(mappedCat, { name: rawCatName || mappedCat, mapped_category: mappedCat, skills: [] });
+      }
+      catMap.get(mappedCat).skills.push(entry);
+    };
+
+    for (const dirent of fs.readdirSync(srcRoot, { withFileTypes: true })) {
+      if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
+      const lvl1 = path.join(srcRoot, dirent.name);
+      if (fs.existsSync(path.join(lvl1, 'SKILL.md'))) {
+        pushSkill('未分类', lvl1, dirent.name);
+        continue;
+      }
+      let subs;
+      try {
+        subs = fs.readdirSync(lvl1, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const sub of subs) {
+        if (!sub.isDirectory() || sub.name.startsWith('.')) continue;
+        const lvl2 = path.join(lvl1, sub.name);
+        if (fs.existsSync(path.join(lvl2, 'SKILL.md'))) {
+          pushSkill(dirent.name, lvl2, sub.name);
+        }
+      }
+    }
+
+    const categories = [...catMap.values()]
+      .map((c) => ({ ...c, skills: c.skills.sort((a, b) => a.name.localeCompare(b.name)) }))
+      .sort((a, b) => a.mapped_category.localeCompare(b.mapped_category));
+    const allSkills = categories.flatMap((c) => c.skills);
+    return {
+      dir: srcRoot,
+      found: true,
+      categories,
+      total: allSkills.length,
+      importable: allSkills.filter((s) => !s.exists).length,
+    };
+  }
+
+  function importHermesSkills({ dir: customDir, names, enable = true, overwrite = false } = {}) {
+    const scanned = scanHermesSkills(customDir);
+    if (!scanned.found) {
+      return { ok: false, dir: scanned.dir, error: `未找到 Hermes 技能目录：${scanned.dir || '(未配置)'}`, imported: [], skipped: [], failed: [], count: 0 };
+    }
+    const wantSet = Array.isArray(names) && names.length > 0 ? new Set(names.map((n) => String(n).trim().toLowerCase())) : null;
+    const imported = [];
+    const skipped = [];
+    const failed = [];
+    const targetBase = enable ? root : disabledRoot;
+
+    for (const cat of scanned.categories) {
+      for (const sk of cat.skills) {
+        if (wantSet && !wantSet.has(sk.name.toLowerCase())) continue;
+        if (sk.exists && !overwrite) {
+          skipped.push({ name: sk.name, reason: '已存在同名技能' });
+          continue;
+        }
+        try {
+          const dstDir = inside(path.join(targetBase, sk.name));
+          copySkillDirSafe(sk.srcDir, dstDir);
+          const rawText = fs.readFileSync(path.join(dstDir, 'SKILL.md'), 'utf8');
+          const { body } = parseFrontmatter(rawText);
+          const normalized = renderSkill({
+            name: sk.name,
+            description: sk.description,
+            category: sk.category,
+            body,
+          });
+          fs.writeFileSync(path.join(dstDir, 'SKILL.md'), normalized, 'utf8');
+          if (enable) bumpUsage(sk.name, 'use_count');
+          recordLedger({
+            actor: 'import',
+            action: 'import_hermes',
+            skill: sk.name,
+            category: sk.category,
+            summary: `从 Hermes 导入（${sk.files_count} 个文件）`,
+            charsAfter: normalized.length,
+          });
+          imported.push(sk.name);
+        } catch (err) {
+          failed.push({ name: sk.name, error: err?.message ?? String(err) });
+        }
+      }
+    }
+    return { ok: true, dir: scanned.dir, imported, skipped, failed, count: imported.length };
+  }
+
   return {
     dir: root,
     list,
@@ -450,6 +786,13 @@ export function createSkillLibrary({ dir, usageFile, strictReadBeforeWrite = tru
     saveRaw,
     listHistory,
     restoreHistory,
+    listLedger,
+    recordLedger,
+    scanHermesSkills,
+    importHermesSkills,
+    setStrictReadBeforeWrite: (val) => {
+      strictMode = Boolean(val);
+    },
     activity,
     usage: readUsage,
     setUsage: patchUsage,

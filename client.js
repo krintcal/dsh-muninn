@@ -1189,14 +1189,17 @@ window.__ModuleLoader__.load({
 		const flatSection = { marginBottom: T.space[8] };
 		const itemBox = { padding: `${T.space[4]} ${T.space[5]}`, borderRadius: T.radius.md, marginBottom: T.space[4], background: T.color.hoverSubtle };
 		const diffLine = (kind) => ({
-			...muted,
+			fontSize: T.font.sm,
+			lineHeight: T.line.base,
 			whiteSpace: "pre-wrap",
 			wordBreak: "break-word",
-			padding: `${T.space[1]} ${T.space[3]}`,
-			marginTop: T.space[1],
-			borderRadius: T.radius.xs,
-			background: kind === "remove" ? T.color.dangerBg : T.color.successBg,
-			color: kind === "remove" ? T.color.danger : T.color.success,
+			padding: `${T.space[2]} ${T.space[4]}`,
+			marginTop: T.space[2],
+			borderRadius: T.radius.sm,
+			background: T.color.bgBase,
+			border: `1px solid ${T.border.subtle}`,
+			borderLeft: `3px solid ${kind === "remove" ? T.color.danger : T.color.success}`,
+			color: T.color.text,
 		});
 		const searchInput = {
 			font: "inherit",
@@ -1253,10 +1256,24 @@ window.__ModuleLoader__.load({
 		function diffRows(oldText, newText, keyPrefix) {
 			const nodes = [];
 			if (typeof oldText === "string" && oldText !== "") {
-				nodes.push(h("div", { key: `${keyPrefix}:del`, style: diffLine("remove") }, `− ${clipRaw(oldText, 240)}`));
+				nodes.push(
+					h(
+						"div",
+						{ key: `${keyPrefix}:del`, style: diffLine("remove") },
+						h("span", { style: { color: T.color.danger, fontWeight: 700, marginRight: T.space[2] } }, "−"),
+						clipRaw(oldText, 320),
+					),
+				);
 			}
 			if (typeof newText === "string" && newText !== "") {
-				nodes.push(h("div", { key: `${keyPrefix}:add`, style: diffLine("add") }, `+ ${clipRaw(newText, 240)}`));
+				nodes.push(
+					h(
+						"div",
+						{ key: `${keyPrefix}:add`, style: diffLine("add") },
+						h("span", { style: { color: T.color.success, fontWeight: 700, marginRight: T.space[2] } }, "+"),
+						clipRaw(newText, 320),
+					),
+				);
 			}
 			return nodes;
 		}
@@ -2201,8 +2218,8 @@ window.__ModuleLoader__.load({
 				),
 				h(
 					"div",
-					{ style: muted, marginBottom: T.space[5] },
-					"后台 review 想删除或改写条目，需在这里批准；条目自提案后已变则会标记「已过期」，只能丢弃。",
+					{ style: { ...muted, marginBottom: T.space[5] } },
+					"后台整理拟删除或改写条目时需在这里批准；若条目自提案后已变动则标记「已过期」，直接丢弃即可。",
 				),
 				items.map((item) =>
 					h(
@@ -2659,9 +2676,9 @@ window.__ModuleLoader__.load({
 			if (!open) return null;
 
 			const tabs = [
-				{ key: "history", label: "历史", count: (counts && counts.history) || 0 },
-				{ key: "conflicts", label: "冲突", count: (counts && counts.conflicts) || 0 },
-				{ key: "sync", label: "同步", count: 0 },
+				{ key: "pending", label: "待确认", count: (counts && counts.pending) || 0 },
+				{ key: "history", label: "变更历史", count: (counts && counts.history) || 0 },
+				{ key: "conflicts", label: "冲突检测", count: (counts && counts.conflicts) || 0 },
 			];
 
 			return h(
@@ -2673,7 +2690,7 @@ window.__ModuleLoader__.load({
 					{
 						role: "dialog",
 						"aria-modal": "false",
-						"aria-label": "诊断面板",
+						"aria-label": "活动中心",
 						style: drawerPanel,
 						tabIndex: -1,
 						onKeyDown: (event) => {
@@ -2686,14 +2703,14 @@ window.__ModuleLoader__.load({
 					h(
 						"div",
 						{ style: drawerHeader },
-						h("strong", { style: { fontSize: T.font.lg } }, "诊断"),
+						h("strong", { style: { fontSize: T.font.lg } }, "活动中心"),
 						h(
 							"button",
 							withFocus({
 								ref: closeRef,
 								type: "button",
 								style: ghostBtn,
-								"aria-label": "关闭诊断面板",
+								"aria-label": "关闭活动中心",
 								onClick: onClose,
 							}),
 							"关闭",
@@ -2701,7 +2718,7 @@ window.__ModuleLoader__.load({
 					),
 					h(
 						"div",
-						{ style: drawerNav, role: "tablist", "aria-label": "诊断分类" },
+						{ style: drawerNav, role: "tablist", "aria-label": "活动中心分类" },
 						tabs.map((tab) =>
 							h(
 								"button",
@@ -4426,26 +4443,175 @@ window.__ModuleLoader__.load({
 			return `${Math.floor(diffMonth / 12)} 年前`;
 		}
 
+		const SKILL_CATEGORIES = ["开发调试", "系统运维", "日常效率", "信息检索", "内容创作", "笔记归档", "智能体协作", "未分类"];
+
+		function renderSkillMarkdown(rawText) {
+			const stripped = String(rawText || "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
+			if (!stripped) return h("div", { style: muted }, "（正文为空）");
+			const lines = stripped.split(/\r?\n/);
+			const blocks = [];
+			let i = 0;
+			let keyIdx = 0;
+			while (i < lines.length) {
+				const line = lines[i];
+				if (/^```/.test(line.trim())) {
+					const codeLines = [];
+					i += 1;
+					while (i < lines.length && !/^```/.test(lines[i].trim())) {
+						codeLines.push(lines[i]);
+						i += 1;
+					}
+					i += 1;
+					blocks.push(
+						h(
+							"pre",
+							{
+								key: `md-code-${keyIdx++}`,
+								style: {
+									margin: `${T.space[2]} 0`,
+									padding: `${T.space[3]} ${T.space[4]}`,
+									borderRadius: T.radius.md,
+									background: T.color.bgBase,
+									border: `1px solid ${T.border.subtle}`,
+									fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+									fontSize: T.font.xs,
+									lineHeight: T.line.base,
+									overflowX: "auto",
+									whiteSpace: "pre-wrap",
+									wordBreak: "break-word",
+								},
+							},
+							codeLines.join("\n"),
+						),
+					);
+					continue;
+				}
+				const hMatch = /^(#{1,3})\s+(.+)$/.exec(line.trim());
+				if (hMatch) {
+					const lvl = hMatch[1].length;
+					blocks.push(
+						h(
+							"div",
+							{
+								key: `md-h-${keyIdx++}`,
+								style: {
+									fontSize: lvl === 1 ? T.font.lg : lvl === 2 ? T.font.md : T.font.sm,
+									fontWeight: 600,
+									color: T.color.text,
+									marginTop: T.space[4],
+									marginBottom: T.space[1],
+								},
+							},
+							hMatch[2],
+						),
+					);
+					i += 1;
+					continue;
+				}
+				if (/^>\s*/.test(line.trim())) {
+					blocks.push(
+						h(
+							"div",
+							{
+								key: `md-q-${keyIdx++}`,
+								style: {
+									borderLeft: `3px solid ${T.mindmap.accentBorder}`,
+									paddingLeft: T.space[3],
+									margin: `${T.space[2]} 0`,
+									color: T.color.textSecondary,
+									fontSize: T.font.sm,
+								},
+							},
+							line.trim().replace(/^>\s*/, ""),
+						),
+					);
+					i += 1;
+					continue;
+				}
+				if (/^([-*]|\d+\.)\s+/.test(line.trim())) {
+					const items = [];
+					while (i < lines.length && /^([-*]|\d+\.)\s+/.test(lines[i].trim())) {
+						items.push(lines[i].trim().replace(/^([-*]|\d+\.)\s+/, ""));
+						i += 1;
+					}
+					blocks.push(
+						h(
+							"ul",
+							{
+								key: `md-ul-${keyIdx++}`,
+								style: {
+									margin: `${T.space[2]} 0`,
+									paddingLeft: T.space[6],
+									fontSize: T.font.sm,
+									lineHeight: T.line.loose,
+									color: T.color.text,
+								},
+							},
+							items.map((it, idx) => h("li", { key: `li-${idx}` }, it)),
+						),
+					);
+					continue;
+				}
+				if (!line.trim()) {
+					i += 1;
+					continue;
+				}
+				blocks.push(
+					h(
+						"p",
+						{
+							key: `md-p-${keyIdx++}`,
+							style: {
+								margin: `${T.space[2]} 0`,
+								fontSize: T.font.sm,
+								lineHeight: T.line.loose,
+								color: T.color.text,
+								whiteSpace: "pre-wrap",
+								wordBreak: "break-word",
+							},
+						},
+						line,
+					),
+				);
+				i += 1;
+			}
+			return h("div", { style: { display: "flex", flexDirection: "column" } }, blocks);
+		}
+
 		function SkillsView({ initialData = null } = {}) {
 			const [data, setData] = react.useState(initialData);
 			const [loading, setLoading] = react.useState(!initialData);
 			const [error, setError] = react.useState("");
 			const [notice, setNotice] = react.useState("");
 			const [filter, setFilter] = react.useState("");
-			const [expanded, setExpanded] = react.useState("");
+			const [statusFilter, setStatusFilter] = react.useState("all"); // all | active | disabled | risky
+			const initFirstSkill = Array.isArray(initialData && initialData.skills) && initialData.skills.length > 0 ? initialData.skills[0].name : "";
+			const [selectedName, setSelectedName] = react.useState(initFirstSkill);
+			const [collapsedCats, setCollapsedCats] = react.useState({});
 			const [contents, setContents] = react.useState({});
 			const [readingName, setReadingName] = react.useState("");
 			const [busyName, setBusyName] = react.useState("");
-			const [deletingName, setDeletingName] = react.useState("");
-			const [absorbedInto, setAbsorbedInto] = react.useState("");
 			const [editingName, setEditingName] = react.useState("");
 			const [editDraft, setEditDraft] = react.useState("");
-			const [historyOpenFor, setHistoryOpenFor] = react.useState("");
-			const [groupTab, setGroupTab] = react.useState("all"); // 'all' | 'active' | 'pinned' | 'disabled' | 'risky'
-			const [sortBy, setSortBy] = react.useState("recent"); // 'recent' | 'uses' | 'name'
-			const [moreMenuFor, setMoreMenuFor] = react.useState("");
+			const [deletingName, setDeletingName] = react.useState("");
+			const [absorbedInto, setAbsorbedInto] = react.useState("");
+			const [extraTab, setExtraTab] = react.useState(""); // '' | 'history' | 'ledger' | 'cases'
 			const [casePrompt, setCasePrompt] = react.useState("");
 			const [caseExpect, setCaseExpect] = react.useState("");
+			// 新建技能面板
+			const [createOpen, setCreateOpen] = react.useState(false);
+			const [newSkill, setNewSkill] = react.useState({ name: "", category: "开发调试", description: "", body: "## 适用场景\n\n## 执行步骤\n1. " });
+			// Hermes 导入面板
+			const [hermesOpen, setHermesOpen] = react.useState(false);
+			const [hermesDir, setHermesDir] = react.useState("");
+			const [hermesScan, setHermesScan] = react.useState(null);
+			const [hermesSelected, setHermesSelected] = react.useState({});
+			const [hermesEnable, setHermesEnable] = react.useState(true);
+			const [hermesBusy, setHermesBusy] = react.useState(false);
+			// Curator 巡检设置面板
+			const [curatorOpen, setCuratorOpen] = react.useState(false);
+			const [curatorForm, setCuratorForm] = react.useState(null);
+			const [curatorSaving, setCuratorSaving] = react.useState(false);
 
 			const loadSkills = react.useCallback(async () => {
 				setLoading(true);
@@ -4456,6 +4622,9 @@ window.__ModuleLoader__.load({
 						setError((res && res.error) || "加载技能列表失败");
 					} else {
 						setData(res);
+						if (Array.isArray(res.skills) && res.skills.length > 0) {
+							setSelectedName((prev) => (prev && res.skills.some((s) => s.name === prev) ? prev : res.skills[0].name));
+						}
 					}
 				} catch (err) {
 					setError((err && err.message) || String(err));
@@ -4464,257 +4633,307 @@ window.__ModuleLoader__.load({
 				}
 			}, []);
 
+			const loadSkillDetail = react.useCallback(async (name, force = false) => {
+				if (!name) return;
+				if (!force && contents[name] && contents[name].text !== undefined) return;
+				setReadingName(name);
+				try {
+					const res = await fetchJson(API.skills, { action: "read", name });
+					if (!res || res.ok === false) {
+						setContents((prev) => ({ ...prev, [name]: { error: (res && res.error) || "读取失败" } }));
+					} else {
+						setContents((prev) => ({
+							...prev,
+							[name]: {
+								text: String(res.text ?? ""),
+								path: res.path || "",
+								category: res.category || "未分类",
+								history: Array.isArray(res.history) ? res.history : [],
+								ledger: Array.isArray(res.ledger) ? res.ledger : [],
+								cases: Array.isArray(res.cases) ? res.cases : [],
+								score: typeof res.score === "number" ? res.score : undefined,
+							},
+						}));
+					}
+				} catch (err) {
+					setContents((prev) => ({ ...prev, [name]: { error: (err && err.message) || String(err) } }));
+				} finally {
+					setReadingName("");
+				}
+			}, [contents]);
+
 			react.useEffect(() => {
 				if (!initialData) void loadSkills();
 			}, [initialData, loadSkills]);
 
-			const toggleExpand = react.useCallback(
-				async (name) => {
-					if (expanded === name) {
-						setExpanded("");
+			react.useEffect(() => {
+				if (selectedName && !initialData) void loadSkillDetail(selectedName);
+			}, [selectedName, initialData, loadSkillDetail]);
+
+			const openCuratorPanel = async () => {
+				const next = !curatorOpen;
+				setCuratorOpen(next);
+				if (next && !curatorForm) {
+					try {
+						const res = await fetchJson(API.settings);
+						if (res && res.ok !== false && res.settings) setCuratorForm(res.settings);
+					} catch {
+						/* ignore */
+					}
+				}
+			};
+
+			const saveCuratorPatch = async (patch) => {
+				setCuratorSaving(true);
+				try {
+					const next = { ...(curatorForm || {}), ...patch };
+					setCuratorForm(next);
+					const res = await fetchJson(API.settings, { settings: patch });
+					if (res && res.ok !== false && res.settings) {
+						setCuratorForm(res.settings);
+						setNotice("技能自动巡检设置已保存并热生效");
+					} else {
+						setError((res && res.error) || "保存巡检设置失败");
+					}
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setCuratorSaving(false);
+				}
+			};
+
+			const runHermesScan = async (customDir = hermesDir) => {
+				setHermesBusy(true);
+				setError("");
+				try {
+					const res = await fetchJson(API.skills, { action: "scan_hermes", ...(customDir.trim() ? { dir: customDir.trim() } : {}) });
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "扫描 Hermes 目录失败");
+					} else {
+						setHermesScan(res);
+						if (res.dir && !customDir.trim()) setHermesDir(res.dir);
+						const initSel = {};
+						for (const cat of Array.isArray(res.categories) ? res.categories : []) {
+							for (const sk of Array.isArray(cat.skills) ? cat.skills : []) {
+								if (!sk.exists) initSel[sk.name] = true;
+							}
+						}
+						setHermesSelected(initSel);
+					}
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setHermesBusy(false);
+				}
+			};
+
+			const runHermesImport = async () => {
+				const names = Object.keys(hermesSelected).filter((k) => hermesSelected[k]);
+				if (names.length === 0) {
+					setError("请至少勾选一个技能再导入");
+					return;
+				}
+				setHermesBusy(true);
+				setError("");
+				try {
+					const res = await fetchJson(API.skills, {
+						action: "import_hermes",
+						dir: hermesDir.trim() || undefined,
+						names,
+						enable: hermesEnable,
+					});
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "导入失败");
+					} else {
+						const impCount = Array.isArray(res.imported) ? res.imported.length : 0;
+						const skipCount = Array.isArray(res.skipped) ? res.skipped.length : 0;
+						setNotice(`已从 Hermes 导入 ${impCount} 个技能${skipCount ? `（跳过 ${skipCount} 个同名）` : ""}`);
+						setHermesOpen(false);
+						await loadSkills();
+					}
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setHermesBusy(false);
+				}
+			};
+
+			const runCreateSkill = async () => {
+				const name = newSkill.name.trim().toLowerCase();
+				const description = newSkill.description.trim();
+				if (!name || !description) {
+					setError("请填写技能名（kebab-case）和一句话简介");
+					return;
+				}
+				setBusyName("__create__");
+				setError("");
+				try {
+					const res = await fetchJson(API.skills, {
+						action: "create",
+						name,
+						category: newSkill.category,
+						description,
+						body: newSkill.body,
+					});
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "创建失败");
+					} else {
+						setNotice(`已新建技能「${res.name}」`);
+						setCreateOpen(false);
+						setNewSkill({ name: "", category: "开发调试", description: "", body: "## 适用场景\n\n## 执行步骤\n1. " });
+						await loadSkills();
+						setSelectedName(res.name);
+						await loadSkillDetail(res.name, true);
+					}
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setBusyName("");
+				}
+			};
+
+			const runActionAndReload = async (skill, action, extra = {}, okMsg = "") => {
+				setBusyName(skill.name);
+				setError("");
+				setNotice("");
+				try {
+					const res = await fetchJson(API.skills, { action, name: skill.name, ...extra });
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "操作失败");
+						return null;
+					}
+					if (okMsg) setNotice(okMsg);
+					await loadSkills();
+					return res;
+				} catch (err) {
+					setError((err && err.message) || String(err));
+					return null;
+				} finally {
+					setBusyName("");
+				}
+			};
+
+			const runSaveSkill = async (name, text, category) => {
+				setBusyName(name);
+				setError("");
+				setNotice("");
+				try {
+					const res = await fetchJson(API.skills, { action: "save", name, text, ...(category ? { category } : {}) });
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "保存失败");
 						return;
 					}
-					setExpanded(name);
-					if (contents[name] && contents[name].text !== undefined) return;
-					setReadingName(name);
-					try {
-						const res = await fetchJson(API.skills, { action: "read", name });
-						if (!res || res.ok === false) {
-							setContents((prev) => ({
-								...prev,
-								[name]: { error: (res && res.error) || "读取失败" },
-							}));
-						} else {
-							setContents((prev) => ({
-								...prev,
-								[name]: { text: String(res.text ?? ""), path: res.path || "", history: Array.isArray(res.history) ? res.history : [], cases: Array.isArray(res.cases) ? res.cases : [], score: typeof res.score === "number" ? res.score : undefined },
-							}));
-						}
-					} catch (err) {
-						setContents((prev) => ({
-							...prev,
-							[name]: { error: (err && err.message) || String(err) },
-						}));
-					} finally {
-						setReadingName("");
-					}
-				},
-				[expanded, contents],
-			);
+					setContents((prev) => ({
+						...prev,
+						[name]: { ...(prev[name] || {}), text: String(res.text ?? text), category: res.category || category || "未分类", history: Array.isArray(res.history) ? res.history : [] },
+					}));
+					setEditingName("");
+					setNotice(`已保存「${name}」并归档快照`);
+					await loadSkills();
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setBusyName("");
+				}
+			};
 
-			const runPinToggle = react.useCallback(
-				async (skill) => {
-					const action = skill.pinned ? "unpin" : "pin";
-					setBusyName(skill.name);
-					setError("");
-					setNotice("");
-					try {
-						const res = await fetchJson(API.skills, { action, name: skill.name });
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "操作失败");
-							return;
-						}
-						setNotice(action === "pin" ? `已固定「${skill.name}」` : `已取消固定「${skill.name}」`);
-						await loadSkills();
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[loadSkills],
-			);
+			const runRestoreSkill = async (name, historyId) => {
+				const res = await runActionAndReload({ name }, "restore", { history_id: historyId }, `已将「${name}」回滚至快照 ${historyId}`);
+				if (res) {
+					setContents((prev) => ({
+						...prev,
+						[name]: { ...(prev[name] || {}), text: String(res.text ?? ""), history: Array.isArray(res.history) ? res.history : [] },
+					}));
+					setEditingName("");
+				}
+			};
 
-			const runDisableToggle = react.useCallback(
-				async (skill) => {
-					const action = skill.disabled ? "enable" : "disable";
-					setBusyName(skill.name);
-					setError("");
-					setNotice("");
-					try {
-						const res = await fetchJson(API.skills, { action, name: skill.name });
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "操作失败");
-							return;
-						}
-						setNotice(action === "disable" ? `已禁用「${skill.name}」（已移入 .disabled/）` : `已重新启用「${skill.name}」`);
-						await loadSkills();
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[loadSkills],
-			);
+			const runDelete = async (name) => {
+				const target = absorbedInto.trim();
+				if (!target) {
+					setError("请填写由哪个技能接管（absorbed_into）");
+					return;
+				}
+				const res = await runActionAndReload({ name }, "delete", { absorbed_into: target }, `已删除「${name}」（由「${target}」接管）`);
+				if (res) {
+					setDeletingName("");
+					setAbsorbedInto("");
+					if (selectedName === name) setSelectedName("");
+				}
+			};
 
-			const runSaveSkill = react.useCallback(
-				async (name) => {
-					setBusyName(name);
-					setError("");
-					setNotice("");
-					try {
-						const res = await fetchJson(API.skills, { action: "save", name, text: editDraft });
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "保存失败");
-							return;
-						}
-						setContents((prev) => ({
-							...prev,
-							[name]: { ...(prev[name] || {}), text: String(res.text ?? editDraft), history: Array.isArray(res.history) ? res.history : [] },
-						}));
-						setEditingName("");
-						setNotice(`已保存「${name}」并归档上一版快照`);
-						await loadSkills();
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[editDraft, loadSkills],
-			);
-
-			const runRestoreSkill = react.useCallback(
-				async (name, historyId) => {
-					setBusyName(name);
-					setError("");
-					setNotice("");
-					try {
-						const res = await fetchJson(API.skills, { action: "restore", name, history_id: historyId });
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "回滚失败");
-							return;
-						}
-						setContents((prev) => ({
-							...prev,
-							[name]: { ...(prev[name] || {}), text: String(res.text ?? ""), history: Array.isArray(res.history) ? res.history : [] },
-						}));
-						setEditingName("");
-						setHistoryOpenFor("");
-						setNotice(`已将「${name}」回滚至快照 ${historyId}`);
-						await loadSkills();
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[loadSkills],
-			);
-
-			const runSkillCase = react.useCallback(
-				async (name, body, okText) => {
-					setBusyName(name);
-					setError("");
-					setNotice("");
-					try {
-						const payload = { action: body.action, name };
-						if (body.id) payload.id = body.id;
-						if (body.case) payload.case = body.case;
-						const res = await fetchJson(API.skills, payload);
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "用例操作失败");
-							return;
-						}
-						setContents((prev) => ({
-							...prev,
-							[name]: { ...(prev[name] || {}), cases: Array.isArray(res.cases) ? res.cases : [] },
-						}));
-						setNotice(okText);
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[],
-			);
-
-			const runDelete = react.useCallback(
-				async (name) => {
-					const target = absorbedInto.trim();
-					if (!target) {
-						setError("请填写由哪个技能接管（absorbed_into）");
+			const runSkillCase = async (name, body, okText) => {
+				setBusyName(name);
+				setError("");
+				try {
+					const res = await fetchJson(API.skills, { action: body.action, name, ...(body.id ? { id: body.id } : {}), ...(body.case ? { case: body.case } : {}) });
+					if (!res || res.ok === false) {
+						setError((res && res.error) || "用例操作失败");
 						return;
 					}
-					setBusyName(name);
-					setError("");
-					setNotice("");
-					try {
-						const res = await fetchJson(API.skills, { action: "delete", name, absorbed_into: target });
-						if (!res || res.ok === false) {
-							setError((res && res.error) || "删除失败");
-							return;
-						}
-						setDeletingName("");
-						setAbsorbedInto("");
-						if (expanded === name) setExpanded("");
-						setNotice(`已删除「${name}」（由「${target}」接管）`);
-						await loadSkills();
-					} catch (err) {
-						setError((err && err.message) || String(err));
-					} finally {
-						setBusyName("");
-					}
-				},
-				[absorbedInto, expanded, loadSkills],
-			);
+					setContents((prev) => ({ ...prev, [name]: { ...(prev[name] || {}), cases: Array.isArray(res.cases) ? res.cases : [] } }));
+					setNotice(okText);
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					setBusyName("");
+				}
+			};
 
 			const skills = Array.isArray(data && data.skills) ? data.skills : [];
 			const totalSkills = typeof (data && data.count) === "number" ? data.count : skills.length;
 			const skillsDir = (data && data.dir) || "";
+			const metaBudget = (data && data.metadata_budget) || { used: 0, limit: 4000, enabled_count: 0 };
+			const globalLedger = Array.isArray(data && data.ledger) ? data.ledger : [];
 			const q = filter.trim().toLowerCase();
-			const groupCounts = {
-				all: skills.length,
-				active: skills.filter((s) => !s.disabled && s.state !== "disabled").length,
-				pinned: skills.filter((s) => s.pinned === true).length,
-				disabled: skills.filter((s) => s.disabled === true || s.state === "disabled").length,
-				risky: skills.filter(
-					(s) =>
-						(s.audit && s.audit.level && s.audit.level !== "clean") ||
-						(Array.isArray(s.shadows) && s.shadows.length > 0),
-				).length,
-			};
-			const visibleSkills = skills
-				.filter((s) => {
-					if (groupTab === "active" && (s.disabled || s.state === "disabled")) return false;
-					if (groupTab === "pinned" && !s.pinned) return false;
-					if (groupTab === "disabled" && !(s.disabled || s.state === "disabled")) return false;
-					if (
-						groupTab === "risky" &&
-						!(
-							(s.audit && s.audit.level && s.audit.level !== "clean") ||
-							(Array.isArray(s.shadows) && s.shadows.length > 0)
-						)
-					) {
-						return false;
-					}
-					if (!q) return true;
-					return (
-						String(s.name || "").toLowerCase().includes(q) ||
-						String(s.description || "").toLowerCase().includes(q)
-					);
-				})
-				.sort((a, b) => {
-					if (sortBy === "uses") return (b.use_count || 0) - (a.use_count || 0) || String(a.name).localeCompare(String(b.name));
-					if (sortBy === "name") return String(a.name).localeCompare(String(b.name));
-					const ta = Date.parse(a.last_activity || "") || 0;
-					const tb = Date.parse(b.last_activity || "") || 0;
-					return tb - ta || String(a.name).localeCompare(String(b.name));
-				});
 
-			const filterInputStyle = {
-				flex: "1 1 220px",
+			const visibleSkills = skills.filter((s) => {
+				if (statusFilter === "active" && (s.disabled || s.state === "disabled")) return false;
+				if (statusFilter === "disabled" && !(s.disabled || s.state === "disabled")) return false;
+				if (statusFilter === "risky" && !((s.audit && s.audit.level && s.audit.level !== "clean") || (Array.isArray(s.shadows) && s.shadows.length > 0))) return false;
+				if (!q) return true;
+				return (
+					String(s.name || "").toLowerCase().includes(q) ||
+					String(s.description || "").toLowerCase().includes(q) ||
+					String(s.category || "").toLowerCase().includes(q)
+				);
+			});
+
+			const groupedMap = new Map();
+			for (const sk of visibleSkills) {
+				const cat = sk.category || "未分类";
+				if (!groupedMap.has(cat)) groupedMap.set(cat, []);
+				groupedMap.get(cat).push(sk);
+			}
+			const groupedCategories = [...groupedMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+
+			const activeSkill = skills.find((s) => s.name === selectedName) || null;
+			const contentEntry = activeSkill ? contents[activeSkill.name] : null;
+
+			const hermesAllScanned = (hermesScan && Array.isArray(hermesScan.categories) ? hermesScan.categories : []).flatMap((c) => c.skills || []);
+			const hermesSelectedList = hermesAllScanned.filter((s) => hermesSelected[s.name]);
+			const hermesDeltaChars = hermesEnable ? hermesSelectedList.reduce((sum, s) => sum + (Number(s.meta_chars) || 0), 0) : 0;
+
+			const cardBox = {
+				padding: `${T.space[5]} ${T.space[6]}`,
+				borderRadius: T.radius.lg,
+				background: T.color.bgLayer2,
+				border: `1px solid ${T.border.subtle}`,
+				display: "flex",
+				flexDirection: "column",
+				gap: T.space[4],
+			};
+			const fieldInput = {
 				font: "inherit",
 				fontSize: T.font.sm,
-				padding: `${T.space[3]} ${T.space[5]}`,
+				padding: `${T.space[2]} ${T.space[3]}`,
 				borderRadius: T.radius.md,
 				border: `1px solid ${T.border.base}`,
 				background: T.color.bgBase,
 				color: T.color.text,
 				outline: "none",
 				boxSizing: "border-box",
+				width: "100%",
 			};
 
 			return h(
@@ -4722,740 +4941,737 @@ window.__ModuleLoader__.load({
 				{
 					className: "dmn-fade",
 					"data-dsh-skills-view": "",
-					style: { maxWidth: "740px", margin: "0 auto" },
+					style: { maxWidth: "1040px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] },
 				},
-				// 顶部栏：标题 + 目录与总数 + 刷新
+				// 顶部操作栏
 				h(
 					"div",
-					{
-						style: {
-							...row,
-							justifyContent: "space-between",
-							flexWrap: "wrap",
-							gap: T.space[4],
-							marginBottom: T.space[6],
-						},
-					},
+					{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
 					h(
 						"div",
 						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
-						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "技能"),
 						h(
-							"span",
-							{ style: { ...muted, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" } },
-							skillsDir ? `${totalSkills} 个技能 · ${skillsDir}` : `${totalSkills} 个技能`,
+							"div",
+							{ style: { display: "flex", alignItems: "baseline", gap: T.space[3], flexWrap: "wrap" } },
+							h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "技能工作台"),
+							h("span", { style: { ...pillChip, fontSize: T.font.xs } }, `元数据 ${metaBudget.used} / ${metaBudget.limit} 字 · ${metaBudget.enabled_count} 启用`),
 						),
+						h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `${totalSkills} 个技能${skillsDir ? ` · ${skillsDir}` : ""}`),
 					),
 					h(
-						"button",
-						withFocus({
-							type: "button",
-							className: "dmn-ghost",
-							style: ghostBtn,
-							disabled: loading,
-							"aria-label": "刷新技能列表",
-							onClick: () => void loadSkills(),
-						}),
-						h(RefreshIcon, { size: 12 }),
-						loading ? "加载中…" : "刷新",
+						"div",
+						{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								style: primaryBtn,
+								onClick: () => {
+									setCreateOpen((v) => !v);
+									setHermesOpen(false);
+									setCuratorOpen(false);
+								},
+							}),
+							"+ 新建技能",
+						),
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								style: smallBtn,
+								onClick: () => {
+									const next = !hermesOpen;
+									setHermesOpen(next);
+									setCreateOpen(false);
+									setCuratorOpen(false);
+									if (next && !hermesScan) void runHermesScan("");
+								},
+							}),
+							"从 Hermes 导入",
+						),
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								style: ghostBtn,
+								onClick: () => {
+									setCreateOpen(false);
+									setHermesOpen(false);
+									void openCuratorPanel();
+								},
+							}),
+							"自动巡检设置",
+						),
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								style: ghostBtn,
+								disabled: loading,
+								onClick: () => void loadSkills(),
+							}),
+							h(RefreshIcon, { size: 12 }),
+							"刷新",
+						),
 					),
 				),
-				// 分组 Tabs + 筛选 + 排序栏
-				skills.length > 0
+				error ? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, error) : null,
+				!error && notice ? h("div", { style: { fontSize: T.font.xs, color: T.color.success } }, notice) : null,
+
+				// 可折叠：Curator 自动巡检设置
+				curatorOpen
 					? h(
-							"div",
-							{ style: { display: "flex", flexDirection: "column", gap: T.space[3], marginBottom: T.space[6] } },
-							h(UiSegmented, {
-								options: [
-									{ id: "all", label: `全部 ${groupCounts.all}` },
-									{ id: "active", label: `启用中 ${groupCounts.active}` },
-									{ id: "pinned", label: `已固定 ${groupCounts.pinned}` },
-									{ id: "disabled", label: `已禁用 ${groupCounts.disabled}` },
-									{ id: "risky", label: `有风险 ${groupCounts.risky}` },
-								],
-								value: groupTab,
-								onChange: setGroupTab,
+							"section",
+							{ style: cardBox },
+							h(
+								"div",
+								{ style: { ...row, justifyContent: "space-between" } },
+								h("strong", { style: { fontSize: T.font.md } }, "技能自动巡检（Curator）"),
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setCuratorOpen(false) }), "收起"),
+							),
+							curatorForm
+								? h(
+										"div",
+										{ style: { display: "flex", flexDirection: "column", gap: T.space[3] } },
+										h(UiSwitch, {
+											checked: curatorForm.curatorEnabled !== false,
+											disabled: curatorSaving,
+											label: "启用 Curator 自动巡检",
+											desc: "定期检查长期未用的陈旧技能并自动留快照归档（已固定技能免疫）",
+											onChange: (v) => void saveCuratorPatch({ curatorEnabled: v }),
+										}),
+										curatorForm.curatorEnabled !== false
+											? h(
+													react.Fragment,
+													null,
+													h(UiSwitch, {
+														checked: curatorForm.curatorPaused === true,
+														disabled: curatorSaving,
+														label: "临时暂停后台巡检",
+														desc: "保留下方周期参数但暂不执行巡检",
+														onChange: (v) => void saveCuratorPatch({ curatorPaused: v }),
+													}),
+													h(
+														"div",
+														{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: T.space[3] } },
+														h(
+															"label",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
+															"巡检周期（小时）",
+															h("input", {
+																type: "number",
+																min: 1,
+																max: 720,
+																value: curatorForm.curatorIntervalHours ?? 168,
+																style: fieldInput,
+																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorIntervalHours: Number(e.target.value) })),
+																onBlur: () => void saveCuratorPatch({ curatorIntervalHours: Number(curatorForm.curatorIntervalHours) || 168 }),
+															}),
+														),
+														h(
+															"label",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
+															"陈旧判定（天）",
+															h("input", {
+																type: "number",
+																min: 1,
+																max: 365,
+																value: curatorForm.curatorStaleAfterDays ?? 14,
+																style: fieldInput,
+																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorStaleAfterDays: Number(e.target.value) })),
+																onBlur: () => void saveCuratorPatch({ curatorStaleAfterDays: Number(curatorForm.curatorStaleAfterDays) || 14 }),
+															}),
+														),
+														h(
+															"label",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
+															"自动归档（天）",
+															h("input", {
+																type: "number",
+																min: 1,
+																max: 730,
+																value: curatorForm.curatorArchiveAfterDays ?? 30,
+																style: fieldInput,
+																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorArchiveAfterDays: Number(e.target.value) })),
+																onBlur: () => void saveCuratorPatch({ curatorArchiveAfterDays: Number(curatorForm.curatorArchiveAfterDays) || 30 }),
+															}),
+														),
+													),
+												)
+											: null,
+									)
+								: h(UiSkeleton, { lines: 2 }),
+						)
+					: null,
+
+				// 可折叠：新建技能
+				createOpen
+					? h(
+							"section",
+							{ style: cardBox },
+							h(
+								"div",
+								{ style: { ...row, justifyContent: "space-between" } },
+								h("strong", { style: { fontSize: T.font.md } }, "新建技能"),
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setCreateOpen(false) }), "取消"),
+							),
+							h(
+								"div",
+								{ style: { display: "grid", gridTemplateColumns: "1fr 160px", gap: T.space[3] } },
+								h("input", {
+									type: "text",
+									placeholder: "技能名（小写字母与连字符，如 git-release-flow）",
+									value: newSkill.name,
+									style: fieldInput,
+									onChange: (e) => setNewSkill((s) => ({ ...s, name: e.target.value })),
+								}),
+								h(
+									"select",
+									{
+										value: newSkill.category,
+										style: fieldInput,
+										onChange: (e) => setNewSkill((s) => ({ ...s, category: e.target.value })),
+									},
+									SKILL_CATEGORIES.map((c) => h("option", { key: c, value: c }, c)),
+								),
+							),
+							h("input", {
+								type: "text",
+								placeholder: "一句话描述何时触发该技能（≤ 60 字，将注入系统提示词索引）",
+								value: newSkill.description,
+								style: fieldInput,
+								onChange: (e) => setNewSkill((s) => ({ ...s, description: e.target.value })),
+							}),
+							h("textarea", {
+								rows: 6,
+								value: newSkill.body,
+								style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" },
+								onChange: (e) => setNewSkill((s) => ({ ...s, body: e.target.value })),
 							}),
 							h(
 								"div",
-								{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
-								h(
-									"input",
-									withFocus({
-										type: "text",
-										value: filter,
-										placeholder: "按技能名或描述筛选…",
-										"aria-label": "筛选技能",
-										style: filterInputStyle,
-										onChange: (e) => setFilter(e.target.value),
-									}),
-								),
-								h(
-									"select",
-									withFocus({
-										value: sortBy,
-										"aria-label": "技能排序方式",
-										style: { ...filterInputStyle, flex: "0 0 auto", width: "auto" },
-										onChange: (e) => setSortBy(e.target.value),
-									}),
-									h("option", { value: "recent" }, "按最近活动"),
-									h("option", { value: "uses" }, "按使用次数"),
-									h("option", { value: "name" }, "按名称 A–Z"),
-								),
-								filter
-									? h(
-											"button",
-											withFocus({
-												type: "button",
-												className: "dmn-ghost",
-												style: ghostBtn,
-												onClick: () => setFilter(""),
-											}),
-											"清空",
-										)
-									: null,
+								{ style: { ...row, justifyContent: "flex-end", gap: T.space[2] } },
+								h("button", withFocus({ type: "button", style: primaryBtn, disabled: busyName === "__create__", onClick: () => void runCreateSkill() }), busyName === "__create__" ? "创建中…" : "创建技能"),
 							),
 						)
 					: null,
-				data && data.metadata_budget
-					? h(
-							"div",
-							{
-								"data-skill-budget-bar": "",
-								style: {
-									display: "flex",
-									alignItems: "center",
-									justifyContent: "space-between",
-									gap: T.space[4],
-									padding: `${T.space[3]} ${T.space[5]}`,
-									marginBottom: T.space[4],
-									borderRadius: T.radius.md,
-									background: T.color.bgLayer2,
-									border: `1px solid ${T.border.subtle}`,
-									fontSize: T.font.xs,
-									color: T.color.textSecondary,
-								},
-							},
-							h(
-								"span",
-								null,
-								`元数据预算 ${data.metadata_budget.used} / ${data.metadata_budget.limit} 字 · ${data.metadata_budget.enabled_count} 个已启用`,
-							),
-							h(
-								"div",
-								{ style: { ...thinTrack, maxWidth: "160px", flex: "1 1 80px" } },
-								h("div", {
-									style: barFill(
-										Math.min(100, Math.round((data.metadata_budget.used / Math.max(1, data.metadata_budget.limit)) * 100)),
-									),
-								}),
-							),
-						)
-					: null,
-				error
-					? h("div", { style: { ...muted, color: T.color.danger, opacity: 1, marginBottom: T.space[5] } }, error)
-					: null,
-				notice && !error
-					? h("div", { style: { ...muted, color: T.color.success, opacity: 1, marginBottom: T.space[5] } }, notice)
-					: null,
-				loading && !data
-					? h(UiSkeleton, { lines: 4 })
-					: visibleSkills.length === 0
-						? h(UiEmptyState, {
-								message: q ? `未找到匹配「${filter}」的技能。` : "当前分组暂无技能。",
-								actionLabel: q ? "清空筛选" : groupTab !== "all" ? "查看全部" : undefined,
-								onAction: q ? () => setFilter("") : groupTab !== "all" ? () => setGroupTab("all") : undefined,
-							})
-						: h(
-								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
-								visibleSkills.map((skill) => {
-									const isExpanded = expanded === skill.name;
-									const isDeleting = deletingName === skill.name;
-									const isBusy = busyName === skill.name;
-									const isArchived = skill.state === "archived";
-									const isDisabled = skill.disabled === true || skill.state === "disabled";
-									const shadows = Array.isArray(skill.shadows) ? skill.shadows : [];
-									const contentEntry = contents[skill.name];
-									const descFull = String(skill.description || "").trim();
-									const descShort = clipSkillDesc(descFull, 60);
-									const datalistId = `dmn-skill-absorb-${skill.name}`;
-									const candidates = skills.filter((s) => s.name !== skill.name && s.state !== "archived");
 
-									return h(
-										"div",
-										{
-											key: skill.name,
-											"data-skill-item": skill.name,
-											style: {
-												border: `1px solid ${isExpanded ? T.border.strong : T.border.subtle}`,
-												borderRadius: T.radius.lg,
-												background: T.color.bgLayer2,
-												overflow: "hidden",
-											},
-										},
-										// 技能摘要行（点击展开/收起只读全文）
-										h(
+				// 可折叠：从 Hermes 导入（两阶段扫描 + 勾选 + 预算预览）
+				hermesOpen
+					? h(
+							"section",
+							{ style: cardBox },
+							h(
+								"div",
+								{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
+								h("strong", { style: { fontSize: T.font.md } }, "从 Hermes 技能库导入"),
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setHermesOpen(false) }), "关闭"),
+							),
+							h(
+								"div",
+								{ style: { ...row, gap: T.space[2] } },
+								h("input", {
+									type: "text",
+									placeholder: "留空自动探测本机 Hermes 目录（如 E:\\Hermes\\core\\skills）",
+									value: hermesDir,
+									style: { ...fieldInput, flex: 1 },
+									onChange: (e) => setHermesDir(e.target.value),
+								}),
+								h("button", withFocus({ type: "button", style: smallBtn, disabled: hermesBusy, onClick: () => void runHermesScan(hermesDir) }), hermesBusy ? "扫描中…" : "扫描目录"),
+							),
+							hermesScan
+								? !hermesScan.found
+									? h("div", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `未找到目录：${hermesScan.dir || "(未检测到本机 Hermes)"}，请手动输入路径后重新扫描。`)
+									: h(
 											"div",
-											withFocus({
-												role: "button",
-												tabIndex: 0,
-												"aria-expanded": isExpanded,
-												className: "dmn-entry",
-												style: {
-													display: "flex",
-													alignItems: "flex-start",
-													justifyContent: "space-between",
-													gap: T.space[5],
-													padding: `${T.space[5]} ${T.space[6]}`,
-													cursor: "pointer",
-												},
-												onClick: () => void toggleExpand(skill.name),
-												onKeyDown: (e) => {
-													if (e.key === "Enter" || e.key === " ") {
-														e.preventDefault();
-														void toggleExpand(skill.name);
-													}
-												},
-											}),
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[3] } },
 											h(
 												"div",
-												{ style: { flex: "1 1 auto", minWidth: 0, display: "flex", flexDirection: "column", gap: T.space[2] } },
+												{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary } },
+												h("span", null, `发现 ${hermesScan.total} 个技能（可导入 ${hermesScan.importable} 个） · 目录：${hermesScan.dir}`),
 												h(
-													"div",
-													{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
-													h(
-														"span",
-														{
-															style: {
-																fontWeight: 600,
-																fontSize: T.font.md,
-																color: T.color.text,
-																fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-															},
-														},
-														skill.name,
-													),
-													skill.pinned
-														? h(
-																"span",
-																{
-																	style: {
-																		...pillChip,
-																		fontSize: T.font.xs,
-																		background: T.palette.accentSoft,
-																		color: T.palette.accent,
-																		borderColor: T.mindmap.accentBorder,
-																	},
-																},
-																"固定",
-															)
-														: null,
-													isArchived
-														? h(
-																"span",
-																{
-																	style: {
-																		...pillChip,
-																		fontSize: T.font.xs,
-																		background: T.color.fillQuiet,
-																		color: T.color.textTertiary,
-																	},
-																},
-																"已归档",
-															)
-														: null,
-													isDisabled
-														? h(
-																"span",
-																{
-																	style: {
-																		...pillChip,
-																		fontSize: T.font.xs,
-																		background: T.color.dangerBg,
-																		color: T.color.danger,
-																	},
-																},
-																"已禁用",
-															)
-														: null,
-													shadows.length > 0
-														? h(
-																"span",
-																{
-																	title: `当前版本正在遮蔽：${shadows.join("、")}`,
-																	style: {
-																		...pillChip,
-																		fontSize: T.font.xs,
-																		background: T.palette.projectSoft,
-																		color: T.palette.project,
-																	},
-																},
-																`遮蔽 ${shadows.length} 处同名`,
-															)
-														: null,
-													skill.audit && skill.audit.level && skill.audit.level !== "clean"
-														? h(
-																"span",
-																{
-																	title: (skill.audit.findings || []).map((f) => f.message).join("；"),
-																	style: {
-																		...pillChip,
-																		fontSize: T.font.xs,
-																		background: skill.audit.level === "high" ? T.color.dangerBg : T.palette.projectSoft,
-																		color: skill.audit.level === "high" ? T.color.danger : T.palette.project,
-																	},
-																},
-																skill.audit.level === "high" ? "安全风险" : "安全提示",
-															)
-														: null,
-												),
-												descFull
-													? h(
-															"div",
-															{
-																title: descFull,
-																style: { fontSize: T.font.sm, color: T.color.textSecondary, lineHeight: T.line.tight },
-															},
-															descShort,
-														)
-													: null,
-												h(
-													"div",
-													{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-													`用了 ${skill.use_count || 0} 次 · 改过 ${skill.patch_count || 0} 次 · ${formatRelativeTime(skill.last_activity)}`,
+													"span",
+													{ style: { color: metaBudget.used + hermesDeltaChars > metaBudget.limit ? T.color.danger : T.palette.accent, fontWeight: 600 } },
+													`元数据预算预览：${metaBudget.used} + ${hermesDeltaChars} = ${metaBudget.used + hermesDeltaChars} / ${metaBudget.limit} 字`,
 												),
 											),
 											h(
 												"div",
-												{
-													style: { ...row, gap: T.space[2], flexShrink: 0, position: "relative" },
-													onClick: (e) => e.stopPropagation(),
-												},
-												!isDisabled
-													? h(
-															"button",
-															withFocus({
-																type: "button",
-																className: "dmn-ghost",
-																style: ghostBtn,
-																disabled: isBusy,
-																onClick: (e) => {
-																	e.stopPropagation();
-																	void runPinToggle(skill);
+												{ style: { maxHeight: "260px", overflowY: "auto", display: "flex", flexDirection: "column", gap: T.space[3], padding: T.space[3], borderRadius: T.radius.md, background: T.color.bgBase, border: `1px solid ${T.border.subtle}` } },
+												(hermesScan.categories || []).map((cat) =>
+													h(
+														"div",
+														{ key: cat.mapped_category, style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+														h("strong", { style: { fontSize: T.font.xs, color: T.color.textSecondary } }, `${cat.mapped_category} (${cat.skills.length})`),
+														cat.skills.map((sk) =>
+															h(
+																"label",
+																{
+																	key: sk.name,
+																	style: { display: "flex", alignItems: "flex-start", gap: T.space[2], fontSize: T.font.xs, opacity: sk.exists ? 0.5 : 1, cursor: sk.exists ? "default" : "pointer" },
 																},
-															}),
-															skill.pinned ? "取消固定" : "固定",
-														)
-													: h(
-															"button",
-															withFocus({
-																type: "button",
-																className: "dmn-ghost",
-																style: ghostBtn,
-																disabled: isBusy,
-																onClick: (e) => {
-																	e.stopPropagation();
-																	void runDisableToggle(skill);
-																},
-															}),
-															"启用",
+																h("input", {
+																	type: "checkbox",
+																	disabled: sk.exists,
+																	checked: Boolean(hermesSelected[sk.name]),
+																	onChange: (e) => setHermesSelected((prev) => ({ ...prev, [sk.name]: e.target.checked })),
+																}),
+																h(
+																	"div",
+																	{ style: { flex: 1, minWidth: 0 } },
+																	h(
+																		"div",
+																		{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+																		h("strong", { style: { color: T.color.text } }, sk.name),
+																		sk.exists ? h("span", { style: { ...pillChip, fontSize: T.font.xs } }, "已存在") : null,
+																		sk.files_count > 1 ? h("span", { style: muted }, `含 ${sk.files_count} 个文件`) : null,
+																		Array.isArray(sk.platforms) && sk.platforms.length > 0 ? h("span", { style: muted }, sk.platforms.join("/")) : null,
+																		h("span", { style: muted }, `+${sk.meta_chars} 字`),
+																	),
+																	h("div", { style: { color: T.color.textTertiary } }, sk.description),
+																),
+															),
 														),
-												!isDisabled
-													? h(
-															"button",
-															withFocus({
-																type: "button",
-																className: "dmn-ghost",
-																"aria-label": "更多操作",
-																style: { ...ghostBtn, padding: `${T.space[1]} ${T.space[3]}` },
-																disabled: isBusy,
-																onClick: (e) => {
-																	e.stopPropagation();
-																	setMoreMenuFor((cur) => (cur === skill.name ? "" : skill.name));
-																},
-															}),
-															"⋯",
-														)
+													),
+												),
+											),
+											h(
+												"div",
+												{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+												h(
+													"label",
+													{ style: { ...row, gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary, cursor: "pointer" } },
+													h("input", { type: "checkbox", checked: hermesEnable, onChange: (e) => setHermesEnable(e.target.checked) }),
+													"导入后立即启用（取消勾选将先导入到禁用区，不占元数据预算）",
+												),
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: primaryBtn,
+														disabled: hermesBusy || hermesSelectedList.length === 0,
+														onClick: () => void runHermesImport(),
+													}),
+													hermesBusy ? "导入中…" : `确认导入 (${hermesSelectedList.length})`,
+												),
+											),
+										)
+								: null,
+						)
+					: null,
+
+				// 双栏主工作台：左侧分类目录树 (240px) + 右侧详情/预览/编辑
+				loading && !data
+					? h(UiSkeleton, { lines: 5 })
+					: h(
+							"div",
+							{ style: { display: "grid", gridTemplateColumns: "240px minmax(0, 1fr)", gap: T.space[5], alignItems: "start" } },
+							// 左栏：分类目录树
+							h(
+								"aside",
+								{
+									style: {
+										display: "flex",
+										flexDirection: "column",
+										gap: T.space[3],
+										padding: T.space[4],
+										borderRadius: T.radius.lg,
+										background: T.color.bgLayer2,
+										border: `1px solid ${T.border.subtle}`,
+									},
+								},
+								h("input", {
+									type: "search",
+									placeholder: "搜索技能名或分类…",
+									value: filter,
+									style: { ...fieldInput, fontSize: T.font.xs },
+									onChange: (e) => setFilter(e.target.value),
+								}),
+								h(
+									"div",
+									{ style: { display: "flex", gap: T.space[1], flexWrap: "wrap" } },
+									[
+										["all", "全部"],
+										["active", "启用"],
+										["disabled", "禁用"],
+										["risky", "风险"],
+									].map(([k, lbl]) =>
+										h(
+											"button",
+											withFocus({
+												key: k,
+												type: "button",
+												style: {
+													border: "none",
+													borderRadius: T.radius.pill,
+													padding: `${T.space[1]} ${T.space[3]}`,
+													font: "inherit",
+													fontSize: T.font.xs,
+													cursor: "pointer",
+													background: statusFilter === k ? T.palette.accentSoft : "transparent",
+													color: statusFilter === k ? T.palette.accent : T.color.textTertiary,
+													fontWeight: statusFilter === k ? 600 : 400,
+												},
+												onClick: () => setStatusFilter(k),
+											}),
+											lbl,
+										),
+									),
+								),
+								groupedCategories.length === 0
+									? h("div", { style: { fontSize: T.font.xs, color: T.color.textTertiary, padding: T.space[3] } }, "没有匹配的技能")
+									: groupedCategories.map(([cat, list]) => {
+											const isCollapsed = Boolean(collapsedCats[cat]);
+											return h(
+												"div",
+												{ key: cat, style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: {
+															display: "flex",
+															alignItems: "center",
+															justifyContent: "space-between",
+															border: "none",
+															background: "transparent",
+															padding: `${T.space[1]} ${T.space[2]}`,
+															font: "inherit",
+															fontSize: T.font.xs,
+															fontWeight: 600,
+															color: T.color.textSecondary,
+															cursor: "pointer",
+														},
+														onClick: () => setCollapsedCats((prev) => ({ ...prev, [cat]: !prev[cat] })),
+													}),
+													h("span", null, `${isCollapsed ? "▸" : "▾"} ${cat}`),
+													h("span", { style: muted }, String(list.length)),
+												),
+												!isCollapsed
+													? list.map((sk) => {
+															const active = sk.name === selectedName;
+															const risky = (sk.audit && sk.audit.level && sk.audit.level !== "clean") || (Array.isArray(sk.shadows) && sk.shadows.length > 0);
+															const tone = sk.disabled ? "muted" : risky ? "warn" : sk.pinned ? "accent" : "success";
+															return h(
+																"button",
+																withFocus({
+																	key: sk.name,
+																	type: "button",
+																	style: {
+																		display: "flex",
+																		alignItems: "center",
+																		justifyContent: "space-between",
+																		gap: T.space[2],
+																		width: "100%",
+																		textAlign: "left",
+																		padding: `${T.space[2]} ${T.space[3]}`,
+																		borderRadius: T.radius.md,
+																		border: `1px solid ${active ? T.mindmap.accentBorder : "transparent"}`,
+																		background: active ? T.palette.accentSoft : "transparent",
+																		color: active ? T.color.text : T.color.textSecondary,
+																		font: "inherit",
+																		fontSize: T.font.xs,
+																		fontWeight: active ? 600 : 400,
+																		cursor: "pointer",
+																	},
+																	onClick: () => {
+																		setSelectedName(sk.name);
+																		setEditingName("");
+																		setDeletingName("");
+																		void loadSkillDetail(sk.name);
+																	},
+																}),
+																h(
+																	"div",
+																	{ style: { display: "flex", alignItems: "center", gap: T.space[2], minWidth: 0, flex: 1 } },
+																	h(UiStatusDot, { tone, size: 6 }),
+																	h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, sk.name),
+																),
+																sk.use_count > 0 ? h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary, flexShrink: 0 } }, String(sk.use_count)) : null,
+															);
+														})
 													: null,
-												moreMenuFor === skill.name && !isDisabled
-													? h(
-															"div",
+											);
+										}),
+							),
+
+							// 右栏：技能详情工作区
+							h(
+								"section",
+								{ style: { ...cardBox, minHeight: "380px" } },
+								!activeSkill
+									? h(
+											"div",
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
+											h(UiEmptyState, {
+												message: skills.length === 0 ? "技能库为空：完成复杂任务时 Agent 会自动提示沉淀，也可点击上方「+ 新建技能」或「从 Hermes 导入」。" : "在左侧选择一个技能查看或编辑",
+											}),
+											globalLedger.length > 0
+												? h(
+														"div",
+														{ style: { display: "flex", flexDirection: "column", gap: T.space[2], borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[4] } },
+														h("strong", { style: { fontSize: T.font.sm } }, "最近技能成长动态"),
+														globalLedger.slice(0, 8).map((ev) =>
+															h(
+																"div",
+																{ key: ev.id, style: { ...row, justifyContent: "space-between", fontSize: T.font.xs, color: T.color.textSecondary } },
+																h("span", null, `[${ev.actor === "agent" ? "Agent" : "用户"}] ${ev.action} · ${ev.skill}${ev.summary ? ` — ${clipSkillDesc(ev.summary, 42)}` : ""}`),
+																h("span", { style: muted }, formatRelativeTime(ev.at)),
+															),
+														),
+													)
+												: null,
+										)
+									: h(
+											"div",
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
+											// 详情顶栏
+											h(
+												"div",
+												{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3], borderBottom: `1px solid ${T.border.subtle}`, paddingBottom: T.space[4] } },
+												h(
+													"div",
+													{ style: { display: "flex", flexDirection: "column", gap: T.space[1], minWidth: 0 } },
+													h(
+														"div",
+														{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+														h("strong", { style: { fontSize: T.font.lg } }, activeSkill.name),
+														h(
+															"select",
 															{
-																style: {
-																	position: "absolute",
-																	right: 0,
-																	top: "100%",
-																	marginTop: T.space[1],
-																	zIndex: 12,
-																	minWidth: "104px",
-																	padding: T.space[1],
-																	borderRadius: T.radius.md,
-																	background: T.color.bgBase,
-																	border: `1px solid ${T.border.base}`,
-																	boxShadow: T.shadow.pop,
-																	display: "flex",
-																	flexDirection: "column",
-																	gap: T.space[1],
+																"aria-label": "技能分类",
+																value: activeSkill.category || "未分类",
+																disabled: busyName === activeSkill.name,
+																style: { ...fieldInput, width: "auto", fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` },
+																onChange: (e) => {
+																	const text = (contentEntry && contentEntry.text) || "";
+																	if (text) void runSaveSkill(activeSkill.name, text, e.target.value);
 																},
 															},
-															h(
+															[...new Set([...SKILL_CATEGORIES, activeSkill.category || "未分类"])].map((c) => h("option", { key: c, value: c }, c)),
+														),
+														activeSkill.disabled ? h("span", { style: { ...pillChip, fontSize: T.font.xs } }, "已禁用") : null,
+														activeSkill.pinned ? h("span", { style: { ...pillChip, fontSize: T.font.xs, color: T.palette.accent, borderColor: T.mindmap.accentBorder } }, "已固定") : null,
+														Array.isArray(activeSkill.shadows) && activeSkill.shadows.length > 0
+															? h("span", { style: { ...pillChip, fontSize: T.font.xs, color: T.color.warn } }, `遮蔽 ${activeSkill.shadows.length} 处同名`)
+															: null,
+													),
+													h("span", { style: { fontSize: T.font.sm, color: T.color.textSecondary } }, activeSkill.description || "无描述"),
+													h(
+														"span",
+														{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
+														`用了 ${activeSkill.use_count || 0} 次 · 改过 ${activeSkill.patch_count || 0} 次 · ${formatRelativeTime(activeSkill.last_activity)} · 元数据 ${activeSkill.meta_chars || 0} 字`,
+													),
+												),
+												h(
+													"div",
+													{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+													editingName === activeSkill.name
+														? h(
+																react.Fragment,
+																null,
+																h("button", withFocus({ type: "button", style: primaryBtn, disabled: busyName === activeSkill.name, onClick: () => void runSaveSkill(activeSkill.name, editDraft, activeSkill.category) }), "保存"),
+																h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditingName("") }), "取消"),
+															)
+														: h(
 																"button",
 																withFocus({
 																	type: "button",
-																	className: "dmn-ghost",
-																	style: { ...ghostBtn, border: "none", justifyContent: "flex-start", width: "100%", fontSize: T.font.xs },
-																	disabled: isBusy,
-																	onClick: (e) => {
-																		e.stopPropagation();
-																		setMoreMenuFor("");
-																		void runDisableToggle(skill);
+																	style: smallBtn,
+																	disabled: readingName === activeSkill.name,
+																	onClick: () => {
+																		setEditDraft((contentEntry && contentEntry.text) || "");
+																		setEditingName(activeSkill.name);
 																	},
 																}),
-																"禁用",
+																"编辑",
+															),
+													h(
+														"button",
+														withFocus({
+															type: "button",
+															style: ghostBtn,
+															disabled: busyName === activeSkill.name,
+															onClick: () =>
+																void runActionAndReload(
+																	activeSkill,
+																	activeSkill.pinned ? "unpin" : "pin",
+																	{},
+																	activeSkill.pinned ? `已取消固定「${activeSkill.name}」` : `已固定「${activeSkill.name}」`,
+																),
+														}),
+														activeSkill.pinned ? "取消固定" : "固定",
+													),
+													h(
+														"button",
+														withFocus({
+															type: "button",
+															style: ghostBtn,
+															disabled: busyName === activeSkill.name,
+															onClick: () =>
+																void runActionAndReload(
+																	activeSkill,
+																	activeSkill.disabled ? "enable" : "disable",
+																	{},
+																	activeSkill.disabled ? `已启用「${activeSkill.name}」` : `已禁用「${activeSkill.name}」`,
+																),
+														}),
+														activeSkill.disabled ? "启用" : "禁用",
+													),
+													h(
+														"button",
+														withFocus({
+															type: "button",
+															style: { ...ghostBtn, color: T.color.danger },
+															onClick: () => setDeletingName(deletingName === activeSkill.name ? "" : activeSkill.name),
+														}),
+														"删除",
+													),
+												),
+											),
+											// 删除确认行（需要 absorbed_into）
+											deletingName === activeSkill.name
+												? h(
+														"div",
+														{ style: { ...row, gap: T.space[2], padding: T.space[3], borderRadius: T.radius.md, background: T.color.bgBase, border: `1px solid ${T.border.subtle}` } },
+														h("input", {
+															type: "text",
+															placeholder: "删除需填写接管去向（absorbed_into，如另一个技能名或 superseded）",
+															value: absorbedInto,
+															style: { ...fieldInput, flex: 1 },
+															onChange: (e) => setAbsorbedInto(e.target.value),
+														}),
+														h("button", withFocus({ type: "button", style: { ...smallBtn, color: T.color.danger }, disabled: busyName === activeSkill.name, onClick: () => void runDelete(activeSkill.name) }), "确认删除"),
+													)
+												: null,
+											// 安全审计提醒
+											activeSkill.audit && activeSkill.audit.level && activeSkill.audit.level !== "clean"
+												? h(
+														"div",
+														{ style: { padding: `${T.space[2]} ${T.space[4]}`, borderRadius: T.radius.md, background: T.color.bgBase, border: `1px solid ${T.border.subtle}`, borderLeft: `3px solid ${T.color.warn}`, fontSize: T.font.xs, color: T.color.text } },
+														`静态安全审计（${activeSkill.audit.level}）：${(activeSkill.audit.findings || []).map((f) => f.label || f.rule).join(" · ") || "检测到潜在高危模式"}`,
+													)
+												: null,
+											// 正文预览 / 编辑器
+											readingName === activeSkill.name
+												? h(UiSkeleton, { lines: 4 })
+												: contentEntry && contentEntry.error
+													? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, contentEntry.error)
+													: editingName === activeSkill.name
+														? h("textarea", {
+																rows: 14,
+																value: editDraft,
+																style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", lineHeight: T.line.base },
+																onChange: (e) => setEditDraft(e.target.value),
+															})
+														: h(
+																"div",
+																{ style: { padding: `${T.space[2]} ${T.space[1]}`, maxHeight: "420px", overflowY: "auto" } },
+																renderSkillMarkdown((contentEntry && contentEntry.text) || ""),
+															),
+											// 底部子标签：成长日志 / 版本历史 / 回归用例
+											h(
+												"div",
+												{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[3] } },
+												h(
+													"div",
+													{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+													[
+														["ledger", `成长日志 (${(contentEntry && contentEntry.ledger ? contentEntry.ledger.length : 0)})`],
+														["history", `版本历史 (${(contentEntry && contentEntry.history ? contentEntry.history.length : 0)})`],
+														["cases", `回归用例 (${(contentEntry && contentEntry.cases ? contentEntry.cases.length : 0)}${contentEntry && typeof contentEntry.score === "number" ? ` · ${contentEntry.score}分` : ""})`],
+													].map(([k, lbl]) =>
+														h(
+															"button",
+															withFocus({
+																key: k,
+																type: "button",
+																style: {
+																	...ghostBtn,
+																	fontSize: T.font.xs,
+																	color: extraTab === k ? T.palette.accent : T.color.textSecondary,
+																	fontWeight: extraTab === k ? 600 : 400,
+																},
+																onClick: () => setExtraTab(extraTab === k ? "" : k),
+															}),
+															`${extraTab === k ? "▾" : "▸"} ${lbl}`,
+														),
+													),
+												),
+												extraTab === "ledger"
+													? h(
+															"div",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+															contentEntry && contentEntry.ledger && contentEntry.ledger.length > 0
+																? contentEntry.ledger.map((ev) =>
+																		h(
+																			"div",
+																			{ key: ev.id, style: { ...row, justifyContent: "space-between", fontSize: T.font.xs, color: T.color.textSecondary } },
+																			h("span", null, `[${ev.actor === "agent" ? "Agent" : "用户"}] ${ev.action}${ev.summary ? ` · ${ev.summary}` : ""}`),
+																			h("span", { style: muted }, formatRelativeTime(ev.at)),
+																		),
+																	)
+																: h("div", { style: muted }, "暂无成长记录"),
+														)
+													: null,
+												extraTab === "history"
+													? h(
+															"div",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+															contentEntry && contentEntry.history && contentEntry.history.length > 0
+																? contentEntry.history.map((snap) =>
+																		h(
+																			"div",
+																			{ key: snap.id, style: { ...row, justifyContent: "space-between", fontSize: T.font.xs } },
+																			h("span", { style: { color: T.color.textSecondary } }, `${snap.id} · ${formatRelativeTime(snap.saved_at)} · ${snap.chars} 字`),
+																			h("button", withFocus({ type: "button", style: smallBtn, onClick: () => void runRestoreSkill(activeSkill.name, snap.id) }), "回滚到此版"),
+																		),
+																	)
+																: h("div", { style: muted }, "暂无历史快照（每次编辑保存会自动留快照）"),
+														)
+													: null,
+												extraTab === "cases"
+													? h(
+															"div",
+															{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+															h("div", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "离线代理分仅衡量技能正文对用例关键词的覆盖度，不代表真实效果。"),
+															(contentEntry && contentEntry.cases ? contentEntry.cases : []).map((c) =>
+																h(
+																	"div",
+																	{ key: c.id, style: { ...row, justifyContent: "space-between", gap: T.space[2], fontSize: T.font.xs } },
+																	h("span", { style: { color: T.color.textSecondary } }, `${c.prompt}${c.expect ? ` → ${c.expect}` : ""}`),
+																	h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => void runSkillCase(activeSkill.name, { action: "case_remove", id: c.id }, "已删除用例") }), "删"),
+																),
 															),
 															h(
-																"button",
-																withFocus({
-																	type: "button",
-																	className: "dmn-ghost",
-																	style: { ...ghostBtn, border: "none", justifyContent: "flex-start", width: "100%", fontSize: T.font.xs, color: T.color.danger },
-																	disabled: isBusy,
-																	onClick: (e) => {
-																		e.stopPropagation();
-																		setMoreMenuFor("");
-																		setError("");
-																		if (isDeleting) {
-																			setDeletingName("");
-																			setAbsorbedInto("");
-																		} else {
-																			setDeletingName(skill.name);
-																			setAbsorbedInto("");
-																		}
-																	},
-																}),
-																"删除",
+																"div",
+																{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+																h("input", { type: "text", placeholder: "测试场景 prompt…", value: casePrompt, style: { ...fieldInput, flex: 1, minWidth: "160px" }, onChange: (e) => setCasePrompt(e.target.value) }),
+																h("input", { type: "text", placeholder: "期望命中关键词（可选）", value: caseExpect, style: { ...fieldInput, flex: 1, minWidth: "140px" }, onChange: (e) => setCaseExpect(e.target.value) }),
+																h(
+																	"button",
+																	withFocus({
+																		type: "button",
+																		style: smallBtn,
+																		disabled: !casePrompt.trim(),
+																		onClick: () => {
+																			void runSkillCase(activeSkill.name, { action: "case_add", case: { prompt: casePrompt.trim(), expect: caseExpect.trim() } }, "已新增回归用例");
+																			setCasePrompt("");
+																			setCaseExpect("");
+																		},
+																	}),
+																	"添加用例",
+																),
 															),
 														)
 													: null,
 											),
 										),
-										// 删除二次确认（必填 absorbed_into）
-										isDeleting
-											? h(
-													"div",
-													{
-														"data-skill-delete-confirm": skill.name,
-														style: {
-															padding: `${T.space[5]} ${T.space[6]}`,
-															borderTop: `1px solid ${T.border.subtle}`,
-															background: T.color.dangerBg,
-															display: "flex",
-															flexDirection: "column",
-															gap: T.space[3],
-														},
-													},
-													h(
-														"div",
-														{ style: { fontSize: T.font.sm, color: T.color.danger, fontWeight: 500 } },
-														`确认删除「${skill.name}」？请必填由哪个技能接管（absorbed_into）：`,
-													),
-													h(
-														"div",
-														{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
-														h(
-															"input",
-															withFocus({
-																type: "text",
-																list: datalistId,
-																value: absorbedInto,
-																placeholder: "输入或选择接管技能名…",
-																"aria-label": `接管 ${skill.name} 的技能名`,
-																style: filterInputStyle,
-																onChange: (e) => setAbsorbedInto(e.target.value),
-															}),
-														),
-														h(
-															"datalist",
-															{ id: datalistId },
-															candidates.map((c) => h("option", { key: c.name, value: c.name })),
-														),
-														h(
-															"button",
-															withFocus({
-																type: "button",
-																style: { ...dangerBtn, opacity: absorbedInto.trim() && !isBusy ? 1 : 0.45 },
-																disabled: !absorbedInto.trim() || isBusy,
-																onClick: () => void runDelete(skill.name),
-															}),
-															isBusy ? "删除中…" : "确认删除",
-														),
-														h(
-															"button",
-															withFocus({
-																type: "button",
-																className: "dmn-ghost",
-																style: ghostBtn,
-																disabled: isBusy,
-																onClick: () => {
-																	setDeletingName("");
-																	setAbsorbedInto("");
-																},
-															}),
-															"取消",
-														),
-													),
-												)
-											: null,
-										// 展开态：SKILL.md 全文（支持只读浏览、行内编辑与快照回滚）
-										isExpanded
-											? h(
-													"div",
-													{
-														"data-skill-content": skill.name,
-														style: {
-															padding: `${T.space[5]} ${T.space[6]}`,
-															borderTop: `1px solid ${T.border.subtle}`,
-															background: T.color.bgLayer1,
-															display: "flex",
-															flexDirection: "column",
-															gap: T.space[4],
-														},
-													},
-													readingName === skill.name
-														? h("p", { style: muted }, "读取 SKILL.md…")
-														: contentEntry && contentEntry.error
-															? h("p", { style: { ...muted, color: T.color.danger, opacity: 1 } }, contentEntry.error)
-															: h(
-																	"div",
-																	{ style: { display: "flex", flexDirection: "column", gap: T.space[3] } },
-																	h(
-																		"div",
-																		{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
-																		h("span", { style: muted }, (contentEntry && contentEntry.path) || skill.path || "SKILL.md"),
-																		h(
-																			"div",
-																			{ style: { ...row, gap: T.space[2] } },
-																			Array.isArray(contentEntry && contentEntry.history) && contentEntry.history.length > 0
-																				? h(
-																						"button",
-																						withFocus({
-																							type: "button",
-																							className: "dmn-ghost",
-																							style: ghostBtn,
-																							onClick: () => setHistoryOpenFor(historyOpenFor === skill.name ? "" : skill.name),
-																						}),
-																						`历史 (${contentEntry.history.length})`,
-																					)
-																				: null,
-																			h(
-																				"div",
-																				{
-																					style: {
-																						padding: T.space[4],
-																						borderRadius: T.radius.md,
-																						border: `1px solid ${T.border.subtle}`,
-																						background: T.color.bgBase,
-																						display: "flex",
-																						flexDirection: "column",
-																						gap: T.space[2],
-																					},
-																				},
-																				h(
-																					"div",
-																					{ style: { ...row, justifyContent: "space-between", gap: T.space[3] } },
-																					h("span", { style: muted }, `用例 ${(contentEntry.cases || []).length} 条`),
-																					h(
-																						"span",
-																						{ style: muted },
-																						contentEntry.score === undefined ? "代理分 —" : `代理分 ${contentEntry.score}/100（只量文本，不代表真实效果）`,
-																					),
-																				),
-																				(contentEntry.cases || []).map((item) =>
-																					h(
-																						"div",
-																						{ key: item.id, style: { ...row, justifyContent: "space-between", gap: T.space[3] } },
-																						h(
-																							"span",
-																							{ style: { ...muted, flex: "1 1 auto" } },
-																							`${item.prompt}${Array.isArray(item.expect) && item.expect.length ? ` · 关键词 ${item.expect.join(" / ")}` : ""}`,
-																						),
-																						h(
-																							"button",
-																							withFocus({
-																								type: "button",
-																								className: "dmn-ghost",
-																								style: ghostBtn,
-																								disabled: isBusy,
-																								onClick: () => void runSkillCase(skill.name, { action: "case_remove", id: item.id }, "已删除用例"),
-																							}),
-																							"删",
-																						),
-																					),
-																				),
-																				h(
-																					"div",
-																					{ style: { ...row, gap: T.space[2] } },
-																					h(
-																						"input",
-																						withFocus({
-																							value: casePrompt,
-																							"aria-label": `给 ${skill.name} 加一条用例`,
-																							placeholder: "这条技能该应付的请求…",
-																							onChange: (e) => setCasePrompt(e.target.value),
-																							style: { ...textarea, minHeight: 0, height: "28px", flex: "1 1 auto" },
-																						}),
-																					),
-																					h(
-																						"input",
-																						withFocus({
-																							value: caseExpect,
-																							"aria-label": `给 ${skill.name} 的用例填关键词`,
-																							placeholder: "关键词，逗号分隔",
-																							onChange: (e) => setCaseExpect(e.target.value),
-																							style: { ...textarea, minHeight: 0, height: "28px", width: "180px" },
-																						}),
-																					),
-																					h(
-																						"button",
-																						withFocus({
-																							type: "button",
-																							className: "dmn-ghost",
-																							style: ghostBtn,
-																							disabled: isBusy || !casePrompt.trim(),
-																							onClick: () => {
-																								const prompt = casePrompt.trim();
-																								if (!prompt) return;
-																								const expect = caseExpect.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-																								void runSkillCase(skill.name, { action: "case_add", case: { prompt, expect } }, "已添加用例").then(() => {
-																									setCasePrompt("");
-																									setCaseExpect("");
-																								});
-																							},
-																						}),
-																						"追加",
-																					),
-																				),
-																			),
-																			editingName === skill.name
-																				? h(
-																						"div",
-																						{ style: { ...row, gap: T.space[2] } },
-																						h(
-																							"button",
-																							withFocus({
-																								type: "button",
-																								className: "dmn-primary",
-																								style: primaryBtn,
-																								disabled: isBusy,
-																								onClick: () => void runSaveSkill(skill.name),
-																							}),
-																							isBusy ? "保存中…" : "保存",
-																						),
-																						h(
-																							"button",
-																							withFocus({
-																								type: "button",
-																								className: "dmn-ghost",
-																								style: ghostBtn,
-																								disabled: isBusy,
-																								onClick: () => setEditingName(""),
-																							}),
-																							"取消",
-																						),
-																					)
-																				: h(
-																						"button",
-																						withFocus({
-																							type: "button",
-																							className: "dmn-ghost",
-																							style: ghostBtn,
-																							onClick: () => {
-																								setEditingName(skill.name);
-																								setEditDraft((contentEntry && contentEntry.text) || "");
-																							},
-																						}),
-																						"编辑",
-																					),
-																		),
-																	),
-																	historyOpenFor === skill.name && Array.isArray(contentEntry && contentEntry.history)
-																		? h(
-																				"div",
-																				{
-																					style: {
-																						padding: T.space[4],
-																						borderRadius: T.radius.md,
-																						border: `1px solid ${T.border.subtle}`,
-																						background: T.color.bgBase,
-																						display: "flex",
-																						flexDirection: "column",
-																						gap: T.space[2],
-																					},
-																				},
-																				contentEntry.history.map((snap) =>
-																					h(
-																						"div",
-																						{ key: snap.id, style: { ...row, justifyContent: "space-between", gap: T.space[3] } },
-																						h("span", { style: muted }, `${snap.id} · ${formatRelativeTime(snap.saved_at)} · ${snap.chars} 字符`),
-																						h(
-																							"button",
-																							withFocus({
-																								type: "button",
-																								className: "dmn-ghost",
-																								style: ghostBtn,
-																								disabled: isBusy,
-																								onClick: () => void runRestoreSkill(skill.name, snap.id),
-																							}),
-																							"回滚",
-																						),
-																					),
-																				),
-																			)
-																		: null,
-																	editingName === skill.name
-																		? h(
-																				"textarea",
-																				withFocus({
-																					value: editDraft,
-																					"aria-label": `编辑 ${skill.name} 的 SKILL.md`,
-																					spellCheck: false,
-																					style: {
-																						...textarea,
-																						minHeight: "280px",
-																						fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-																						fontSize: T.font.sm,
-																						lineHeight: T.line.base,
-																						background: T.color.bgBase,
-																					},
-																					onChange: (e) => setEditDraft(e.target.value),
-																				}),
-																			)
-																		: h(
-																				"pre",
-																				{
-																					style: {
-																						margin: T.space[0],
-																						whiteSpace: "pre-wrap",
-																						wordBreak: "break-word",
-																						fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-																						fontSize: T.font.sm,
-																						lineHeight: T.line.base,
-																						color: T.color.text,
-																						maxHeight: "420px",
-																						overflowY: "auto",
-																					},
-																				},
-																				(contentEntry && contentEntry.text) || "",
-																			),
-																),
-												)
-											: null,
-									);
-								}),
 							),
+						),
 			);
 		}
+
 
 		function RuminateVisualizer({ enabled, dailyTime, intervalHours, onRefreshed }) {
 			const [info, setInfo] = react.useState(null);
@@ -5502,7 +5718,7 @@ window.__ModuleLoader__.load({
 						const s = res.summary || {};
 						notify.success(
 							s.proposals_staged > 0
-								? `生成 ${s.proposals_staged} 条拆分/去重提案，请在「待确认」批准`
+								? `生成 ${s.proposals_staged} 条拆分/去重提案，请在右上角「活动中心 → 待确认」批准`
 								: "当前没有需要拆分或与 SOUL 重复的长记忆",
 						);
 					}
@@ -5883,16 +6099,16 @@ window.__ModuleLoader__.load({
 
 		/* -------------------- Settings View (即时自动保存 · 4-Tab 分段 · 联动互斥) -------------------- */
 
-		function SettingsView({ busy, onSaved, conflicts = [], targets = null, engine = null, lastRecall = null, initialSettings = null, initialTab = "memory" } = {}) {
+		function SettingsView({ busy, onSaved, onOpenSkills, conflicts = [], targets = null, engine = null, lastRecall = null, initialSettings = null, initialTab = "memory" } = {}) {
+			const normalizeTab = (t) => (t === "ruminate" ? "autonomous" : t === "persona" || t === "sync" ? "advanced" : t || "memory");
 			const [form, setForm] = react.useState(initialSettings);
 			const [defaults, setDefaults] = react.useState(null);
 			const [loading, setLoading] = react.useState(!initialSettings);
 			const [saveState, setSaveState] = react.useState("idle"); // idle | saving | saved | error
 			const [undoSnap, setUndoSnap] = react.useState(null);
-			const [activeTab, setActiveTab] = react.useState(initialTab || "memory");
+			const [activeTab, setActiveTab] = react.useState(normalizeTab(initialTab));
 			const [query, setQuery] = react.useState("");
 			const [advRecallOpen, setAdvRecallOpen] = react.useState(false);
-			const [advCuratorOpen, setAdvCuratorOpen] = react.useState(false);
 
 			const formRef = react.useRef(form);
 			formRef.current = form;
@@ -6022,10 +6238,9 @@ window.__ModuleLoader__.load({
 			};
 
 			const TABS = [
-				{ id: "memory", label: "记忆与召回" },
-				{ id: "ruminate", label: "定时整理" },
-				{ id: "persona", label: "人格与安全" },
-				{ id: "sync", label: "同步与维护" },
+				{ id: "memory", label: "记忆与配额" },
+				{ id: "autonomous", label: "自主整理与沉淀" },
+				{ id: "advanced", label: "高级与维护" },
 			];
 
 			const groupCard = {
@@ -6185,7 +6400,7 @@ window.__ModuleLoader__.load({
 
 			const isDailyMode = Boolean(form?.ruminateDailyTime);
 			const ruminateOn = form?.ruminateEnabled !== false;
-			const curatorOn = form?.curatorEnabled !== false;
+			const skillNudgeOn = form?.skillNudgeEnabled !== false;
 			const soulOn = form?.soulEnabled !== false;
 
 			const saveBadgeText =
@@ -6206,13 +6421,14 @@ window.__ModuleLoader__.load({
 							: T.color.textTertiary;
 
 			// 渲染各独立设置卡片
-			const showQuota = matchBlock("memory", "记忆 配额 上限 字符 memory user key 审批 门控 approval 写入");
-			const showRecall = matchBlock("memory", "召回 预取 抽取 时效 衰减 半衰期 prefetch extract decay");
-			const showRuminate = matchBlock("ruminate", "定时 整理 自反刍 每日 周期 归档 过期 反思 22:00 ruminate");
-			const showCurator = matchBlock("ruminate", "技能 curator 自动 整理 陈旧 归档 暂停 巡检");
-			const showSoul = matchBlock("persona", "soul 人格 注入 闸门 子代理 严格 先读后写 sha256 安全");
-			const showSync = matchBlock("sync", "同步 导出 导入 合并 冲突 恢复 默认 重置 维护");
-			const anyMatch = showQuota || showRecall || showRuminate || showCurator || showSoul || showSync;
+			const showQuota = matchBlock("memory", "记忆 配额 上限 字符 注入 预算 memory user key soul 审批 门控 approval 写入");
+			const showRecall = matchBlock("memory", "召回 预取 抽取 时效 衰减 半衰期 会话 索引 prefetch extract decay session");
+			const showRuminate = matchBlock("autonomous", "定时 整理 自反刍 每日 周期 归档 过期 反思 认知 沉淀 22:00 ruminate");
+			const showSkillNudge = matchBlock("autonomous", "技能 沉淀 提醒 自主 工具 冷却 排错 skill nudge curator");
+			const showAdvancedEngine = matchBlock("advanced", "引擎 反思 向量 索引 辅助 模型 embedding reflect reindex");
+			const showSoul = matchBlock("advanced", "soul 人格 注入 闸门 子代理 严格 先读后写 sha256 安全");
+			const showSync = matchBlock("advanced", "同步 导出 导入 合并 冲突 恢复 默认 重置 维护 sync");
+			const anyMatch = showQuota || showRecall || showRuminate || showSkillNudge || showAdvancedEngine || showSoul || showSync;
 
 			return h(
 				"div",
@@ -6323,18 +6539,21 @@ window.__ModuleLoader__.load({
 						: h(
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
-								// ---- Tab 1: 记忆与召回 ----
+								// ---- Tab 1: 记忆与配额 ----
 								form && showQuota
 									? h(
 											"section",
 											{ id: "sec-quota", style: groupCard },
-											renderCardHead("记忆配额与写入门控", ["memoryCharLimit", "userCharLimit", "keyCharLimit", "entryCharLimit", "budgetGatePercent", "autoEvictOnLimit", "approvalMode"]),
+											renderCardHead("记忆配额与注入预算", ["memoryCharLimit", "userCharLimit", "keyCharLimit", "injectBudgetChars", "keyInjectCharLimit", "soulCharLimit", "entryCharLimit", "budgetGatePercent", "autoEvictOnLimit", "approvalMode"]),
 											h(
 												"div",
 												{ style: fieldGrid },
 												renderQuotaField("memoryCharLimit", "MEMORY.md", "memory"),
 												renderQuotaField("userCharLimit", "USER.md", "user"),
 												renderQuotaField("keyCharLimit", "KEY.md", "key"),
+												renderNum("injectBudgetChars", "单轮总注入预算", 2000, 30000, "字"),
+												renderNum("keyInjectCharLimit", "KEY 单轮注入上限", 500, 12000, "字"),
+												renderNum("soulCharLimit", "SOUL 注入上限", 500, 12000, "字"),
 											),
 											renderToggle("autoEvictOnLimit", "超限时自动冷归档最冷条目", "单轨写满时自动将最冷的非置顶旧记忆归档至 archive/（可检索不丢失），避免写入失败报错"),
 											h(
@@ -6359,7 +6578,7 @@ window.__ModuleLoader__.load({
 									? h(
 											"section",
 											{ id: "sec-auto", style: groupCard },
-											renderCardHead("召回与时效衰减", ["autoPrefetch", "autoExtract", "prefetchMaxFacts", "prefetchMaxSessions", "prefetchMaxChars", "decayHalfLifeDays"]),
+											renderCardHead("召回与时效衰减", ["autoPrefetch", "autoExtract", "prefetchMaxFacts", "prefetchMaxSessions", "prefetchMaxChars", "decayHalfLifeDays", "sessionIndexMaxFiles"]),
 											renderToggle("autoPrefetch", "自动预取相关记忆", "每轮模型前自动检索三路 RRF 相关事实与历史"),
 											renderToggle("autoExtract", "自动抽取新事实", "对话结束后后台抽取值得沉淀的事实"),
 											h(
@@ -6373,7 +6592,7 @@ window.__ModuleLoader__.load({
 														style: { ...ghostBtn, alignSelf: "flex-start", padding: `${T.space[1]} 0`, opacity: 0.85 },
 														onClick: () => setAdvRecallOpen((v) => !v),
 													}),
-													advRecallOpen || Boolean(q) ? "▾ 收起高级配额与召回参数" : "▸ 展开高级配额与召回参数（6 项）",
+													advRecallOpen || Boolean(q) ? "▾ 收起高级配额与召回参数" : "▸ 展开高级配额与召回参数（7 项）",
 												),
 												advRecallOpen || Boolean(q)
 													? h(
@@ -6385,12 +6604,13 @@ window.__ModuleLoader__.load({
 															renderNum("prefetchMaxSessions", "每轮预取历史会话数", 0, 10),
 															renderNum("prefetchMaxChars", "预取注入字符预算", 200, 6000),
 															renderNum("decayHalfLifeDays", "时效半衰期天数（0=关闭）", 0, 365),
+															renderNum("sessionIndexMaxFiles", "历史会话索引上限", 50, 5000, "个"),
 														)
 													: null,
 											),
 										)
 									: null,
-								// ---- Tab 2: 定时整理 ----
+								// ---- Tab 2: 自主整理与沉淀 ----
 								form && showRuminate
 									? h(
 											"section",
@@ -6483,48 +6703,59 @@ window.__ModuleLoader__.load({
 														),
 													)
 												: h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "已暂停自动整理；打开上方开关即可配置调度时间与策略。"),
-											engine ? h(EngineConsoleSection, { engine, lastRecall, onRefreshed: onSaved }) : null,
 										)
 									: null,
-								form && showCurator
+								form && showSkillNudge
 									? h(
 											"section",
-											{ id: "sec-skills", style: groupCard },
-											renderCardHead("技能与 Curator 自动巡检", ["curatorEnabled", "curatorPaused", "curatorIntervalHours", "curatorStaleAfterDays", "curatorArchiveAfterDays"]),
-											renderToggle("curatorEnabled", "启用 Curator 自动整理", "定期巡检陈旧技能与记忆，归档前自动留快照"),
-											curatorOn
+											{ id: "sec-skill-nudge", style: groupCard },
+											renderCardHead(
+												"技能自主沉淀提醒",
+												["skillNudgeEnabled", "skillNudgeMinTools", "skillNudgeCooldownTurns", "skillNudgeErrorRecovery"],
+												"参考 Hermes 技能自进化：完成复杂多步任务或排错成功后，在下一轮静默提示沉淀为可复用技能",
+											),
+											renderToggle("skillNudgeEnabled", "复杂任务后自动提示沉淀技能", "按会话隔离注入轻量提醒，不污染主记忆前缀缓存"),
+											skillNudgeOn
 												? h(
 														react.Fragment,
 														null,
-														renderToggle("curatorPaused", "临时暂停整理", "保留配置但暂停后台巡检"),
+														renderToggle("skillNudgeErrorRecovery", "报错排错成功后提前提醒", "工具失败后换策略成功时，即使未达工具次数上限也提示记录经验"),
 														h(
 															"div",
-															{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[3] } },
-															h(
-																"button",
-																withFocus({
-																	type: "button",
-																	className: "dmn-ghost",
-																	style: { ...ghostBtn, alignSelf: "flex-start", padding: `${T.space[1]} 0`, opacity: 0.85 },
-																	onClick: () => setAdvCuratorOpen((v) => !v),
-																}),
-																advCuratorOpen || Boolean(q) ? "▾ 收起巡检周期参数" : "▸ 展开巡检周期与归档阈值（3 项）",
-															),
-															advCuratorOpen || Boolean(q)
-																? h(
-																		"div",
-																		{ style: fieldGrid },
-																		renderNum("curatorIntervalHours", "整理周期（小时）", 1, 720),
-																		renderNum("curatorStaleAfterDays", "陈旧判定（天）", 1, 365),
-																		renderNum("curatorArchiveAfterDays", "自动归档（天）", 1, 730),
-																	)
-																: null,
+															{ style: fieldGrid },
+															renderNum("skillNudgeMinTools", "触发工具调用次数阈值", 2, 30, "次"),
+															renderNum("skillNudgeCooldownTurns", "两次提醒最小间隔轮数", 1, 50, "轮"),
 														),
 													)
 												: null,
+											h(
+												"div",
+												{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[3], paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}`, fontSize: T.font.xs, color: T.color.textTertiary } },
+												h("span", null, "技能库的自动巡检、陈旧判定与归档策略已归入「技能」页统一管理。"),
+												typeof onOpenSkills === "function"
+													? h(
+															"button",
+															withFocus({
+																type: "button",
+																className: "dmn-ghost",
+																style: { ...ghostBtn, fontSize: T.font.xs, color: T.palette.accent, padding: `${T.space[1]} ${T.space[2]}` },
+																onClick: onOpenSkills,
+															}),
+															"前往技能页 →",
+														)
+													: null,
+											),
 										)
 									: null,
-								// ---- Tab 3: 人格与安全 ----
+								// ---- Tab 3: 高级与维护 ----
+								showAdvancedEngine && engine
+									? h(
+											"section",
+											{ id: "sec-engine", style: groupCard },
+											renderCardHead("记忆引擎与辅助模型", null, "本地 HRR-256 + FTS5 检索索引、手动反思与可选外部模型配置"),
+											h(EngineConsoleSection, { engine, lastRecall, onRefreshed: onSaved }),
+										)
+									: null,
 								form && showSoul
 									? h(
 											"section",
@@ -6535,7 +6766,6 @@ window.__ModuleLoader__.load({
 											renderToggle("strictReadBeforeWrite", "严格先读后写（SHA-256）", "修改技能前要求先读取当前版本，防并发覆盖"),
 										)
 									: null,
-								// ---- Tab 4: 同步与维护 ----
 								showSync
 									? h(
 											"div",
@@ -7795,6 +8025,13 @@ window.__ModuleLoader__.load({
 											),
 										),
 										wx.lastError ? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, wx.lastError) : null,
+										form
+											? h(
+													"div",
+													{ style: { paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}` } },
+													renderSwitch("enabled", "微信消息通道", "开启后，手机微信可随时收发消息并同步到 DSH；关闭则暂停后台接收"),
+												)
+											: null,
 										// 内联二维码扫码面板
 										wx.status === "qr_waiting" && wx.qrUrl
 											? h(
@@ -8002,6 +8239,23 @@ window.__ModuleLoader__.load({
 											),
 										),
 
+							// 1.5 开机自启（全局启动选项，与单平台消息节奏分离）
+							gw && gw.daemon
+								? h(
+										"section",
+										{ style: cardStyle },
+										h(UiSwitch, {
+											checked: Boolean(gw.daemon.enabled),
+											disabled: Boolean(working) || !gw.daemon.supported,
+											label: "开机静默自启 DSH 桌面端",
+											desc: gw.daemon.supported
+												? `Windows 登录时自动最小化启动 DeepSeek Harness 桌面端，保持微信、定时任务与全部桌面插件开机即在线（计划任务 ${gw.daemon.taskName || "DSH-Muninn-Gateway"}）`
+												: gw.daemon.reason || "当前系统暂不支持计划任务开机自启",
+											onChange: (next) => void runAction("set_autostart", { enabled: next }),
+										}),
+									)
+								: null,
+
 							// 2. 当前平台的对话窗口列表（严格 1:1 对应左侧所选平台）
 							h(
 								UiCard,
@@ -8089,31 +8343,19 @@ window.__ModuleLoader__.load({
 										}),
 							),
 
-							// 3. 对话节奏与滑动静默窗口（仅在已接入的内置频道显示，默认折叠）
+							// 3. 对话节奏与免打扰（仅在已接入的内置频道显示，默认折叠）
 							form && (activePlatform === "weixin" || activePlatform === "telegram")
 								? h(
 										UiCard,
 										{
-											title: "对话节奏与静默窗口",
+											title: "对话节奏与免打扰",
 											subtitle: `当前静默 ${form.debounceSecs ?? 6}s · ${(form.sendMode || "queue") === "queue" ? "排队" : "插话"}`,
 											collapsible: true,
 											defaultOpen: false,
 										},
-										renderSwitch("enabled", "启用内置微信网关", "开启后随 DSH 自动维持长连接收发消息"),
-										gw && gw.daemon
-											? h(UiSwitch, {
-													checked: Boolean(gw.daemon.enabled),
-													disabled: Boolean(working) || !gw.daemon.supported,
-													label: "开机静默自启 DSH 桌面端",
-													desc: gw.daemon.supported
-														? `Windows 登录时自动最小化启动 DeepSeek Harness 桌面端，保持微信、定时任务与全部桌面插件开机即在线（计划任务 ${gw.daemon.taskName || "DSH-Muninn-Gateway"}）`
-														: gw.daemon.reason || "当前系统暂不支持计划任务开机自启",
-													onChange: (next) => void runAction("set_autostart", { enabled: next }),
-												})
-											: null,
 										h(
 											"div",
-											{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[3] } },
 											h(
 												"div",
 												{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
@@ -8179,8 +8421,10 @@ window.__ModuleLoader__.load({
 											}),
 										),
 										renderSwitch("segmentReply", "分段消息回复", "按段落将长回复拆成 1–3 条消息依次发出，便于移动端阅读（主动推送不拆段以省额度）"),
-										renderSwitch("mirrorDesktopReplies", "桌面端对话同步推微信", "关闭后，你在电脑端发的对话不再消耗微信回复额度（手机微信消息、定时晚报与主动汇报仍正常推送）"),
-										wx && wx.pendingOutboxCount > 0
+										activePlatform === "weixin"
+											? renderSwitch("mirrorDesktopReplies", "桌面端对话同步推微信", "关闭后，你在电脑端发的对话不再消耗微信回复额度（手机微信消息、定时晚报与主动汇报仍正常推送）")
+											: null,
+										activePlatform === "weixin" && wx && wx.pendingOutboxCount > 0
 											? h(
 													"div",
 													{
@@ -8355,7 +8599,7 @@ window.__ModuleLoader__.load({
 					} else if (action === "split_dedup") {
 						const s = res.summary || {};
 						const text = s.proposals_staged > 0
-							? `已生成 ${s.proposals_staged} 条拆分/去重提案（拆分 ${s.entries_split || 0} 条长记忆 · 剔除 ${s.soul_duplicates_filtered || 0} 条 SOUL 重复），请在下方「待确认」一键批准`
+							? `已生成 ${s.proposals_staged} 条拆分/去重提案（拆分 ${s.entries_split || 0} 条长记忆 · 剔除 ${s.soul_duplicates_filtered || 0} 条 SOUL 重复），请在右上角「活动中心 → 待确认」一键批准`
 							: "当前没有需要拆分或与 SOUL 重复的长记忆";
 						setFeedback(text);
 						notify.success(text);
@@ -9078,25 +9322,29 @@ window.__ModuleLoader__.load({
 			);
 			const diagnosticCount = reviewCount + writeCount + conflictCount;
 			const openDrawer = () => {
-				const next = reviewCount + writeCount > 0 ? "history" : conflictCount > 0 ? "conflicts" : "sync";
+				const next = pendingCount > 0 ? "pending" : reviewCount + writeCount > 0 ? "history" : "conflicts";
 				setDrawerSection(next);
 				setDrawerOpen(true);
 			};
 			const drawerBody =
-				drawerSection === "conflicts"
-					? conflictCount
-						? h(ConflictsSection, { items: state.conflicts })
-						: h("p", { style: drawerEmpty }, "暂无冲突。")
-					: drawerSection === "sync"
-						? h(SyncSection, { busy, onMerged: refresh })
-						: reviewCount || writeCount
-							? h(
-									"div",
-									null,
-									reviewCount ? h(ReviewsSection, { items: state.reviews }) : null,
-									writeCount ? h(WritesSection, { items: state.writes, busy, onWrite }) : null,
-								)
-							: h("p", { style: drawerEmpty }, "暂无记录。");
+				drawerSection === "pending"
+					? pendingCount
+						? h(PendingSection, { items: state.pending, busy, onDecide, error: "", notice: "" })
+						: h("p", { style: drawerEmpty }, "暂无待确认的后台改动。")
+					: drawerSection === "conflicts"
+						? conflictCount
+							? h(ConflictsSection, { items: state.conflicts })
+							: h("p", { style: drawerEmpty }, "暂无冲突。")
+						: drawerSection === "sync"
+							? h(SyncSection, { busy, onMerged: refresh })
+							: reviewCount || writeCount
+								? h(
+										"div",
+										null,
+										reviewCount ? h(ReviewsSection, { items: state.reviews }) : null,
+										writeCount ? h(WritesSection, { items: state.writes, busy, onWrite }) : null,
+									)
+								: h("p", { style: drawerEmpty }, "暂无记录。");
 
 			const navBar = {
 				display: "inline-flex",
@@ -9199,16 +9447,10 @@ window.__ModuleLoader__.load({
 											color: T.color.danger,
 											fontWeight: 600,
 										},
-										title: "点击定位到待确认改动",
+										title: "打开活动中心查看待确认改动",
 										onClick: () => {
-											try {
-												const el = typeof document !== "undefined" ? document.getElementById("dmn-pending-section") : null;
-												if (el && typeof el.scrollIntoView === "function") {
-													el.scrollIntoView({ behavior: "smooth", block: "start" });
-												}
-											} catch {
-												/* ignore */
-											}
+											setDrawerSection("pending");
+											setDrawerOpen(true);
 										},
 									}),
 									`待确认 ${pendingCount}`,
@@ -9240,12 +9482,12 @@ window.__ModuleLoader__.load({
 							"button",
 							withFocus({
 								style: ghostBtn,
-								"aria-label": "打开诊断面板",
-								title: "回顾与变更历史 · 冲突 · 同步",
+								"aria-label": "打开活动中心",
+								title: "待确认改动 · 变更历史 · 冲突检测",
 								onClick: openDrawer,
 							}),
 							h(ClockIcon, { size: 12 }),
-							"历史 / 同步",
+							"活动中心",
 							pendingCount > 0 ? h("span", { style: statBadge }, String(pendingCount)) : null,
 						),
 						h(
@@ -9339,6 +9581,7 @@ window.__ModuleLoader__.load({
 					? h(SettingsView, {
 							busy,
 							onSaved: refresh,
+							onOpenSkills: () => setMainView("skills"),
 							conflicts: state.conflicts,
 							targets: state.targets,
 							engine: state.engine,
@@ -9351,6 +9594,39 @@ window.__ModuleLoader__.load({
 					? h(
 							"div",
 							{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
+							pendingCount > 0
+								? h(
+										"div",
+										{
+											style: {
+												display: "flex",
+												alignItems: "center",
+												justifyContent: "space-between",
+												gap: T.space[3],
+												padding: `${T.space[2]} ${T.space[4]}`,
+												borderRadius: T.radius.md,
+												background: T.palette.accentSoft,
+												border: `1px solid ${T.mindmap.accentBorder}`,
+												fontSize: T.font.xs,
+												color: T.color.text,
+											},
+										},
+										h("span", null, `有 ${pendingCount} 条后台整理改动待确认`),
+										h(
+											"button",
+											withFocus({
+												type: "button",
+												className: "dmn-ghost",
+												style: { ...ghostBtn, border: "none", padding: `${T.space[1]} ${T.space[2]}`, fontSize: T.font.xs, color: T.palette.accent, fontWeight: 600 },
+												onClick: () => {
+													setDrawerSection("pending");
+													setDrawerOpen(true);
+												},
+											}),
+											"打开处理 →",
+										),
+									)
+								: null,
 							state.engine
 								? h(
 										"div",
@@ -9380,7 +9656,7 @@ window.__ModuleLoader__.load({
 												className: "dmn-ghost",
 												style: { ...ghostBtn, border: "none", padding: `${T.space[1]} ${T.space[2]}`, fontSize: T.font.xs, color: T.color.textSecondary },
 												onClick: () => {
-													setSettingsTabHint("ruminate");
+													setSettingsTabHint("autonomous");
 													setMainView("system");
 												},
 											}),
@@ -9571,13 +9847,12 @@ window.__ModuleLoader__.load({
 							),
 						)
 					: null,
-				h(PendingSection, { items: state.pending, busy, onDecide, error: "", notice: "" }),
 				h(DiagnosticsDrawer, {
 					open: drawerOpen,
 					section: drawerSection,
 					onSection: setDrawerSection,
 					onClose: () => setDrawerOpen(false),
-					counts: { history: reviewCount + writeCount, conflicts: conflictCount },
+					counts: { pending: pendingCount, history: reviewCount + writeCount, conflicts: conflictCount },
 					children: drawerBody,
 				}),
 				undoEntry || undoState === "done"
