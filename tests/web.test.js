@@ -833,6 +833,10 @@ test('DSH 0.3.0 适配：package.json 声明 engines.dsh 且 registerWebPanel �
   const denied = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
   assert.equal(denied.res.statusCode, 401);
 
+  admitDecision = Promise.resolve({ allowed: false });
+  assert.equal((await callRoute(stateRoute, rawRequest({ method: 'GET' }))).res.statusCode, 403);
+  admitDecision = { status: 200 };
+  assert.equal((await callRoute(stateRoute, rawRequest({ method: 'GET' }))).payload.ok, true);
   admitDecision = {};
   const allowed = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
   assert.equal(allowed.res.statusCode, 200);

@@ -194,3 +194,83 @@ test('skills v0.27: category frontmatter, growth ledger, and two-phase Hermes sc
 
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('skill-nudge: wrapped events, bounded sessions, disabled and disposed state', () => {
+  const nudger = createSkillNudger({ minTools: 2, cooldownTurns: 1 });
+  const emit = (type, data = {}) => nudger.onSessionEvent({ session: { sessionId: 'active' }, event: { type, data } });
+  for (let i = 0; i < 50; i++) nudger.onSessionEvent(String(i), { type: 'turn/start' });
+  assert.equal(nudger.getState().trackedSessions, 24);
+  const run = () => {
+    emit('tool/call', { toolCall: { name: 'test' } });
+    emit('tool/call', { toolCall: { name: 'test' } });
+    emit('turn/end');
+  };
+  run();
+  assert.match(nudger.renderContext('active'), /2-step/);
+  emit('turn/end');
+  assert.equal(nudger.renderContext('active'), '');
+  run();
+  nudger.updateConfig({ enabled: false });
+  nudger.updateConfig({ enabled: true });
+  assert.equal(nudger.renderContext('active'), '');
+  emit('tool/call', { call: { name: 'skill_manage', args: { action: 'create' } } });
+  run();
+  assert.equal(nudger.renderContext('active'), '');
+  nudger.dispose();
+  run();
+  assert.equal(nudger.getState().trackedSessions, 0);
+});
+
+test('skills: category changes preserve YAML, exact body and history, including disabled files', async (t) => {
+  const dir = tmpDir('muninn-meta-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const library = createSkillLibrary({ dir });
+  const api = createWebApi({ library });
+  const name = 'example';
+  const action = (action, fields) => api.skillAction({ action, name, ...fields });
+  assert.equal((await action('create', { description: 'Initial' })).ok, true);
+  const raw = '\uFEFF---\r\nname: example\r\ndescription: >-\r\n  first\r\n  second\r\nmetadata:\r\n  hermes:\r\n    category: devops\r\nplatforms: [linux]\r\n---\r\n\r\n  body\r\n---extra\r\n';
+  await action('save', { text: raw });
+  assert.equal(library.list()[0].description, 'first second');
+  const saved = await action('save', { text: raw, category: 'constructor' });
+  assert.equal(saved.text, raw.replace('---\r\n\r\n', 'category: "constructor"\r\n---\r\n\r\n'));
+  assert.equal(saved.category, 'constructor');
+  library.disable(name);
+  assert.equal((await action('create', { description: 'duplicate' })).ok, false);
+  const restored = await action('restore', { history_id: saved.history[0].id });
+  assert.equal(restored.category, '系统运维');
+  assert.equal(restored.text, raw);
+  library.enable(name);
+  library.read(name);
+  assert.equal(library.patch({ name, oldString: 'body', newString: 'new', description: 'test: $&' }).success, true);
+  assert.equal(library.list()[0].description, 'test: $&');
+  assert.throws(() => library.writeFile({ name, filePath: '../other/file', content: 'oops' }), /outside/);
+  assert.throws(() => library.writeFile({ name, filePath: 'SKILL.md', content: 'oops' }), /outside/);
+});
+
+test('Hermes import: reject ambiguous selection, nested destinations and linked paths', async (t) => {
+  const root = tmpDir('muninn-import-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'library');
+  const src = path.join(root, 'hermes');
+  const skill = path.join(src, 'example');
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: example\nplatforms: [linux]\n---\nBody');
+  const library = createSkillLibrary({ dir });
+  const api = createWebApi({ library });
+  assert.equal(library.scanHermesSkills(path.join(root, 'missing')).found, false);
+  assert.equal(library.importHermesSkills({ dir: src, names: [] }).count, 0);
+  assert.equal((await api.skillAction({ action: 'import_hermes', dir: src })).ok, false);
+  assert.equal(createSkillLibrary({ dir: path.join(skill, 'sub') }).importHermesSkills({ dir: src }).failed.length, 1);
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(skill, 'link'), 'junction');
+  assert.equal(library.importHermesSkills({ dir: src }).count, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'example', 'link')), false);
+  assert.match(library.read('example').text, /platforms: \[linux\]/);
+  fs.symlinkSync(outside, path.join(dir, 'example', 'link'), 'junction');
+  assert.throws(() => library.writeFile({ name: 'example', filePath: 'link/file', content: 'oops' }), /linked/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  fs.cpSync(skill, path.join(src, 'duplicate'), { recursive: true, filter: (file) => !file.endsWith('link') });
+  assert.equal(library.importHermesSkills({ dir: src, overwrite: true }).count, 0);
+});

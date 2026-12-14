@@ -39,10 +39,14 @@ export function createSkillNudger({
 
   // sid -> { turnsSinceNudge, toolCalls, hadError, recoveredAfterError, wroteSkill, callNames: Map<id,name>, pending }
   const sessions = new Map();
+  let disposed = false;
 
   function getOrCreate(sid) {
     let st = sessions.get(sid);
-    if (!st) {
+    if (st) {
+      sessions.delete(sid);
+      sessions.set(sid, st);
+    } else {
       if (sessions.size >= MAX_SESSIONS) {
         const oldest = sessions.keys().next().value;
         if (oldest) sessions.delete(oldest);
@@ -62,11 +66,17 @@ export function createSkillNudger({
   }
 
   function onSessionEvent(session, event) {
-    if (!cfg.enabled) return;
-    const sid = String(session?.id ?? session?.sessionId ?? '').trim();
+    if (disposed || !cfg.enabled) return;
+    if (!event && session?.event) ({ session, event } = session);
+    const sid = String(typeof session === 'string' ? session : session?.id || session?.sessionId || '').trim();
     if (!sid || isReviewSession(sid) || isSubagentSession(session)) return;
     const type = String(event?.type ?? '');
+    if (!['turn/start', 'turn/end', 'tool/call', 'tool/result'].includes(type)) return;
     const st = getOrCreate(sid);
+    const data = event.data ?? event;
+    if (type === 'turn/end' && st.ended) return;
+    if (type === 'tool/result' && st.ended) return;
+    if (type === 'turn/start' || (type === 'tool/call' && st.ended)) st.ended = false;
 
     if (type === 'turn/start') {
       st.toolCalls = 0;
@@ -78,12 +88,14 @@ export function createSkillNudger({
     }
 
     if (type === 'tool/call') {
-      const toolName = String(event?.data?.name ?? event?.data?.toolName ?? event?.data?.tool ?? '').trim();
-      const callId = String(event?.data?.callId ?? event?.data?.id ?? '');
+      const call = data.call ?? data.toolCall ?? data;
+      const toolName = String(call.name ?? call.toolName ?? call.tool ?? '').trim().slice(0, 128);
+      const callId = String(call.callId ?? call.toolCallId ?? call.id ?? data.callId ?? '').slice(0, 256);
+      if (callId && st.callNames.size >= 256) st.callNames.delete(st.callNames.keys().next().value);
       if (callId && toolName) st.callNames.set(callId, toolName);
       st.toolCalls += 1;
       if (toolName === 'skill_manage') {
-        const args = event?.data?.arguments ?? event?.data?.args ?? event?.data?.input ?? {};
+        const args = call.arguments ?? call.args ?? call.input ?? {};
         const act = typeof args === 'string' ? args : String(args?.action ?? '');
         if (SKILL_WRITE_ACTIONS.has(act) || /"action"\s*:\s*"(create|patch|write_file)"/.test(act)) {
           st.wroteSkill = true;
@@ -93,13 +105,15 @@ export function createSkillNudger({
     }
 
     if (type === 'tool/result') {
-      const msg = event?.data?.message ?? event?.data ?? {};
-      const callId = String(msg?.callId ?? event?.data?.callId ?? '');
-      const toolName = String(msg?.toolName ?? event?.data?.toolName ?? st.callNames.get(callId) ?? '').trim();
-      const isErr = Boolean(msg?.isError ?? event?.data?.isError);
+      const msg = data.message ?? data.result ?? data;
+      const callId = String(msg.callId ?? msg.toolCallId ?? data.callId ?? data.toolCallId ?? data.id ?? '').slice(0, 256);
+      const toolName = String(msg.toolName ?? msg.name ?? data.toolName ?? data.name ?? st.callNames.get(callId) ?? '').trim();
+      st.callNames.delete(callId);
+      const isErr = Boolean(msg.isError ?? data.isError ?? msg.error ?? data.error) || msg.success === false || msg.ok === false;
       if (isErr) {
         if (!BENIGN_MISS_TOOLS.has(toolName)) {
           st.hadError = true;
+          st.recoveredAfterError = false;
         }
       } else if (st.hadError) {
         st.recoveredAfterError = true;
@@ -108,18 +122,27 @@ export function createSkillNudger({
     }
 
     if (type === 'turn/end') {
-      if (st.wroteSkill) {
+      st.ended = true;
+      st.callNames.clear();
+      const { toolCalls, recoveredAfterError, wroteSkill } = st;
+      st.toolCalls = 0;
+      st.hadError = st.recoveredAfterError = st.wroteSkill = false;
+      if (data.aborted || data.cancelled || data.error) {
+        st.pending = null;
+        return;
+      }
+      if (wroteSkill) {
         st.turnsSinceNudge = 0;
         st.pending = null;
         return;
       }
       st.turnsSinceNudge += 1;
-      const hitToolThreshold = st.toolCalls >= cfg.minTools;
-      const hitRecovery = cfg.errorRecovery && st.recoveredAfterError && st.toolCalls >= 3;
+      const hitToolThreshold = toolCalls >= cfg.minTools;
+      const hitRecovery = cfg.errorRecovery && recoveredAfterError && toolCalls >= 3;
       if ((hitToolThreshold || hitRecovery) && st.turnsSinceNudge >= cfg.cooldownTurns) {
         st.pending = {
-          toolCalls: st.toolCalls,
-          recoveredAfterError: st.recoveredAfterError,
+          toolCalls,
+          recoveredAfterError: hitRecovery,
           armedAt: Date.now(),
         };
         st.turnsSinceNudge = 0;
@@ -134,7 +157,7 @@ export function createSkillNudger({
 
   function renderContext(session, { reviewDue = false } = {}) {
     if (!cfg.enabled || reviewDue) return '';
-    const sid = String(session?.id ?? session?.sessionId ?? '').trim();
+    const sid = String(typeof session === 'string' ? session : session?.id || session?.sessionId || '').trim();
     if (!sid || isReviewSession(sid) || isSubagentSession(session)) return '';
     const st = sessions.get(sid);
     if (!st || !st.pending) return '';
@@ -152,6 +175,7 @@ export function createSkillNudger({
 
   function updateConfig(patch = {}) {
     if (typeof patch.enabled === 'boolean') cfg.enabled = patch.enabled;
+    if (!cfg.enabled) sessions.clear();
     if (patch.minTools !== undefined) cfg.minTools = Math.max(2, Number(patch.minTools) || 6);
     if (patch.cooldownTurns !== undefined) cfg.cooldownTurns = Math.max(1, Number(patch.cooldownTurns) || 8);
     if (typeof patch.errorRecovery === 'boolean') cfg.errorRecovery = patch.errorRecovery;
@@ -162,6 +186,7 @@ export function createSkillNudger({
   }
 
   function dispose() {
+    disposed = true;
     try {
       disposeListener?.();
     } catch {

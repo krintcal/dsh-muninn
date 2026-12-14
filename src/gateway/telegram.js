@@ -80,11 +80,13 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
     const alive = () => !stopped && lifecycle === gen && !gen?.signal?.aborted;
     try {
       const me = await tgApi('getMe', {}, 15_000);
+      if (!alive()) return;
       botUsername = me?.username ? `@${me.username}` : '';
       status = 'connected';
       statusMessage = `Telegram 已连接${botUsername ? ` (${botUsername})` : ''}`;
       lastError = '';
     } catch (err) {
+      if (!alive()) return;
       status = 'error';
       statusMessage = 'Telegram 连接失败';
       lastError = err?.message ?? String(err);
@@ -111,6 +113,7 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
       }
       if (Array.isArray(updates)) {
         for (const u of updates) {
+          if (!alive()) return;
           if (Number(u.update_id) >= state.offset) state.offset = Number(u.update_id) + 1;
           const m = u.message;
           if (!m || !m.chat?.id) continue;
@@ -140,7 +143,12 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
 
   function configure(patch = {}) {
     if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled;
-    if (typeof patch.botToken === 'string') state.botToken = patch.botToken.trim();
+    if (typeof patch.botToken === 'string' && patch.botToken.trim() !== state.botToken) {
+      void stop();
+      state.botToken = patch.botToken.trim();
+      state.offset = 0;
+      botUsername = '';
+    }
     if (Array.isArray(patch.allowedUserIds)) {
       state.allowedUserIds = patch.allowedUserIds.map((s) => String(s).trim()).filter(Boolean);
     } else if (typeof patch.allowedUserIds === 'string') {
@@ -161,12 +169,13 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
       statusMessage = '尚未配置 Bot Token';
       return;
     }
-    if (!stopped && loopPromise) return;
+    if (!stopped && loopPromise && status !== 'error') return;
     lifecycle?.abort();
     lifecycle = new AbortController();
     stopped = false;
+    const gen = lifecycle;
     loopPromise = pollLoop().catch((err) => {
-      if (!stopped) {
+      if (!stopped && lifecycle === gen) {
         status = 'error';
         statusMessage = 'Telegram 通道异常退出';
         lastError = err?.message ?? String(err);
@@ -177,11 +186,12 @@ export function createTelegramChannel({ stateDir, onMessage, log = () => {} } = 
   async function stop() {
     stopped = true;
     lifecycle?.abort();
-    await loopPromise?.catch(() => undefined);
+    const previous = loopPromise;
     loopPromise = null;
     lifecycle = null;
     status = state.botToken ? 'disconnected' : 'unconfigured';
     statusMessage = state.botToken ? '已断开' : '尚未配置 Bot Token';
+    await previous?.catch(() => undefined);
   }
 
   async function sendText(chatId, text) {

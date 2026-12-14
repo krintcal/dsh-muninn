@@ -460,6 +460,9 @@ window.__ModuleLoader__.load({
   z-index: 1200;
   left: 50%;
   bottom: 28px;
+  max-height: calc(100vh - 72px);
+  box-sizing: border-box;
+  overflow: hidden;
   transform: translate(-50%, 6px);
   max-width: min(460px, 72vw);
   pointer-events: none;
@@ -611,7 +614,9 @@ window.__ModuleLoader__.load({
 						display: "flex",
 						flexDirection: "column",
 						gap: T.space[2],
-						maxWidth: "360px",
+						maxWidth: "min(360px, 90vw)",
+						maxHeight: `calc(100vh - 44px - ${T.space[6]})`,
+						overflowY: "auto",
 						pointerEvents: "none",
 					},
 				},
@@ -941,6 +946,7 @@ window.__ModuleLoader__.load({
 					bottom: T.space[4],
 					zIndex: 8,
 					display: "flex",
+					flexWrap: "wrap",
 					alignItems: "center",
 					justifyContent: "space-between",
 					gap: T.space[4],
@@ -1135,10 +1141,13 @@ window.__ModuleLoader__.load({
 			};
 		};
 		const budgetRingHole = { width: T.space[6], height: T.space[6], borderRadius: T.radius.pill, background: T.color.bgBase };
-		const drawerMask = { position: "fixed", inset: 0, background: T.color.mask, zIndex: 39 };
+		const drawerMask = { position: "fixed", top: "44px", right: 0, bottom: 0, left: 0, background: T.color.mask, zIndex: 39 };
 		const drawerPanel = {
 			position: "fixed",
-			top: 0,
+			top: "44px",
+			borderTop: `1px solid ${T.border.subtle}`,
+			borderTopLeftRadius: T.radius.lg,
+			WebkitAppRegion: "no-drag",
 			right: 0,
 			bottom: 0,
 			width: "min(420px, 92vw)",
@@ -1151,7 +1160,7 @@ window.__ModuleLoader__.load({
 			zIndex: 40,
 		};
 		const drawerHeader = { ...row, justifyContent: "space-between", marginBottom: T.space[7] };
-		const drawerNav = { ...tabBar, marginBottom: T.space[7] };
+		const drawerNav = { ...tabBar, flexWrap: "wrap", marginBottom: T.space[7] };
 		const drawerEmpty = { ...muted, marginTop: T.space[5] };
 
 		const TRACK_META = [
@@ -1196,7 +1205,7 @@ window.__ModuleLoader__.load({
 			padding: `${T.space[2]} ${T.space[4]}`,
 			marginTop: T.space[2],
 			borderRadius: T.radius.sm,
-			background: T.color.bgBase,
+			background: `color-mix(in srgb, ${kind === "remove" ? T.color.danger : T.color.success} 8%, ${T.color.bgBase})`,
 			border: `1px solid ${T.border.subtle}`,
 			borderLeft: `3px solid ${kind === "remove" ? T.color.danger : T.color.success}`,
 			color: T.color.text,
@@ -1233,6 +1242,10 @@ window.__ModuleLoader__.load({
 			position: "fixed",
 			left: "50%",
 			bottom: "24px",
+			maxHeight: "calc(100vh - 68px)",
+			maxWidth: "92vw",
+			boxSizing: "border-box",
+			overflowY: "auto",
 			transform: "translateX(-50%)",
 			display: "flex",
 			alignItems: "center",
@@ -2155,7 +2168,8 @@ window.__ModuleLoader__.load({
 			const validItems = items.filter((it) => it && !it.stale);
 			const runBatch = async (list, decision, okLabel) => {
 				for (const it of list) {
-					await onDecide({ id: it.id, decision });
+					const result = await onDecide({ id: it.id, decision });
+					if (!result?.ok) return notify.error(result?.error || "批量操作中断");
 				}
 				notify.success(okLabel);
 			};
@@ -2306,7 +2320,8 @@ window.__ModuleLoader__.load({
 			if (!Array.isArray(items) || items.length === 0) return null;
 			const runBatch = async (decision, okLabel) => {
 				for (const it of items) {
-					await onDecide({ id: it.id, decision });
+					const result = await onDecide({ id: it.id, decision });
+					if (!result?.ok) return notify.error(result?.error || "批量操作中断");
 				}
 				notify.success(okLabel);
 			};
@@ -2658,9 +2673,10 @@ window.__ModuleLoader__.load({
 
 			react.useEffect(() => {
 				if (!open) return undefined;
+				const previous = typeof document !== "undefined" ? document.activeElement : null;
 				const node = closeRef.current;
 				if (node && typeof node.focus === "function") node.focus();
-				return undefined;
+				return () => previous?.focus?.();
 			}, [open]);
 
 			react.useEffect(() => {
@@ -2727,6 +2743,15 @@ window.__ModuleLoader__.load({
 									type: "button",
 									role: "tab",
 									"aria-selected": section === tab.key,
+									tabIndex: section === tab.key ? 0 : -1,
+									onKeyDown: (event) => {
+										const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+										if (!step) return;
+										event.preventDefault();
+										const next = (tabs.indexOf(tab) + step + tabs.length) % tabs.length;
+										event.currentTarget.parentElement.children[next].focus();
+										onSection(tabs[next].key);
+									},
 									style: section === tab.key ? tabActive : tabBase,
 									onClick: () => onSection(tab.key),
 								}),
@@ -4607,38 +4632,43 @@ window.__ModuleLoader__.load({
 			const [hermesScan, setHermesScan] = react.useState(null);
 			const [hermesSelected, setHermesSelected] = react.useState({});
 			const [hermesEnable, setHermesEnable] = react.useState(true);
-			const [hermesBusy, setHermesBusy] = react.useState(false);
+			const [hermesBusy, setHermesBusy] = react.useState("");
 			// Curator 巡检设置面板
 			const [curatorOpen, setCuratorOpen] = react.useState(false);
 			const [curatorForm, setCuratorForm] = react.useState(null);
 			const [curatorSaving, setCuratorSaving] = react.useState(false);
 
-			const loadSkills = react.useCallback(async () => {
+			const listSeq = react.useRef(0);
+			const detailSeq = react.useRef(0);
+			const savedCurator = react.useRef(null);
+			const loadSkills = react.useCallback(async (preferred = "") => {
+				const seq = ++listSeq.current;
 				setLoading(true);
 				setError("");
 				try {
 					const res = await fetchJson(API.skills);
+					if (seq !== listSeq.current) return;
 					if (!res || res.ok === false) {
 						setError((res && res.error) || "加载技能列表失败");
 					} else {
 						setData(res);
-						if (Array.isArray(res.skills) && res.skills.length > 0) {
-							setSelectedName((prev) => (prev && res.skills.some((s) => s.name === prev) ? prev : res.skills[0].name));
-						}
+						const list = Array.isArray(res.skills) ? res.skills : [];
+						setSelectedName((prev) => list.find((s) => s.name === (preferred || prev))?.name || list[0]?.name || "");
 					}
 				} catch (err) {
 					setError((err && err.message) || String(err));
 				} finally {
-					setLoading(false);
+					if (seq === listSeq.current) setLoading(false);
 				}
 			}, []);
 
-			const loadSkillDetail = react.useCallback(async (name, force = false) => {
+			const loadSkillDetail = react.useCallback(async (name) => {
 				if (!name) return;
-				if (!force && contents[name] && contents[name].text !== undefined) return;
+				const seq = ++detailSeq.current;
 				setReadingName(name);
 				try {
 					const res = await fetchJson(API.skills, { action: "read", name });
+					if (seq !== detailSeq.current) return;
 					if (!res || res.ok === false) {
 						setContents((prev) => ({ ...prev, [name]: { error: (res && res.error) || "读取失败" } }));
 					} else {
@@ -4656,46 +4686,65 @@ window.__ModuleLoader__.load({
 						}));
 					}
 				} catch (err) {
+					if (seq !== detailSeq.current) return;
 					setContents((prev) => ({ ...prev, [name]: { error: (err && err.message) || String(err) } }));
 				} finally {
-					setReadingName("");
+					if (seq === detailSeq.current) setReadingName("");
 				}
-			}, [contents]);
+			}, []);
 
 			react.useEffect(() => {
 				if (!initialData) void loadSkills();
 			}, [initialData, loadSkills]);
 
 			react.useEffect(() => {
-				if (selectedName && !initialData) void loadSkillDetail(selectedName);
-			}, [selectedName, initialData, loadSkillDetail]);
+				if (selectedName) void loadSkillDetail(selectedName);
+				else setReadingName("");
+				return () => { ++detailSeq.current; };
+			}, [selectedName, data, loadSkillDetail]);
 
 			const openCuratorPanel = async () => {
 				const next = !curatorOpen;
 				setCuratorOpen(next);
-				if (next && !curatorForm) {
+				if (next) {
+					setCuratorForm(null);
+					setError("");
+					setCuratorSaving(true);
 					try {
 						const res = await fetchJson(API.settings);
-						if (res && res.ok !== false && res.settings) setCuratorForm(res.settings);
-					} catch {
-						/* ignore */
+						if (!res?.settings || res.ok === false) throw new Error(res?.error || "读取设置失败");
+						savedCurator.current = res.settings;
+						setCuratorForm(res.settings);
+					} catch (err) {
+						setError(err.message);
+						setCuratorOpen(false);
+					} finally {
+						setCuratorSaving(false);
 					}
 				}
 			};
 
 			const saveCuratorPatch = async (patch) => {
+				if (curatorSaving || Object.entries(patch).every(([key, value]) => savedCurator.current?.[key] === value)) {
+					setCuratorForm(savedCurator.current);
+					return;
+				}
+				setError("");
 				setCuratorSaving(true);
 				try {
 					const next = { ...(curatorForm || {}), ...patch };
 					setCuratorForm(next);
 					const res = await fetchJson(API.settings, { settings: patch });
 					if (res && res.ok !== false && res.settings) {
+						savedCurator.current = res.settings;
 						setCuratorForm(res.settings);
 						setNotice("技能自动巡检设置已保存并热生效");
 					} else {
+						setCuratorForm(savedCurator.current);
 						setError((res && res.error) || "保存巡检设置失败");
 					}
 				} catch (err) {
+					setCuratorForm(savedCurator.current);
 					setError((err && err.message) || String(err));
 				} finally {
 					setCuratorSaving(false);
@@ -4703,7 +4752,9 @@ window.__ModuleLoader__.load({
 			};
 
 			const runHermesScan = async (customDir = hermesDir) => {
-				setHermesBusy(true);
+				setHermesScan(null);
+				setHermesSelected({});
+				setHermesBusy("scan");
 				setError("");
 				try {
 					const res = await fetchJson(API.skills, { action: "scan_hermes", ...(customDir.trim() ? { dir: customDir.trim() } : {}) });
@@ -4711,11 +4762,11 @@ window.__ModuleLoader__.load({
 						setError((res && res.error) || "扫描 Hermes 目录失败");
 					} else {
 						setHermesScan(res);
-						if (res.dir && !customDir.trim()) setHermesDir(res.dir);
+						if (res.dir) setHermesDir(res.dir);
 						const initSel = {};
 						for (const cat of Array.isArray(res.categories) ? res.categories : []) {
 							for (const sk of Array.isArray(cat.skills) ? cat.skills : []) {
-								if (!sk.exists) initSel[sk.name] = true;
+								if (!sk.exists && sk.valid !== false) initSel[sk.name] = true;
 							}
 						}
 						setHermesSelected(initSel);
@@ -4723,22 +4774,23 @@ window.__ModuleLoader__.load({
 				} catch (err) {
 					setError((err && err.message) || String(err));
 				} finally {
-					setHermesBusy(false);
+					setHermesBusy("");
 				}
 			};
 
 			const runHermesImport = async () => {
-				const names = Object.keys(hermesSelected).filter((k) => hermesSelected[k]);
+				if (hermesBusy || !hermesScan?.found) return;
+				const names = hermesSelectedList.map((s) => s.name);
 				if (names.length === 0) {
 					setError("请至少勾选一个技能再导入");
 					return;
 				}
-				setHermesBusy(true);
+				setHermesBusy("import");
 				setError("");
 				try {
 					const res = await fetchJson(API.skills, {
 						action: "import_hermes",
-						dir: hermesDir.trim() || undefined,
+						dir: hermesScan.dir,
 						names,
 						enable: hermesEnable,
 					});
@@ -4749,12 +4801,15 @@ window.__ModuleLoader__.load({
 						const skipCount = Array.isArray(res.skipped) ? res.skipped.length : 0;
 						setNotice(`已从 Hermes 导入 ${impCount} 个技能${skipCount ? `（跳过 ${skipCount} 个同名）` : ""}`);
 						setHermesOpen(false);
+						setHermesScan(null);
+						setHermesSelected({});
 						await loadSkills();
+						if (res.failed?.length) setError(`成功 ${impCount} 个，失败 ${res.failed.length} 个：${res.failed[0].name} · ${res.failed[0].error}`);
 					}
 				} catch (err) {
 					setError((err && err.message) || String(err));
 				} finally {
-					setHermesBusy(false);
+					setHermesBusy("");
 				}
 			};
 
@@ -4781,9 +4836,13 @@ window.__ModuleLoader__.load({
 						setNotice(`已新建技能「${res.name}」`);
 						setCreateOpen(false);
 						setNewSkill({ name: "", category: "开发调试", description: "", body: "## 适用场景\n\n## 执行步骤\n1. " });
-						await loadSkills();
-						setSelectedName(res.name);
-						await loadSkillDetail(res.name, true);
+						setFilter("");
+						setStatusFilter("all");
+						setCollapsedCats({});
+						setDeletingName("");
+						setAbsorbedInto("");
+						setExtraTab("");
+						await loadSkills(res.name);
 					}
 				} catch (err) {
 					setError((err && err.message) || String(err));
@@ -4828,7 +4887,8 @@ window.__ModuleLoader__.load({
 						[name]: { ...(prev[name] || {}), text: String(res.text ?? text), category: res.category || category || "未分类", history: Array.isArray(res.history) ? res.history : [] },
 					}));
 					setEditingName("");
-					setNotice(`已保存「${name}」并归档快照`);
+					setCollapsedCats((prev) => ({ ...prev, [res.category]: false }));
+					setNotice(`已保存「${name}」`);
 					await loadSkills();
 				} catch (err) {
 					setError((err && err.message) || String(err));
@@ -4840,9 +4900,10 @@ window.__ModuleLoader__.load({
 			const runRestoreSkill = async (name, historyId) => {
 				const res = await runActionAndReload({ name }, "restore", { history_id: historyId }, `已将「${name}」回滚至快照 ${historyId}`);
 				if (res) {
+					setCollapsedCats((prev) => ({ ...prev, [res.category]: false }));
 					setContents((prev) => ({
 						...prev,
-						[name]: { ...(prev[name] || {}), text: String(res.text ?? ""), history: Array.isArray(res.history) ? res.history : [] },
+						[name]: { ...(prev[name] || {}), text: String(res.text ?? ""), category: res.category, history: Array.isArray(res.history) ? res.history : [] },
 					}));
 					setEditingName("");
 				}
@@ -4858,7 +4919,12 @@ window.__ModuleLoader__.load({
 				if (res) {
 					setDeletingName("");
 					setAbsorbedInto("");
-					if (selectedName === name) setSelectedName("");
+					setContents((prev) => {
+						const next = { ...prev };
+						delete next[name];
+						return next;
+					});
+					setExtraTab("");
 				}
 			};
 
@@ -4872,7 +4938,12 @@ window.__ModuleLoader__.load({
 						return;
 					}
 					setContents((prev) => ({ ...prev, [name]: { ...(prev[name] || {}), cases: Array.isArray(res.cases) ? res.cases : [] } }));
+					if (body.action === "case_add") {
+						setCasePrompt("");
+						setCaseExpect("");
+					}
 					setNotice(okText);
+					await loadSkillDetail(name);
 				} catch (err) {
 					setError((err && err.message) || String(err));
 				} finally {
@@ -4888,7 +4959,7 @@ window.__ModuleLoader__.load({
 			const q = filter.trim().toLowerCase();
 
 			const visibleSkills = skills.filter((s) => {
-				if (statusFilter === "active" && (s.disabled || s.state === "disabled")) return false;
+				if (statusFilter === "active" && (s.disabled || s.state === "archived" || s.state === "disabled")) return false;
 				if (statusFilter === "disabled" && !(s.disabled || s.state === "disabled")) return false;
 				if (statusFilter === "risky" && !((s.audit && s.audit.level && s.audit.level !== "clean") || (Array.isArray(s.shadows) && s.shadows.length > 0))) return false;
 				if (!q) return true;
@@ -4907,11 +4978,21 @@ window.__ModuleLoader__.load({
 			}
 			const groupedCategories = [...groupedMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
-			const activeSkill = skills.find((s) => s.name === selectedName) || null;
+			const activeSkill = visibleSkills.find((s) => s.name === selectedName) || visibleSkills[0] || null;
+			react.useEffect(() => {
+				if (activeSkill && activeSkill.name !== selectedName) {
+					setSelectedName(activeSkill.name);
+					setDeletingName("");
+					setAbsorbedInto("");
+					setCasePrompt("");
+					setCaseExpect("");
+					setExtraTab("");
+				}
+			}, [activeSkill?.name, selectedName]);
 			const contentEntry = activeSkill ? contents[activeSkill.name] : null;
 
 			const hermesAllScanned = (hermesScan && Array.isArray(hermesScan.categories) ? hermesScan.categories : []).flatMap((c) => c.skills || []);
-			const hermesSelectedList = hermesAllScanned.filter((s) => hermesSelected[s.name]);
+			const hermesSelectedList = hermesAllScanned.filter((s) => !s.exists && s.valid !== false && hermesSelected[s.name] === true);
 			const hermesDeltaChars = hermesEnable ? hermesSelectedList.reduce((sum, s) => sum + (Number(s.meta_chars) || 0), 0) : 0;
 
 			const cardBox = {
@@ -4926,7 +5007,7 @@ window.__ModuleLoader__.load({
 			const fieldInput = {
 				font: "inherit",
 				fontSize: T.font.sm,
-				padding: `${T.space[2]} ${T.space[3]}`,
+				minWidth: 0, padding: `${T.space[2]} ${T.space[3]}`,
 				borderRadius: T.radius.md,
 				border: `1px solid ${T.border.base}`,
 				background: T.color.bgBase,
@@ -4941,7 +5022,7 @@ window.__ModuleLoader__.load({
 				{
 					className: "dmn-fade",
 					"data-dsh-skills-view": "",
-					style: { maxWidth: "1040px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] },
+					style: { overflowWrap: "anywhere", minWidth: 0, maxWidth: "1040px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] },
 				},
 				// 顶部操作栏
 				h(
@@ -4966,6 +5047,7 @@ window.__ModuleLoader__.load({
 							withFocus({
 								type: "button",
 								style: primaryBtn,
+								disabled: Boolean(editingName || busyName || hermesBusy),
 								onClick: () => {
 									setCreateOpen((v) => !v);
 									setHermesOpen(false);
@@ -4984,7 +5066,7 @@ window.__ModuleLoader__.load({
 									setHermesOpen(next);
 									setCreateOpen(false);
 									setCuratorOpen(false);
-									if (next && !hermesScan) void runHermesScan("");
+									if (next && !hermesBusy) void runHermesScan();
 								},
 							}),
 							"从 Hermes 导入",
@@ -4997,7 +5079,7 @@ window.__ModuleLoader__.load({
 								onClick: () => {
 									setCreateOpen(false);
 									setHermesOpen(false);
-									void openCuratorPanel();
+									if (!curatorSaving) void openCuratorPanel();
 								},
 							}),
 							"自动巡检设置",
@@ -5007,7 +5089,7 @@ window.__ModuleLoader__.load({
 							withFocus({
 								type: "button",
 								style: ghostBtn,
-								disabled: loading,
+								disabled: Boolean(loading || busyName || editingName),
 								onClick: () => void loadSkills(),
 							}),
 							h(RefreshIcon, { size: 12 }),
@@ -5053,7 +5135,7 @@ window.__ModuleLoader__.load({
 													}),
 													h(
 														"div",
-														{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: T.space[3] } },
+														{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: T.space[3] } },
 														h(
 															"label",
 															{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
@@ -5062,6 +5144,7 @@ window.__ModuleLoader__.load({
 																type: "number",
 																min: 1,
 																max: 720,
+																disabled: curatorSaving,
 																value: curatorForm.curatorIntervalHours ?? 168,
 																style: fieldInput,
 																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorIntervalHours: Number(e.target.value) })),
@@ -5076,6 +5159,7 @@ window.__ModuleLoader__.load({
 																type: "number",
 																min: 1,
 																max: 365,
+																disabled: curatorSaving,
 																value: curatorForm.curatorStaleAfterDays ?? 14,
 																style: fieldInput,
 																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorStaleAfterDays: Number(e.target.value) })),
@@ -5090,6 +5174,7 @@ window.__ModuleLoader__.load({
 																type: "number",
 																min: 1,
 																max: 730,
+																disabled: curatorSaving,
 																value: curatorForm.curatorArchiveAfterDays ?? 30,
 																style: fieldInput,
 																onChange: (e) => setCuratorForm((f) => ({ ...f, curatorArchiveAfterDays: Number(e.target.value) })),
@@ -5117,7 +5202,7 @@ window.__ModuleLoader__.load({
 							),
 							h(
 								"div",
-								{ style: { display: "grid", gridTemplateColumns: "1fr 160px", gap: T.space[3] } },
+								{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: T.space[3] } },
 								h("input", {
 									type: "text",
 									placeholder: "技能名（小写字母与连字符，如 git-release-flow）",
@@ -5151,7 +5236,7 @@ window.__ModuleLoader__.load({
 							h(
 								"div",
 								{ style: { ...row, justifyContent: "flex-end", gap: T.space[2] } },
-								h("button", withFocus({ type: "button", style: primaryBtn, disabled: busyName === "__create__", onClick: () => void runCreateSkill() }), busyName === "__create__" ? "创建中…" : "创建技能"),
+								h("button", withFocus({ type: "button", style: primaryBtn, disabled: Boolean(busyName || editingName), onClick: () => void runCreateSkill() }), busyName === "__create__" ? "创建中…" : "创建技能"),
 							),
 						)
 					: null,
@@ -5175,9 +5260,14 @@ window.__ModuleLoader__.load({
 									placeholder: "留空自动探测本机 Hermes 目录（如 E:\\Hermes\\core\\skills）",
 									value: hermesDir,
 									style: { ...fieldInput, flex: 1 },
-									onChange: (e) => setHermesDir(e.target.value),
+									disabled: Boolean(hermesBusy),
+									onChange: (e) => {
+										setHermesDir(e.target.value);
+										setHermesScan(null);
+										setHermesSelected({});
+									},
 								}),
-								h("button", withFocus({ type: "button", style: smallBtn, disabled: hermesBusy, onClick: () => void runHermesScan(hermesDir) }), hermesBusy ? "扫描中…" : "扫描目录"),
+								h("button", withFocus({ type: "button", style: smallBtn, disabled: Boolean(hermesBusy), onClick: () => void runHermesScan(hermesDir) }), hermesBusy === "scan" ? "扫描中…" : "扫描目录"),
 							),
 							hermesScan
 								? !hermesScan.found
@@ -5212,8 +5302,8 @@ window.__ModuleLoader__.load({
 																},
 																h("input", {
 																	type: "checkbox",
-																	disabled: sk.exists,
-																	checked: Boolean(hermesSelected[sk.name]),
+																	disabled: hermesBusy || sk.exists || sk.valid === false,
+																	checked: hermesSelected[sk.name] === true,
 																	onChange: (e) => setHermesSelected((prev) => ({ ...prev, [sk.name]: e.target.checked })),
 																}),
 																h(
@@ -5223,7 +5313,7 @@ window.__ModuleLoader__.load({
 																		"div",
 																		{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
 																		h("strong", { style: { color: T.color.text } }, sk.name),
-																		sk.exists ? h("span", { style: { ...pillChip, fontSize: T.font.xs } }, "已存在") : null,
+																		sk.valid === false ? h("span", { style: muted }, "名称重复或描述无效") : sk.exists ? h("span", { style: { ...pillChip, fontSize: T.font.xs } }, "已存在") : null,
 																		sk.files_count > 1 ? h("span", { style: muted }, `含 ${sk.files_count} 个文件`) : null,
 																		Array.isArray(sk.platforms) && sk.platforms.length > 0 ? h("span", { style: muted }, sk.platforms.join("/")) : null,
 																		h("span", { style: muted }, `+${sk.meta_chars} 字`),
@@ -5241,7 +5331,7 @@ window.__ModuleLoader__.load({
 												h(
 													"label",
 													{ style: { ...row, gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary, cursor: "pointer" } },
-													h("input", { type: "checkbox", checked: hermesEnable, onChange: (e) => setHermesEnable(e.target.checked) }),
+													h("input", { type: "checkbox", disabled: Boolean(hermesBusy), checked: hermesEnable, onChange: (e) => setHermesEnable(e.target.checked) }),
 													"导入后立即启用（取消勾选将先导入到禁用区，不占元数据预算）",
 												),
 												h(
@@ -5252,7 +5342,7 @@ window.__ModuleLoader__.load({
 														disabled: hermesBusy || hermesSelectedList.length === 0,
 														onClick: () => void runHermesImport(),
 													}),
-													hermesBusy ? "导入中…" : `确认导入 (${hermesSelectedList.length})`,
+													hermesBusy === "import" ? "导入中…" : `确认导入 (${hermesSelectedList.length})`,
 												),
 											),
 										)
@@ -5265,13 +5355,13 @@ window.__ModuleLoader__.load({
 					? h(UiSkeleton, { lines: 5 })
 					: h(
 							"div",
-							{ style: { display: "grid", gridTemplateColumns: "240px minmax(0, 1fr)", gap: T.space[5], alignItems: "start" } },
+							{ style: { display: "flex", flexWrap: "wrap", minWidth: 0, gap: T.space[5], alignItems: "start" } },
 							// 左栏：分类目录树
 							h(
 								"aside",
 								{
 									style: {
-										display: "flex",
+										display: "flex", flex: "1 1 240px", minWidth: 0, boxSizing: "border-box", maxWidth: "100%",
 										flexDirection: "column",
 										gap: T.space[3],
 										padding: T.space[4],
@@ -5285,6 +5375,7 @@ window.__ModuleLoader__.load({
 									placeholder: "搜索技能名或分类…",
 									value: filter,
 									style: { ...fieldInput, fontSize: T.font.xs },
+									disabled: Boolean(busyName || editingName),
 									onChange: (e) => setFilter(e.target.value),
 								}),
 								h(
@@ -5312,6 +5403,7 @@ window.__ModuleLoader__.load({
 													color: statusFilter === k ? T.palette.accent : T.color.textTertiary,
 													fontWeight: statusFilter === k ? 600 : 400,
 												},
+												disabled: Boolean(busyName || editingName),
 												onClick: () => setStatusFilter(k),
 											}),
 											lbl,
@@ -5321,7 +5413,7 @@ window.__ModuleLoader__.load({
 								groupedCategories.length === 0
 									? h("div", { style: { fontSize: T.font.xs, color: T.color.textTertiary, padding: T.space[3] } }, "没有匹配的技能")
 									: groupedCategories.map(([cat, list]) => {
-											const isCollapsed = Boolean(collapsedCats[cat]);
+											const isCollapsed = collapsedCats[cat] === true;
 											return h(
 												"div",
 												{ key: cat, style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
@@ -5342,7 +5434,7 @@ window.__ModuleLoader__.load({
 															color: T.color.textSecondary,
 															cursor: "pointer",
 														},
-														onClick: () => setCollapsedCats((prev) => ({ ...prev, [cat]: !prev[cat] })),
+														onClick: () => setCollapsedCats((prev) => ({ ...prev, [cat]: !isCollapsed })),
 													}),
 													h("span", null, `${isCollapsed ? "▸" : "▾"} ${cat}`),
 													h("span", { style: muted }, String(list.length)),
@@ -5374,11 +5466,16 @@ window.__ModuleLoader__.load({
 																		fontWeight: active ? 600 : 400,
 																		cursor: "pointer",
 																	},
+																	disabled: Boolean(busyName || editingName),
 																	onClick: () => {
 																		setSelectedName(sk.name);
+																		setExtraTab("");
+																		setCasePrompt("");
+																		setCaseExpect("");
+																		setAbsorbedInto("");
 																		setEditingName("");
 																		setDeletingName("");
-																		void loadSkillDetail(sk.name);
+																		if (sk.name === selectedName && contentEntry?.error) void loadSkillDetail(sk.name);
 																	},
 																}),
 																h(
@@ -5398,13 +5495,13 @@ window.__ModuleLoader__.load({
 							// 右栏：技能详情工作区
 							h(
 								"section",
-								{ style: { ...cardBox, minHeight: "380px" } },
+								{ style: { ...cardBox, flex: "999 1 360px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box", minHeight: "380px" } },
 								!activeSkill
 									? h(
 											"div",
 											{ style: { display: "flex", flexDirection: "column", gap: T.space[5] } },
 											h(UiEmptyState, {
-												message: skills.length === 0 ? "技能库为空：完成复杂任务时 Agent 会自动提示沉淀，也可点击上方「+ 新建技能」或「从 Hermes 导入」。" : "在左侧选择一个技能查看或编辑",
+												message: skills.length === 0 ? "技能库为空：完成复杂任务时 Agent 会自动提示沉淀，也可点击上方「+ 新建技能」或「从 Hermes 导入」。" : "没有匹配的技能，请调整筛选条件。",
 											}),
 											globalLedger.length > 0
 												? h(
@@ -5441,7 +5538,7 @@ window.__ModuleLoader__.load({
 															{
 																"aria-label": "技能分类",
 																value: activeSkill.category || "未分类",
-																disabled: busyName === activeSkill.name,
+																disabled: Boolean(busyName || editingName || readingName || !contentEntry?.text),
 																style: { ...fieldInput, width: "auto", fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` },
 																onChange: (e) => {
 																	const text = (contentEntry && contentEntry.text) || "";
@@ -5470,7 +5567,7 @@ window.__ModuleLoader__.load({
 														? h(
 																react.Fragment,
 																null,
-																h("button", withFocus({ type: "button", style: primaryBtn, disabled: busyName === activeSkill.name, onClick: () => void runSaveSkill(activeSkill.name, editDraft, activeSkill.category) }), "保存"),
+																h("button", withFocus({ type: "button", style: primaryBtn, disabled: busyName === activeSkill.name, onClick: () => void runSaveSkill(activeSkill.name, editDraft) }), "保存"),
 																h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditingName("") }), "取消"),
 															)
 														: h(
@@ -5478,9 +5575,10 @@ window.__ModuleLoader__.load({
 																withFocus({
 																	type: "button",
 																	style: smallBtn,
-																	disabled: readingName === activeSkill.name,
+																	disabled: Boolean(busyName || readingName || !contentEntry?.text),
 																	onClick: () => {
 																		setEditDraft((contentEntry && contentEntry.text) || "");
+																		setDeletingName("");
 																		setEditingName(activeSkill.name);
 																	},
 																}),
@@ -5491,7 +5589,7 @@ window.__ModuleLoader__.load({
 														withFocus({
 															type: "button",
 															style: ghostBtn,
-															disabled: busyName === activeSkill.name,
+															disabled: Boolean(busyName || editingName || activeSkill.disabled),
 															onClick: () =>
 																void runActionAndReload(
 																	activeSkill,
@@ -5507,7 +5605,7 @@ window.__ModuleLoader__.load({
 														withFocus({
 															type: "button",
 															style: ghostBtn,
-															disabled: busyName === activeSkill.name,
+															disabled: Boolean(busyName || editingName),
 															onClick: () =>
 																void runActionAndReload(
 																	activeSkill,
@@ -5523,6 +5621,7 @@ window.__ModuleLoader__.load({
 														withFocus({
 															type: "button",
 															style: { ...ghostBtn, color: T.color.danger },
+															disabled: Boolean(busyName || editingName || activeSkill.disabled || readingName || !contentEntry?.text),
 															onClick: () => setDeletingName(deletingName === activeSkill.name ? "" : activeSkill.name),
 														}),
 														"删除",
@@ -5560,7 +5659,7 @@ window.__ModuleLoader__.load({
 													: editingName === activeSkill.name
 														? h("textarea", {
 																rows: 14,
-																value: editDraft,
+																value: editDraft, disabled: Boolean(busyName),
 																style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", lineHeight: T.line.base },
 																onChange: (e) => setEditDraft(e.target.value),
 															})
@@ -5624,7 +5723,7 @@ window.__ModuleLoader__.load({
 																			"div",
 																			{ key: snap.id, style: { ...row, justifyContent: "space-between", fontSize: T.font.xs } },
 																			h("span", { style: { color: T.color.textSecondary } }, `${snap.id} · ${formatRelativeTime(snap.saved_at)} · ${snap.chars} 字`),
-																			h("button", withFocus({ type: "button", style: smallBtn, onClick: () => void runRestoreSkill(activeSkill.name, snap.id) }), "回滚到此版"),
+																			h("button", withFocus({ type: "button", style: smallBtn, disabled: Boolean(busyName || editingName), onClick: () => void runRestoreSkill(activeSkill.name, snap.id) }), "回滚到此版"),
 																		),
 																	)
 																: h("div", { style: muted }, "暂无历史快照（每次编辑保存会自动留快照）"),
@@ -5640,7 +5739,7 @@ window.__ModuleLoader__.load({
 																	"div",
 																	{ key: c.id, style: { ...row, justifyContent: "space-between", gap: T.space[2], fontSize: T.font.xs } },
 																	h("span", { style: { color: T.color.textSecondary } }, `${c.prompt}${c.expect ? ` → ${c.expect}` : ""}`),
-																	h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => void runSkillCase(activeSkill.name, { action: "case_remove", id: c.id }, "已删除用例") }), "删"),
+																	h("button", withFocus({ type: "button", style: ghostBtn, disabled: Boolean(busyName || activeSkill.disabled), onClick: () => void runSkillCase(activeSkill.name, { action: "case_remove", id: c.id }, "已删除用例") }), "删"),
 																),
 															),
 															h(
@@ -5653,11 +5752,9 @@ window.__ModuleLoader__.load({
 																	withFocus({
 																		type: "button",
 																		style: smallBtn,
-																		disabled: !casePrompt.trim(),
+																		disabled: Boolean(busyName || activeSkill.disabled || !casePrompt.trim()),
 																		onClick: () => {
 																			void runSkillCase(activeSkill.name, { action: "case_add", case: { prompt: casePrompt.trim(), expect: caseExpect.trim() } }, "已新增回归用例");
-																			setCasePrompt("");
-																			setCaseExpect("");
 																		},
 																	}),
 																	"添加用例",
@@ -6100,7 +6197,7 @@ window.__ModuleLoader__.load({
 		/* -------------------- Settings View (即时自动保存 · 4-Tab 分段 · 联动互斥) -------------------- */
 
 		function SettingsView({ busy, onSaved, onOpenSkills, conflicts = [], targets = null, engine = null, lastRecall = null, initialSettings = null, initialTab = "memory" } = {}) {
-			const normalizeTab = (t) => (t === "ruminate" ? "autonomous" : t === "persona" || t === "sync" ? "advanced" : t || "memory");
+			const normalizeTab = (t) => (t === "ruminate" ? "autonomous" : t === "persona" || t === "sync" ? "advanced" : ["memory", "autonomous", "advanced"].includes(t) ? t : "memory");
 			const [form, setForm] = react.useState(initialSettings);
 			const [defaults, setDefaults] = react.useState(null);
 			const [loading, setLoading] = react.useState(!initialSettings);
@@ -6108,6 +6205,10 @@ window.__ModuleLoader__.load({
 			const [undoSnap, setUndoSnap] = react.useState(null);
 			const [activeTab, setActiveTab] = react.useState(normalizeTab(initialTab));
 			const [query, setQuery] = react.useState("");
+			react.useEffect(() => {
+				setActiveTab(normalizeTab(initialTab));
+				setQuery("");
+			}, [initialTab]);
 			const [advRecallOpen, setAdvRecallOpen] = react.useState(false);
 
 			const formRef = react.useRef(form);
@@ -6115,6 +6216,12 @@ window.__ModuleLoader__.load({
 			const debounceRef = react.useRef(null);
 			const savedBadgeRef = react.useRef(null);
 			const saveSeqRef = react.useRef(0);
+			const saveQueue = react.useRef(Promise.resolve());
+			const queueSave = (body) => {
+				const request = saveQueue.current.then(() => fetchJson(API.settings, body));
+				saveQueue.current = request.catch(() => {});
+				return request;
+			};
 
 			const loadSettings = react.useCallback(async () => {
 				setLoading(true);
@@ -6136,7 +6243,10 @@ window.__ModuleLoader__.load({
 			react.useEffect(() => {
 				void loadSettings();
 				return () => {
-					if (debounceRef.current) clearTimeout(debounceRef.current);
+					if (debounceRef.current) {
+						clearTimeout(debounceRef.current);
+						void queueSave({ settings: formRef.current }).catch((err) => notify.error(err.message));
+					}
 					if (savedBadgeRef.current) clearTimeout(savedBadgeRef.current);
 				};
 			}, [loadSettings]);
@@ -6147,7 +6257,7 @@ window.__ModuleLoader__.load({
 					const seq = ++saveSeqRef.current;
 					setSaveState("saving");
 					try {
-						const data = await fetchJson(API.settings, { settings: nextForm });
+						const data = await queueSave({ settings: nextForm });
 						if (seq !== saveSeqRef.current) return;
 						if (!data || data.ok === false) {
 							setSaveState("error");
@@ -6177,6 +6287,7 @@ window.__ModuleLoader__.load({
 					clearTimeout(debounceRef.current);
 					debounceRef.current = null;
 				}
+				formRef.current = next;
 				setForm(next);
 				void persistSettings(next, { prevSnap: recordUndo ? prev : null, toast });
 			};
@@ -6184,6 +6295,8 @@ window.__ModuleLoader__.load({
 			const applyDebounced = (key, value) => {
 				const prev = formRef.current || {};
 				const next = { ...prev, [key]: value };
+				formRef.current = next;
+				++saveSeqRef.current;
 				setForm(next);
 				if (debounceRef.current) clearTimeout(debounceRef.current);
 				debounceRef.current = setTimeout(() => {
@@ -6210,9 +6323,13 @@ window.__ModuleLoader__.load({
 
 			const resetAll = async () => {
 				const prev = formRef.current;
+				clearTimeout(debounceRef.current);
+				debounceRef.current = null;
+				const seq = ++saveSeqRef.current;
 				setSaveState("saving");
 				try {
-					const data = await fetchJson(API.settings, { action: "reset" });
+					const data = await queueSave({ action: "reset" });
+					if (seq !== saveSeqRef.current) return;
 					if (!data || data.ok === false) {
 						setSaveState("error");
 						notify.error((data && data.error) || "重置失败");
@@ -6224,6 +6341,7 @@ window.__ModuleLoader__.load({
 						if (typeof onSaved === "function") await onSaved();
 					}
 				} catch (e) {
+					if (seq !== saveSeqRef.current) return;
 					setSaveState("error");
 					notify.error((e && e.message) || String(e));
 				}
@@ -6231,6 +6349,8 @@ window.__ModuleLoader__.load({
 
 			const handleUndo = () => {
 				if (!undoSnap) return;
+				clearTimeout(debounceRef.current);
+				debounceRef.current = null;
 				const snap = undoSnap;
 				setUndoSnap(null);
 				setForm(snap);
@@ -6395,7 +6515,8 @@ window.__ModuleLoader__.load({
 			const q = query.trim().toLowerCase();
 			const matchBlock = (tabId, keywords) => {
 				if (!q) return activeTab === tabId;
-				return keywords.toLowerCase().includes(q);
+				const haystack = `${TABS.find((tab) => tab.id === tabId)?.label} ${keywords}`.toLowerCase();
+				return q.split(/\s+/).every((term) => haystack.includes(term));
 			};
 
 			const isDailyMode = Boolean(form?.ruminateDailyTime);
@@ -6424,8 +6545,8 @@ window.__ModuleLoader__.load({
 			const showQuota = matchBlock("memory", "记忆 配额 上限 字符 注入 预算 memory user key soul 审批 门控 approval 写入");
 			const showRecall = matchBlock("memory", "召回 预取 抽取 时效 衰减 半衰期 会话 索引 prefetch extract decay session");
 			const showRuminate = matchBlock("autonomous", "定时 整理 自反刍 每日 周期 归档 过期 反思 认知 沉淀 22:00 ruminate");
-			const showSkillNudge = matchBlock("autonomous", "技能 沉淀 提醒 自主 工具 冷却 排错 skill nudge curator");
-			const showAdvancedEngine = matchBlock("advanced", "引擎 反思 向量 索引 辅助 模型 embedding reflect reindex");
+			const showSkillNudge = matchBlock("autonomous", "技能 沉淀 提醒 自主 工具 调用 阈值 冷却 间隔 排错 巡检 陈旧 归档 skill nudge curator");
+			const showAdvancedEngine = Boolean(engine) && matchBlock("advanced", "引擎 反思 向量 索引 辅助 模型 embedding reflect reindex");
 			const showSoul = matchBlock("advanced", "soul 人格 注入 闸门 子代理 严格 先读后写 sha256 安全");
 			const showSync = matchBlock("advanced", "同步 导出 导入 合并 冲突 恢复 默认 重置 维护 sync");
 			const anyMatch = showQuota || showRecall || showRuminate || showSkillNudge || showAdvancedEngine || showSoul || showSync;
@@ -6488,7 +6609,7 @@ window.__ModuleLoader__.load({
 						),
 					),
 				),
-				// 顶部 4 段式轻量 Tab（搜索时显示跨页筛选提示）
+				// 顶部 3 段式轻量 Tab（搜索时显示跨页筛选提示）
 				q
 					? h(
 							"div",
@@ -7650,36 +7771,38 @@ window.__ModuleLoader__.load({
 				_navListeners.add(onJump);
 				return () => _navListeners.delete(onJump);
 			}, []);
-			const [tgDraft, setTgDraft] = react.useState({ enabled: false, botToken: "", allowedUserIds: "" });
-			const [extraDraft, setExtraDraft] = react.useState({ enabled: false, appId: "", appSecret: "" });
-			const [form, setForm] = react.useState(null);
-			const [savedSnapshot, setSavedSnapshot] = react.useState(null);
+			const [tgPatch, setTgDraft] = react.useState({});
+			const [extraDrafts, setExtraDrafts] = react.useState({});
+			const [edits, setEdits] = react.useState({});
+			const savedSnapshot = gw?.config;
+			const form = savedSnapshot && { ...savedSnapshot, ...edits };
+			const requestSeq = react.useRef(0);
 			const [loading, setLoading] = react.useState(true);
 			const [working, setWorking] = react.useState("");
-			const [msg, setMsg] = react.useState("");
 			const [err, setErr] = react.useState("");
 
-			const syncFromPayload = react.useCallback((payload, preserveDirty = false) => {
+			const syncFromPayload = react.useCallback((payload) => {
 				if (!payload) return;
 				setGw(payload);
-				if (payload.config) {
-					setSavedSnapshot(payload.config);
-					setForm((prev) => (preserveDirty && prev ? prev : payload.config));
-				}
+				if (payload.config) setEdits((prev) => Object.fromEntries(
+					Object.entries(prev).filter(([key, val]) => payload.config[key] !== val),
+				));
 			}, []);
 
 			const load = react.useCallback(
-				async (preserveDirty = false) => {
+				async () => {
+					const seq = ++requestSeq.current;
 					try {
 						const data = await fetchJson(API.gateway);
+						if (seq !== requestSeq.current) return;
 						if (!data || data.ok === false) {
 							setErr((data && data.error) || "网关服务不可用");
 						} else {
-							syncFromPayload(data.gateway, preserveDirty);
+							syncFromPayload(data.gateway);
 							setErr("");
 						}
 					} catch (e) {
-						setErr((e && e.message) || String(e));
+						if (seq === requestSeq.current) setErr(e?.message || String(e));
 					} finally {
 						setLoading(false);
 					}
@@ -7698,26 +7821,29 @@ window.__ModuleLoader__.load({
 
 			// 等待任意平台扫码期间每 2.5 秒自动轮询登录状态
 			react.useEffect(() => {
-				if (!anyQrWaiting) return undefined;
+				if (!anyQrWaiting || working) return undefined;
 				const t = setInterval(() => void load(true), 2500);
 				return () => clearInterval(t);
-			}, [anyQrWaiting, load]);
+			}, [anyQrWaiting, load, working]);
 
-			const dirtyKeys =
-				form && savedSnapshot
-					? Object.keys(form).filter((k) => JSON.stringify(form[k]) !== JSON.stringify(savedSnapshot[k]))
-					: [];
+			const dirtyKeys = Object.keys(edits);
 			const dirtyCount = dirtyKeys.length;
 
 			const updateField = (key, val) => {
-				setForm((prev) => ({ ...(prev || {}), [key]: val }));
-				setMsg("");
+				if (working === "save_config") return;
+				setEdits((prev) => {
+					const next = { ...prev };
+					if (savedSnapshot[key] === val) delete next[key];
+					else next[key] = val;
+					return next;
+				});
 			};
 
 			const runAction = async (action, extra = {}) => {
+				if (working) return;
+				++requestSeq.current;
 				setWorking(action);
 				setErr("");
-				setMsg("");
 				try {
 					const data = await fetchJson(API.gateway, { action, ...extra });
 					if (!data || data.ok === false) {
@@ -7726,7 +7852,14 @@ window.__ModuleLoader__.load({
 						notify.error(e);
 						return;
 					}
-					syncFromPayload(data.gateway, false);
+					syncFromPayload(data.gateway);
+					if (action === "save_config") setEdits((prev) => Object.fromEntries(
+						Object.entries(prev).filter(([key, value]) => extra.config[key] !== value),
+					));
+					if (action === "configure_platform") {
+						if (extra.platform === "telegram") setTgDraft({});
+						else setExtraDrafts((prev) => ({ ...prev, [extra.platform]: {} }));
+					}
 					if (action === "save_config") notify.success("网关设置已保存并热生效");
 					else if (action === "start_qr") {
 						const pid = extra.platform || "weixin";
@@ -7769,6 +7902,7 @@ window.__ModuleLoader__.load({
 			};
 
 			const inputStyle = {
+				minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
 				font: "inherit",
 				fontSize: T.font.sm,
 				padding: `${T.space[2]} ${T.space[3]}`,
@@ -7780,7 +7914,8 @@ window.__ModuleLoader__.load({
 
 			const renderSwitch = (key, label, desc) =>
 				h(UiSwitch, {
-					checked: Boolean(form && form[key]),
+					checked: key === "mirrorDesktopReplies" ? form?.[key] !== false : Boolean(form?.[key]),
+					disabled: Boolean(working),
 					onChange: (next) => updateField(key, next),
 					label,
 					desc,
@@ -7813,7 +7948,17 @@ window.__ModuleLoader__.load({
 						{ id: "dingtalk", label: "钉钉", builtin: false, connected: false },
 						{ id: "qq", label: "QQ 机器人", builtin: false, connected: false },
 					];
-			const curPlatform = platforms.find((p) => p.id === activePlatform) || platforms[0];
+			const curPlatform = platforms.find((p) => p.id === activePlatform) || { id: activePlatform, label: activePlatform };
+			const tgSaved = {
+				enabled: Boolean(curPlatform.enabled),
+				botToken: "",
+				allowedUserIds: (curPlatform.allowedUserIds || []).join(", "),
+			};
+			const tgDraft = { ...tgSaved, ...tgPatch };
+			const extraDraft = { appId: curPlatform.appId || "", appSecret: "", ...extraDrafts[activePlatform] };
+			const setExtraDraft = (update) => setExtraDrafts((prev) => ({
+				...prev, [activePlatform]: update(prev[activePlatform] || {}),
+			}));
 			const platformHasCreds = (p) => {
 				if (!p) return false;
 				if (p.id === "weixin" || p.id === "telegram") return Boolean(p.hasToken);
@@ -7875,7 +8020,7 @@ window.__ModuleLoader__.load({
 				),
 				h(
 					"div",
-					{ style: { display: "grid", gridTemplateColumns: "164px minmax(0, 1fr)", gap: T.space[6], alignItems: "start" } },
+					{ style: { display: "grid", gridTemplateColumns: "min(34%, 164px) minmax(0, 1fr)", gap: T.space[6], alignItems: "start" } },
 					// 左侧竖排平台栏（按真实凭据判断状态，绝不误报已配置）
 					h(
 						"aside",
@@ -7931,17 +8076,7 @@ window.__ModuleLoader__.load({
 									},
 									onClick: () => {
 										setActivePlatform(p.id);
-										setMsg("");
 										setErr("");
-										if (p.id === "telegram") {
-											setTgDraft({
-												enabled: Boolean(p.enabled),
-												botToken: "",
-												allowedUserIds: Array.isArray(p.allowedUserIds) ? p.allowedUserIds.join(", ") : "",
-											});
-										} else if (p.id !== "weixin") {
-											setExtraDraft({ enabled: Boolean(p.enabled), appId: p.appId || "", appSecret: "" });
-										}
 									},
 								}),
 								h(
@@ -7958,6 +8093,7 @@ window.__ModuleLoader__.load({
 					h(
 						"div",
 						{ style: { display: "flex", flexDirection: "column", gap: T.space[5], minWidth: 0 } },
+				err ? h("div", { role: "alert", style: { color: T.color.danger } }, err) : null,
 				loading && !gw
 					? h(UiSkeleton, { lines: 4 })
 					: h(
@@ -8097,45 +8233,46 @@ window.__ModuleLoader__.load({
 												"div",
 												{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
 												h("strong", { style: { fontSize: T.font.md } }, `Telegram · ${curPlatform.statusMessage || "未配置"}`),
-												h(
-													"button",
-													withFocus({
-														type: "button",
-														style: { ...primaryBtn, borderRadius: T.radius.pill, padding: `${T.space[1]} ${T.space[5]}` },
-														disabled: Boolean(working),
-														onClick: () =>
-															void runAction("configure_platform", {
-																platform: "telegram",
-																patch: {
-																	enabled: true,
-																	...(tgDraft.botToken.trim() ? { botToken: tgDraft.botToken.trim() } : {}),
-																	allowedUserIds: tgDraft.allowedUserIds,
-																},
-															}),
-													}),
-													"保存并连接",
-												),
+												h(UiSwitch, {
+													label: "Telegram 消息通道",
+													checked: tgDraft.enabled,
+													disabled: Boolean(working),
+													onChange: (enabled) => setTgDraft((prev) => ({ ...prev, enabled })),
+												}),
 											),
 											h("span", { style: muted }, curPlatform.hint || "官方 Bot API 长轮询，无需公网 IP，共享下方滑动静默窗口与记忆引擎。"),
 											h(
 												"div",
-												{ style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: T.space[3] } },
+												{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: T.space[3] } },
 												h("input", {
 													type: "password",
-													style: inputStyle,
+													disabled: Boolean(working), style: inputStyle,
 													placeholder: curPlatform.hasToken ? "Bot Token（已配置，留空保持不变）" : "粘贴 @BotFather Bot Token…",
 													value: tgDraft.botToken,
 													onChange: (e) => setTgDraft((d) => ({ ...d, botToken: e.target.value })),
 												}),
 												h("input", {
 													type: "text",
-													style: inputStyle,
+													disabled: Boolean(working), style: inputStyle,
 													placeholder: "允许的用户 ID（逗号分隔，留空不限）",
 													value: tgDraft.allowedUserIds,
 													onChange: (e) => setTgDraft((d) => ({ ...d, allowedUserIds: e.target.value })),
 												}),
 											),
-										)
+											h(SaveBar, {
+												count: Object.keys(tgPatch).filter((key) => tgDraft[key] !== tgSaved[key]).length,
+												saving: Boolean(working),
+												saveLabel: tgDraft.enabled ? "保存并连接" : "保存 Telegram",
+												onDiscard: () => setTgDraft({}),
+												onSave: () => {
+													if (tgDraft.enabled && !tgDraft.botToken.trim() && !curPlatform.hasToken) return notify.error("请填写 Bot Token");
+													void runAction("configure_platform", {
+														platform: "telegram",
+														patch: { ...tgPatch, botToken: tgDraft.botToken.trim() || undefined },
+													});
+												},
+											}),
+											)
 									: h(
 											"section",
 											{ style: cardStyle },
@@ -8221,7 +8358,7 @@ window.__ModuleLoader__.load({
 												: null,
 											h(
 												"div",
-												{ style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: T.space[3] } },
+												{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: T.space[3] } },
 												h("input", {
 													type: "text",
 													style: inputStyle,
@@ -8348,7 +8485,7 @@ window.__ModuleLoader__.load({
 								? h(
 										UiCard,
 										{
-											title: "对话节奏与免打扰",
+											title: "对话节奏与免打扰（微信与 Telegram 共用）",
 											subtitle: `当前静默 ${form.debounceSecs ?? 6}s · ${(form.sendMode || "queue") === "queue" ? "排队" : "插话"}`,
 											collapsible: true,
 											defaultOpen: false,
@@ -8392,7 +8529,7 @@ window.__ModuleLoader__.load({
 														"aria-label": "自定义静默窗口秒数",
 														value: form.debounceSecs ?? 6,
 														style: { ...inputStyle, width: "68px" },
-														onChange: (e) => updateField("debounceSecs", Number(e.target.value)),
+														onChange: (e) => updateField("debounceSecs", Math.max(0, Math.min(60, Math.round(Number(e.target.value))))),
 													}),
 												),
 											),
@@ -8499,11 +8636,16 @@ window.__ModuleLoader__.load({
 				// 吸底未保存提示条
 				h(SaveBar, {
 					count: dirtyCount,
-					saving: working === "save_config",
+					saving: Boolean(working),
 					saveLabel: "保存配置",
 					dataAttr: "data-gateway-sticky-bar",
-					onDiscard: () => setForm(savedSnapshot),
-					onSave: () => void runAction("save_config", { config: form }),
+					onDiscard: () => setEdits({}),
+					onSave: () => {
+						if (["quietStart", "quietEnd"].some((key) => dirtyKeys.includes(key) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(form[key]))) {
+							return notify.error("请按 HH:MM 格式填写免打扰时间");
+						}
+						void runAction("save_config", { config: edits });
+					},
 				}),
 							),
 					),
@@ -9329,7 +9471,7 @@ window.__ModuleLoader__.load({
 			const drawerBody =
 				drawerSection === "pending"
 					? pendingCount
-						? h(PendingSection, { items: state.pending, busy, onDecide, error: "", notice: "" })
+						? h(PendingSection, { items: state.pending, busy, onDecide, error, notice })
 						: h("p", { style: drawerEmpty }, "暂无待确认的后台改动。")
 					: drawerSection === "conflicts"
 						? conflictCount
@@ -9408,7 +9550,7 @@ window.__ModuleLoader__.load({
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "skills"), onClick: () => setMainView("skills") }), "技能"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "gateway"), onClick: () => setMainView("gateway") }), "连接"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "heartbeat"), onClick: () => setMainView("heartbeat") }), "心跳"),
-							h("button", withFocus({ type: "button", style: navBtn(mainView === "system"), onClick: () => setMainView("system") }), "设置"),
+							h("button", withFocus({ type: "button", style: navBtn(mainView === "system"), onClick: () => { setSettingsTabHint("memory"); setMainView("system"); } }), "设置"),
 						),
 					),
 					h(
@@ -10837,8 +10979,7 @@ window.__ModuleLoader__.load({
 					const left = Math.max(8, Math.min(anchorRect.right - menuW, vw - menuW - 8));
 					setMenuPos({
 						left,
-						top: openUp ? undefined : Math.round(anchorRect.bottom + 4),
-						bottom: openUp ? Math.round(vh - anchorRect.top + 4) : undefined,
+						top: Math.max(44, Math.round(openUp ? Math.min(anchorRect.top - estH - 4, vh - estH - 8) : anchorRect.bottom + 4)),
 					});
 					setMenuId(sessionId);
 				};
@@ -11358,7 +11499,9 @@ window.__ModuleLoader__.load({
 																			position: "fixed",
 																			left: `${menuPos.left}px`,
 																			...(menuPos.top !== undefined ? { top: `${menuPos.top}px` } : {}),
-																			...(menuPos.bottom !== undefined ? { bottom: `${menuPos.bottom}px` } : {}),
+																			maxHeight: `calc(100vh - ${menuPos.top + 8}px)`,
+																			overflowY: "auto",
+																			boxSizing: "border-box",
 																			zIndex: 9999,
 																			minWidth: "116px",
 																			padding: T.space[1],
@@ -11778,6 +11921,7 @@ window.__ModuleLoader__.load({
 				host.style.top = `${top}px`;
 				host.style.height = `${height}px`;
 				host.hidden = false;
+				if (top < 44 && left + host.offsetWidth > window.innerWidth - 144) host.hidden = true;
 			};
 
 			const mountDom = () => {
@@ -11878,7 +12022,7 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
+		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
 		return module.exports;
 	},
 });

@@ -76,7 +76,12 @@ export function createSkillCases({ root, onWarn }) {
 
   function fileFor(name) {
     const dir = path.join(String(root), assertSkillName(name));
-    return { dir, file: path.join(dir, CASE_FILE) };
+    const file = path.join(dir, CASE_FILE);
+    for (const target of [dir, file, path.join(dir, 'SKILL.md')]) {
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink() || (stat?.isFile() && stat.nlink > 1)) throw new Error('unsafe linked skill path');
+    }
+    return { dir, file };
   }
 
   function list(name) {

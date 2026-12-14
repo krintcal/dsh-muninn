@@ -893,7 +893,7 @@ export function createGatewayBridge({
         if (!reply) return;
 
         // 桌面端对话防消耗微信额度：关闭 mirrorDesktopReplies 时，非 IM 入站触发的回合不自动镜像到微信
-        if (!wasInbound && config.mirrorDesktopReplies === false) {
+        if (ch === channel && !wasInbound && config.mirrorDesktopReplies === false) {
           log(`[gateway:bridge] 已关闭桌面端同步推微信，跳过镜像推送 (${sid})`);
           return;
         }

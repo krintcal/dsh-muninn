@@ -595,7 +595,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     },
 
     skills() {
-      if (!library) return { ok: false, error: 'skills are disabled' };
+      if (!library || settings?.get?.()?.skillsEnabled === false) return { ok: false, error: 'skills are disabled' };
       try {
         const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
         const extraRoots = [path.join(dshHome, 'skills'), path.join(os.homedir(), '.agents', 'skills')].filter(
@@ -682,6 +682,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
         const ledger = typeof library.listLedger === 'function' ? library.listLedger('', 50) : [];
         const curatorInfo = curator
           ? {
+              ...(typeof curator.state === 'function' ? curator.state() : {}),
               ...(typeof curator.status === 'function' ? curator.status() : {}),
               ...(typeof curator.config === 'function' ? curator.config() : {}),
             }
@@ -695,7 +696,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     async skillAction(body) {
       const input = body && typeof body === 'object' ? body : {};
       const name = typeof input.name === 'string' ? input.name : '';
-      if (!library) return { ok: false, error: 'skills are disabled' };
+      if (!library || settings?.get?.()?.skillsEnabled === false) return { ok: false, error: 'skills are disabled' };
 
       try {
         if (input.action === 'read') {
@@ -729,10 +730,11 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             : { ok: true, ...result };
         }
         if (input.action === 'import_hermes') {
+          if (!Array.isArray(input.names) || !input.names.length) return { ok: false, error: 'select at least one skill' };
           if (typeof library.importHermesSkills !== 'function') return { ok: false, error: 'not supported' };
           const result = library.importHermesSkills({
             dir: input.dir,
-            names: Array.isArray(input.names) ? input.names : undefined,
+            names: input.names,
             enable: input.enable !== false,
             overwrite: input.overwrite === true,
           });
@@ -783,6 +785,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
             : { ok: true, name, disabled: result?.disabled === true };
         }
         if (input.action === 'save') {
+          if (typeof input.text !== 'string') return { ok: false, error: 'text is required' };
           const result =
             typeof library.saveRaw === 'function'
               ? library.saveRaw(name, input.text, { category: input.category, actor: 'user' })
@@ -798,7 +801,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
               : { success: false, error: 'not supported' };
           return result?.success === false
             ? { ok: false, error: result.error ?? 'restore failed' }
-            : { ok: true, name, text: result.text, history: result.history ?? [] };
+            : { ok: true, name, text: result.text, category: result.category || '未分类', history: result.history ?? [] };
         }
         if (input.action === 'delete') {
           const result = library.remove({ name, absorbedInto: input.absorbed_into });
@@ -1047,7 +1050,7 @@ function isJsonContentType(value) {
 function turnsRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1073,7 +1076,7 @@ function handler(api, fn, method, authorize) {
   return async (req, res) => {
     try {
       // 先问宿主的 connection 服务：Host/Origin fence + GUI cookie 鉴权（0.8.0）。
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1104,7 +1107,7 @@ function handler(api, fn, method, authorize) {
 function syncRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1135,7 +1138,7 @@ function syncRouteHandler(api, authorize) {
 function searchRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1169,7 +1172,7 @@ function searchRouteHandler(api, authorize) {
 function soulRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1198,7 +1201,7 @@ function soulRouteHandler(api, authorize) {
 function engineRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1228,7 +1231,7 @@ function engineRouteHandler(api, authorize) {
 function skillsRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1258,7 +1261,7 @@ function skillsRouteHandler(api, authorize) {
 function settingsRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1288,7 +1291,7 @@ function settingsRouteHandler(api, authorize) {
 function gatewayRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1318,7 +1321,7 @@ function gatewayRouteHandler(api, authorize) {
 function heartbeatRouteHandler(api, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1388,53 +1391,42 @@ export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, sug
   const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
-      const server = webCtx.get?.('webServer') ?? webCtx.webServer;
+      const service = (name) => {
+        try {
+          return webCtx.get?.(name) ?? webCtx[name];
+        } catch {
+          return webCtx[name];
+        }
+      };
+      const server = service('webServer');
       if (!server || typeof server.register !== 'function') return;
-      const connection = webCtx.get?.('connection') ?? webCtx.connection;
+      const connection = service('connection');
       const hasAdmit = typeof connection?.admit === 'function';
       const hasLegacyReject = typeof connection?.requestRejection === 'function';
       if (!hasAdmit && !hasLegacyReject) {
         console.warn('[memory-notes] connection service unavailable: panel routes run without GUI token auth');
       }
       let authWarned = false;
-      const authorize = (req, res) => {
-        let rejection;
-        if (hasAdmit) {
-          try {
-            const decision = connection.admit(req);
-            rejection =
-              typeof decision === 'number'
-                ? decision
-                : typeof decision?.rejection === 'number'
-                  ? decision.rejection
-                  : typeof decision?.status === 'number'
-                    ? decision.status
-                    : undefined;
-          } catch (err) {
-            if (hasLegacyReject) {
-              try {
-                rejection = connection.requestRejection(req);
-              } catch {
-                rejection = undefined;
-              }
-            } else if (!authWarned) {
-              authWarned = true;
-              console.warn(`[memory-notes] connection.admit failed, falling back to loopback fence: ${err?.message ?? err}`);
+      const authorize = async (req, res) => {
+        let decision;
+        try {
+          decision = hasAdmit ? await connection.admit(req) : hasLegacyReject ? await connection.requestRejection(req) : undefined;
+        } catch (err) {
+          if (hasAdmit && hasLegacyReject) {
+            try {
+              decision = await connection.requestRejection(req);
+            } catch {
+              decision = 503;
             }
-          }
-        } else if (hasLegacyReject) {
-          try {
-            rejection = connection.requestRejection(req);
-          } catch (err) {
-            if (!authWarned) {
-              authWarned = true;
-              console.warn(`[memory-notes] connection.requestRejection failed, falling back to loopback fence: ${err?.message ?? err}`);
-            }
-          }
-        } else {
-          return false;
+          } else if (hasAdmit && /connection\.authentication.*without inject/i.test(err?.message || '')) {
+            if (!authWarned) console.warn('[memory-notes] DSH authentication unavailable, using loopback fence');
+            authWarned = true;
+          } else decision = 503;
         }
-        if (rejection === undefined) return false;
+        const status = decision?.rejection?.status ?? decision?.rejection ?? decision?.status ?? decision;
+        const denied = decision === false || decision?.allowed === false || decision?.ok === false || Boolean(decision?.rejection);
+        if (!denied && (typeof status !== 'number' || (status >= 200 && status < 300))) return false;
+        const rejection = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403;
         res.statusCode = rejection;
         if (typeof res.setHeader === 'function') res.setHeader('cache-control', 'no-store');
         else if (typeof res.writeHead === 'function') res.writeHead(rejection, { 'cache-control': 'no-store' });
@@ -1443,11 +1435,7 @@ export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, sug
       };
       const registerRoutes = () => {
         const disposers = [];
-        for (const route of buildRoutes(api, { authorize })) {
-          const dispose = server.register(route);
-          if (typeof dispose === 'function') disposers.push(dispose);
-        }
-        return () => {
+        const cleanup = () => {
           for (const dispose of disposers.splice(0)) {
             try {
               dispose();
@@ -1456,11 +1444,21 @@ export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, sug
             }
           }
         };
+        try {
+          for (const route of buildRoutes(api, { authorize })) {
+            const dispose = server.register(route);
+            if (typeof dispose === 'function') disposers.push(dispose);
+          }
+        } catch (err) {
+          cleanup();
+          throw err;
+        }
+        return cleanup;
       };
       if (typeof webCtx.effect === 'function') {
         webCtx.effect(registerRoutes, 'dsh-memory-notes: web routes');
       } else {
-        registerRoutes();
+        return registerRoutes();
       }
     } catch (err) {
       webCtx.logger?.warn?.(`dsh-memory-notes: web panel routes not registered: ${err?.message ?? err}`);

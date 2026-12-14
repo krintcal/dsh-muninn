@@ -733,6 +733,10 @@ test("关闭态不渲染诊断抽屉，打开后渲染 dialog 与三段导航", 
 	assert.equal(dialogs.length, 1);
 	assert.equal(dialogs[0].props["aria-label"], "活动中心");
 	assert.equal(dialogs[0].props["aria-modal"], "false");
+	assert.equal(dialogs[0].props.style.top, "44px");
+	assert.ok(dialogs[0].props.style.borderTopLeftRadius);
+	const drawer = collectNodes(tree, (node) => node.props && "data-dsh-memory-notes-drawer" in node.props)[0];
+	assert.equal(drawer.children[0].props.style.top, dialogs[0].props.style.top);
 	assert.ok(
 		collectNodes(tree, (node) => node.props && "data-dsh-memory-notes-drawer" in node.props).length >= 1,
 		"open drawer must expose the screenshot hook attribute",
@@ -998,4 +1002,45 @@ test("smartTitle 提取主题与副标题，runBidirectionalTreeLayout 双向水
 			assert.equal(overlapX && overlapY, false, `叶子 ${a.id} 与 ${b.id} 不应重叠`);
 		}
 	}
+});
+
+test("Gateway keeps Telegram credentials separate from WeChat and shared edits", async () => {
+	const bundle = await loadBundle();
+	const config = { enabled: true, mirrorDesktopReplies: true, debounceSecs: 6 };
+	const gw = {
+		config,
+		weixin: { pendingOutboxCount: 2 },
+		platforms: [
+			{ id: "weixin", label: "微信" },
+			{ id: "telegram", label: "Telegram", enabled: false, allowedUserIds: ["123"] },
+		],
+	};
+	const state = [gw, "telegram", {}, {}, { debounceSecs: 8 }, false];
+	const react = fakeReact();
+	let index;
+	react.useState = (initial) => {
+		const i = index++;
+		if (state[i] === undefined) state[i] = initial;
+		return [state[i], (v) => { state[i] = typeof v === "function" ? v(state[i]) : v; }];
+	};
+	const { GatewayView } = bundle.factory(requireStub(react)).__test;
+	const render = () => {
+		index = 0;
+		return GatewayView();
+	};
+	const tg = render();
+	const control = (tree, label) => collectNodes(tree, (n) => n.props.label === label)[0];
+	assert.equal(control(tg, "Telegram 消息通道").props.checked, false);
+	assert.equal(control(tg, "微信消息通道"), undefined);
+	assert.equal(control(tg, "桌面端对话同步推微信"), undefined);
+	assert.equal(collectNodes(tg, (n) => n.props.value === "123").length, 1);
+	control(tg, "Telegram 消息通道").props.onChange(true);
+	assert.equal(collectNodes(render(), (n) => n.props.saveLabel === "保存并连接")[0].props.count, 1);
+	state[1] = "weixin";
+	const wx = render();
+	assert.equal(control(wx, "桌面端对话同步推微信").props.checked, true);
+	assert.match(textOf(wx), /待补发队列/);
+	assert.equal(collectNodes(wx, (n) => n.props.dataAttr === "data-gateway-sticky-bar")[0].props.count, 1);
+	state[1] = "telegram";
+	assert.equal(control(render(), "Telegram 消息通道").props.checked, true);
 });

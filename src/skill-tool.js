@@ -43,7 +43,7 @@ function render(value) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
 }
 
-export function skillToolDefinition({ library, curator } = {}) {
+export function skillToolDefinition({ library, curator, enabled = () => true } = {}) {
   if (!library) throw new Error('skillToolDefinition requires a library');
 
   return {
@@ -52,6 +52,7 @@ export function skillToolDefinition({ library, curator } = {}) {
     parameters: PARAMETERS,
     output: { schema: { type: 'object' }, render: (_args, value) => render(value) },
     execute(args) {
+      if (!enabled()) return { success: false, error: 'skills are disabled' };
       const input = args ?? {};
       try {
         switch (input.action) {

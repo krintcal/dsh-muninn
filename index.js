@@ -208,7 +208,7 @@ export function apply(ctx, config = {}) {
         }
         if (liveCurator && typeof liveCurator.updateConfig === 'function') {
           liveCurator.updateConfig({
-            paused: next.curatorPaused === true || next.curatorEnabled === false,
+            paused: next.skillsEnabled === false || next.curatorPaused === true || next.curatorEnabled === false,
             intervalHours: next.curatorIntervalHours,
             staleAfterDays: next.curatorStaleAfterDays,
             archiveAfterDays: next.curatorArchiveAfterDays,
@@ -216,7 +216,7 @@ export function apply(ctx, config = {}) {
         }
         if (liveSkillNudger && typeof liveSkillNudger.updateConfig === 'function') {
           liveSkillNudger.updateConfig({
-            enabled: next.skillNudgeEnabled !== false,
+            enabled: next.skillsEnabled !== false && next.skillNudgeEnabled !== false,
             minTools: next.skillNudgeMinTools,
             cooldownTurns: next.skillNudgeCooldownTurns,
             errorRecovery: next.skillNudgeErrorRecovery !== false,
@@ -606,7 +606,7 @@ export function apply(ctx, config = {}) {
   // Phase 4：curator —— 每轮问一次「到点了吗」，到点才整理（14 天 stale / 30 天归档，
   // 只归档不删，pinned 免疫，动手前留快照）。触发条件写在 src/curator.js 里。
   const curator =
-    library && config.curatorEnabled !== false
+    library
       ? createCurator({
           library,
           stateDir: store.dir,
@@ -622,7 +622,7 @@ export function apply(ctx, config = {}) {
             archiveAfterDays: eff.curatorArchiveAfterDays ?? 30,
             memoryArchiveAfterDays: config.memoryArchiveAfterDays ?? 60,
             keepSnapshots: config.curatorKeepSnapshots ?? 5,
-            paused: eff.curatorPaused === true || eff.curatorEnabled === false,
+            paused: eff.skillsEnabled === false || eff.curatorPaused === true || eff.curatorEnabled === false,
             consolidate: config.curatorConsolidate ?? 'off',
           },
         })
@@ -661,24 +661,31 @@ export function apply(ctx, config = {}) {
     registerTopbarRestart(ctx);
   }
 
-  if (library) ctx.tools.register(skillToolDefinition({ library, curator }));
+  if (library) ctx.tools.register(skillToolDefinition({ library, curator, enabled: () => settingsStore.get().skillsEnabled !== false }));
   if (heartbeat) ctx.tools.register(heartbeatToolDefinition({ heartbeat }));
   if (gateway) ctx.tools.register(gatewayToolDefinition({ gateway }));
 
   if (curator && typeof ctx.on === 'function') {
-    ctx.effect(() =>
-      ctx.on('session/event', (session, event) => {
+    ctx.effect(() => {
+      const scheduled = new Set();
+      const unsubscribe = ctx.on('session/event', (session, event) => {
         if (event?.type !== 'turn/end') return;
-        // 归档要打快照、算 sha256，全是同步 IO；推到下一拍执行，别卡住回合收尾。
-        setImmediate(() => {
+        const job = setImmediate(() => {
+          scheduled.delete(job);
           try {
             curator.maybeRun({ session });
           } catch {
             /* 整理失败不该影响对话 */
           }
         });
-      }, { global: true }),
-    );
+        scheduled.add(job);
+      }, { global: true });
+      return () => {
+        for (const job of scheduled) clearImmediate(job);
+        scheduled.clear();
+        if (typeof unsubscribe === 'function') unsubscribe();
+      };
+    });
   }
 
   const skillsHint =
@@ -725,7 +732,7 @@ export function apply(ctx, config = {}) {
         activePaths,
         review: reviewView(),
         reviewMode,
-        skillsHint,
+        skillsHint: live.skillsEnabled === false ? '' : skillsHint,
         flushDue: Boolean(scheduler?.isFlushDue?.()),
         injectBudget: live.injectBudgetChars,
         keyInjectCap: live.keyInjectCharLimit,
@@ -749,7 +756,7 @@ export function apply(ctx, config = {}) {
   if (library) {
     const skillNudger = createSkillNudger({
       ctx,
-      enabled: eff.skillNudgeEnabled !== false,
+      enabled: eff.skillsEnabled !== false && eff.skillNudgeEnabled !== false,
       minTools: eff.skillNudgeMinTools,
       cooldownTurns: eff.skillNudgeCooldownTurns,
       errorRecovery: eff.skillNudgeErrorRecovery !== false,
@@ -771,6 +778,7 @@ export function apply(ctx, config = {}) {
       },
     };
     if (typeof ctx.systemPrompt.context === 'function') ctx.systemPrompt.context(skillNudgeContext);
+    else ctx.systemPrompt.section(skillNudgeContext);
   }
 
   // 0.22.0：SOUL.md 人格灵魂注入（order 100 置顶；与 memory:recall 共用统一门禁，未启用/子代理直接返回空串）。
@@ -892,7 +900,7 @@ export function apply(ctx, config = {}) {
       order: config.recallOrder ?? 9100,
       text: (session) => {
         try {
-          if (!shouldInjectFor(session, { kind: 'skill-nudge', settings: settingsStore.get(), config })) return '';
+          if (!shouldInjectFor(session, { kind: 'recall', settings: settingsStore.get(), config })) return '';
           return memoryManager.getLastRecall().text || '';
         } catch {
           return '';
@@ -912,7 +920,8 @@ export function shouldInjectFor(session, { kind = 'soul', settings = {}, config 
   } else if (kind === 'recall') {
     if (config.autoPrefetch === false || settings.autoPrefetch === false) return false;
   } else if (kind === 'skill-nudge') {
-    if (config.skillNudgeEnabled === false || settings.skillNudgeEnabled === false) return false;
+    if (config.skillsEnabled === false || settings.skillsEnabled === false) return false;
+    if ((settings.skillNudgeEnabled ?? config.skillNudgeEnabled) === false) return false;
   }
   const skipSub = settings.soulSkipSubagent !== false && config.soulSkipSubagent !== false;
   if (skipSub && session && typeof session === 'object') {

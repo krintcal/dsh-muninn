@@ -677,3 +677,27 @@ test('gateway bridge: 微信 ret=-2 额度耗尽自动暂存待补发队列 + mi
 
   await bridge.dispose();
 });
+
+test('Telegram switching tokens ignores late responses and preserves the new poller', async (t) => {
+  const { createTelegramChannel } = await import('../src/gateway/telegram.js');
+  const stateDir = tmpDir();
+  const channel = createTelegramChannel({ stateDir });
+  t.after(async () => {
+    await channel.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  const pending = [];
+  t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+    if (url.endsWith('/getMe')) return new Promise((resolve) => pending.push(resolve));
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  channel.configure({ enabled: true, botToken: 'first' });
+  channel.configure({ enabled: true, botToken: 'second' });
+  assert.equal(pending.length, 2);
+  for (const [i, username] of [[1, 'second'], [0, 'first']]) {
+    pending[i]({ ok: true, json: async () => ({ ok: true, result: { username } }) });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(channel.getStatus().botUsername, '@second');
+  assert.equal(channel.configure({ enabled: false }).connected, false);
+});
