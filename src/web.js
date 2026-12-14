@@ -1386,30 +1386,51 @@ export function buildRoutes(api, options = {}) {
 export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger }) {
   if (typeof ctx?.inject !== 'function') return;
   const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger });
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
+  ctx.inject({ required: ['webServer', 'connection'], optional: ['connection.authentication'] }, (webCtx) => {
     try {
-      const server = webCtx.webServer ?? webCtx.get?.('webServer');
+      const server = webCtx.get?.('webServer') ?? webCtx.webServer;
       if (!server || typeof server.register !== 'function') return;
-      const connection = webCtx.connection ?? webCtx.get?.('connection');
+      const connection = webCtx.get?.('connection') ?? webCtx.connection;
       const hasAdmit = typeof connection?.admit === 'function';
       const hasLegacyReject = typeof connection?.requestRejection === 'function';
       if (!hasAdmit && !hasLegacyReject) {
         console.warn('[memory-notes] connection service unavailable: panel routes run without GUI token auth');
       }
+      let authWarned = false;
       const authorize = (req, res) => {
         let rejection;
         if (hasAdmit) {
-          const decision = connection.admit(req);
-          rejection =
-            typeof decision === 'number'
-              ? decision
-              : typeof decision?.rejection === 'number'
-                ? decision.rejection
-                : typeof decision?.status === 'number'
-                  ? decision.status
-                  : undefined;
+          try {
+            const decision = connection.admit(req);
+            rejection =
+              typeof decision === 'number'
+                ? decision
+                : typeof decision?.rejection === 'number'
+                  ? decision.rejection
+                  : typeof decision?.status === 'number'
+                    ? decision.status
+                    : undefined;
+          } catch (err) {
+            if (hasLegacyReject) {
+              try {
+                rejection = connection.requestRejection(req);
+              } catch {
+                rejection = undefined;
+              }
+            } else if (!authWarned) {
+              authWarned = true;
+              console.warn(`[memory-notes] connection.admit failed, falling back to loopback fence: ${err?.message ?? err}`);
+            }
+          }
         } else if (hasLegacyReject) {
-          rejection = connection.requestRejection(req);
+          try {
+            rejection = connection.requestRejection(req);
+          } catch (err) {
+            if (!authWarned) {
+              authWarned = true;
+              console.warn(`[memory-notes] connection.requestRejection failed, falling back to loopback fence: ${err?.message ?? err}`);
+            }
+          }
         } else {
           return false;
         }
