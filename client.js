@@ -2103,7 +2103,7 @@ window.__ModuleLoader__.load({
 							: null,
 						h("span", { style: muted, title: view.usage }, `${keyed.length}${tempFilter !== "all" ? `/${entries.length}` : ""} 条 · ${view.percent}%`),
 						view.percent > 100
-							? h("span", { style: { ...muted, color: T.color.danger, fontWeight: T.weight.semibold }, title: "存量已超存储额度：新写入会被预算闸拦住，先收敛存量" }, "超额")
+							? h("span", { style: { ...muted, color: T.color.danger, fontWeight: 600 }, title: "存量已超存储额度：新写入会被预算闸拦住，先收敛存量" }, "超额")
 							: null,
 						injectInfo
 							? h(
