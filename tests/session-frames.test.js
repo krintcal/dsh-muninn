@@ -31,9 +31,6 @@ test('decompressSessionBuffer：多帧拼接要全部解出来（旧实现只解
   assert.match(text, /第一句/);
   assert.match(text, /第二句/);
   assert.match(text, /第三句/, '最后一帧不能丢');
-  // 对照：单调用只解第一帧
-  const naive = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8');
-  assert.doesNotMatch(naive, /第三句/, '这正是原来的 bug');
 });
 
 test('decompressSessionBuffer：单帧与纯文本照旧', () => {
