@@ -26,7 +26,7 @@ import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
 import { querySessionIndex, syncSessionIndex } from './session-indexer.js';
 import { computeTemperature } from './meta.js';
-import { pickLocalScriptFile } from './schedules.js';
+import { pickLocalScriptFile, resolveScriptToStep } from './schedules.js';
 
 const ROUTES = {
   state: '/api/dsh-memory-notes/state',
@@ -1001,19 +1001,19 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     },
 
     schedulesList() {
-      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       return schedules.list();
     },
 
     schedulesSave(body) {
-      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       const input = body && typeof body === 'object' ? body : {};
       const payload = input.job && typeof input.job === 'object' ? input.job : input;
       return schedules.save(payload);
     },
 
     schedulesRun(body) {
-      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       const input = body && typeof body === 'object' ? body : {};
       const id = typeof input.id === 'string' ? input.id.trim() : '';
       if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
@@ -1023,7 +1023,7 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     },
 
     schedulesDelete(body) {
-      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       const input = body && typeof body === 'object' ? body : {};
       const id = typeof input.id === 'string' ? input.id.trim() : '';
       if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
@@ -1031,11 +1031,13 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     },
 
     schedulesRuns(id, limit) {
-      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       return schedules.runs(id, limit);
     },
 
-    schedulesPickFile() {
+    schedulesPickFile(body) {
+      // Resolve a pasted path for the step editor without opening a dialog.
+      if (typeof body?.scriptPath === 'string') return { ...resolveScriptToStep(body.scriptPath), path: body.scriptPath };
       return pickLocalScriptFile();
     },
   };
@@ -1469,7 +1471,7 @@ export function buildRoutes(api, options = {}) {
         authorize,
       ),
     },
-    { kind: 'exact', path: ROUTES.schedulesPick, handler: scheduleJsonRoute('POST', () => api.schedulesPickFile(), authorize) },
+    { kind: 'exact', path: ROUTES.schedulesPick, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesPickFile(body), authorize) },
   ];
 }
 

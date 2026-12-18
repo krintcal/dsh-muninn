@@ -356,3 +356,14 @@ test('防回声室与子串去重：memory:snapshot 不被 L1 重复抽取，已
   assert.equal(stripInjectedBlocks(injectedSnapshot), '');
   assert.deepEqual(extractFactsL1(injectedSnapshot), []);
 });
+
+test('保留真人消息，识别原生快照，写入来源只影响当前记录', () => {
+  const sources = [];
+  const store = new MemoryStore({ dir: tmpDir(), onWrite: r => sources.push(r.source) });
+  store.add('memory', '第一条记录', { source: 'extractor' });
+  store.add('memory', '第二条不同的内容');
+  assert.deepEqual(sources, ['extractor', 'tool']);
+  assert.equal(stripInjectedBlocks(store.renderEntries('memory', ['只含一条'])), '');
+  assert.equal(stripInjectedBlocks('if (type == KEY) 请保留 [Skill Nudge]'), 'if (type == KEY) 请保留 [Skill Nudge]');
+  assert.equal(stripInjectedBlocks('[自动召回相关记忆]\r\n- (memory) 旧内容\r\n\r\n请保留'), '请保留');
+});

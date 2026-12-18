@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
-import { computeNextRun, createScheduleManager, resolveScriptToStep, validateJobInput } from '../src/schedules.js';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { pickLocalScriptFile, computeNextRun, createScheduleManager, resolveScriptToStep, validateJobInput } from '../src/schedules.js';
 import { buildRoutes, createWebApi } from '../src/web.js';
 
 function tmpDir(prefix = 'muninn-sched-') {
@@ -251,6 +253,7 @@ test('真脚本执行：①成功与环境变量 ②第一步非0跳过第二步
     exitCode: null,
     steps: [{ command: 'node', args: [], status: 'running', exitCode: null, stdoutTail: '', stderrTail: '' }],
   });
+  rawRuns.runs[jSlow.id].unshift(null, { id: 'foreign', jobId: 'other' });
   fs.writeFileSync(runsFile, JSON.stringify(rawRuns, null, 2), 'utf8');
   mgr.dispose();
 
@@ -259,7 +262,11 @@ test('真脚本执行：①成功与环境变量 ②第一步非0跳过第二步
   assert.equal(recRuns[0].id, 'run-crashed1');
   assert.equal(recRuns[0].status, 'interrupted');
   assert.equal(recRuns[0].steps[0].status, 'interrupted');
+  assert.equal(mgrRecovered.runs(jSlow.id, 1.5).runs.length, 1);
+  const ongoing = mgrRecovered.runNow(jSlow.id);
   mgrRecovered.dispose();
+  assert.equal((await ongoing.promise).status, 'interrupted');
+  assert.equal(mgrRecovered.list().jobs.find(j => j.id === jSlow.id).nextRun, null);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -283,6 +290,11 @@ test('Web API /schedules/* 路由：鉴权、CRUD、400 校验、409 并发与 r
 
   const routes = buildRoutes(api);
   const find = (p) => routes.find((r) => r.path === p);
+
+  const pickUrl = '/api/dsh-memory-notes/schedules/pick';
+  const pasted = await callRoute(find(pickUrl), rawReq({ method: 'POST', url: pickUrl, body: { scriptPath: '备份.mjs' } }));
+  assert.equal(pasted.statusCode, 200);
+  assert.deepEqual(pasted.payload.step.args, [path.resolve('备份.mjs')]);
 
   // 非法参数 400
   const badSave = await callRoute(
@@ -378,4 +390,46 @@ test('零门槛 scriptPath 自动解析：.py/.js/.ps1 自动补解释器、UTF-
   assert.equal(saved.job.steps[0].timeoutSeconds, 600);
   mgr.dispose();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('文件选择异步互斥，取消和启动失败后都能重试', async () => {
+  let child;
+  const pick = () => pickLocalScriptFile({ platform: 'win32', launch() {
+    child = Object.assign(new EventEmitter(), { stdout: new PassThrough() });
+    return child;
+  } });
+  const pending = pick();
+  assert.equal((await pick()).status, 409);
+  child.emit('close', 0);
+  assert.equal((await pending).cancelled, true);
+  const failed = pick();
+  child.emit('error', new Error('spawn failed'));
+  assert.equal((await failed).ok, false);
+  const chosen = pick();
+  child.stdout.end('备份.mjs\r\n');
+  child.emit('close', 0);
+  assert.equal((await chosen).suggestedName, '备份');
+});
+
+test('换脚本保留后续步骤、超时和调度时间，时钟回拨后重新计时', t => {
+  const dir = tmpDir();
+  let now = Date.now();
+  const mgr = createScheduleManager({ dir, nowFn: () => now });
+  t.after(() => { mgr.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  mgr.start();
+  const { id } = mgr.save({ name: '备份', trigger: { kind: 'interval', minutes: 5 },
+    steps: [{ command: 'first', timeoutSeconds: 73 }, { command: 'second' }] }).job;
+  const due = () => Date.parse(mgr.list().jobs[0].nextRun);
+  const before = due();
+  now += 1000;
+  const updated = mgr.save({ id, scriptPath: 'demo.js' }).job;
+  assert.equal(updated.steps[0].timeoutSeconds, 73);
+  assert.equal(updated.steps[1].command, 'second');
+  assert.equal(due(), before);
+  assert.equal(mgr.save({ id, scriptPath: 'demo.js', timeoutSeconds: 0 }).status, 400);
+  now -= 3600000;
+  mgr._tickForTest();
+  assert.equal(due(), now + 300000);
+  mgr.dispose();
+  assert.equal(mgr.runNow(id).status, 503);
 });

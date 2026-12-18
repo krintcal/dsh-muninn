@@ -82,27 +82,22 @@ function extractSimpleEntity(text) {
   return m ? m[1] : '';
 }
 
-const INJECTED_BLOCK_RE = /(?:<!--\s*dsh-muninn:[a-z0-9_-]+:start\s*-->[\s\S]*?<!--\s*dsh-muninn:[a-z0-9_-]+:end\s*-->|<soul>[\s\S]*?<\/soul>|<memory-snapshot>[\s\S]*?<\/memory-snapshot>|\[自动召回相关记忆\][\s\S]*?(?=\n\n|$)|\[Skill Nudge\][^\n]*|\[plugin:[a-z0-9_-]+\][^\n]*)/gi;
+const INJECTED_BLOCK_RE = /(?:<!--\s*dsh-muninn:[a-z0-9_-]+:start\s*-->[\s\S]*?<!--\s*dsh-muninn:[a-z0-9_-]+:end\s*-->|<soul>[\s\S]*?<\/soul>|<memory-snapshot>[\s\S]*?<\/memory-snapshot>|^[ \t]*\[自动召回相关记忆\](?:\n[^\n]+)*|^[ \t]*\[Skill Nudge\][^\n]*|\[plugin:[a-z0-9_-]+\][^\n]*)/gim;
 
 /** 判断整段文本是否是插件自身注入的运行时快照/上下文（例如 memory:snapshot / memory:skill-nudge）。 */
 export function isInjectedContextText(text) {
-  const s = String(text ?? '');
-  if (!s) return false;
-  if (s.includes('Persistent memory is injected as a runtime context message')) return true;
-  if (/^={2,}\s*(?:MEMORY|USER PROFILE|KEY|PROJECT|DAILY)\b/m.test(s) && s.includes('\n§\n')) return true;
-  if (/^\s*\[Skill Nudge\]/.test(s)) return true;
-  if (/^\s*\[自动召回相关记忆\]/.test(s)) return true;
-  return false;
+  const s = String(text ?? '').trim().replace(/\r\n/g, '\n');
+  if (/^Persistent memory is injected as a runtime context message\.(?: When its contents change,|\n\n|$)/.test(s)) return true;
+  if (/^═{46}\n[^\n]+ \[\d+% — [^\n]+ chars[^\n]*\]\n═{46}\n/.test(s)) return true;
+  if (/^={2,} *(?:MEMORY|USER PROFILE|KEY|PROJECT|DAILY)\b/.test(s) && s.includes('\n§\n')) return true;
+  return /^(?:\[Skill Nudge\][^\n]*|\[自动召回相关记忆\](?:\n[^\n]+)*)$/.test(s);
 }
 
 /** 剥离插件自身注入的 SOUL / 记忆快照 / 召回块，杜绝自我回声室二次蒸馏。 */
 export function stripInjectedBlocks(text) {
   const raw = String(text ?? '');
   if (isInjectedContextText(raw)) return '';
-  return raw
-    .replace(INJECTED_BLOCK_RE, ' ')
-    .replace(/={2,}\s*(?:MEMORY|USER PROFILE|KEY)[^\n]*[\s\S]*?(?=\n\n[^\n=§]|$)/g, ' ')
-    .trim();
+  return raw.replace(/\r\n/g, '\n').replace(INJECTED_BLOCK_RE, ' ').trim();
 }
 
 /** L1 零成本规则抽取：从用户输入中提取 10 类高价值事实与约束。 */

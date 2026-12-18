@@ -9246,19 +9246,80 @@ window.__ModuleLoader__.load({
 			if (n <= 0) return "--";
 			if (n < 60) return `${n} 秒`;
 			if (n % 60 === 0) return `${n / 60} 分钟`;
-			return `${Math.round(n / 60)} 分钟`;
+			return `${Math.floor(n / 60)} 分 ${n % 60} 秒`;
 		}
 
 		function detectScriptKindHint(filePath) {
 			const clean = String(filePath || "").trim().replace(/^["']|["']$/g, "");
-			if (!clean) return "支持直接选择 .py / .js / .ps1 / .bat / .exe，自动配置解释器与 UTF-8";
+			if (!clean) return "支持 Python、Node.js、PowerShell、批处理和可执行文件";
 			const low = clean.toLowerCase();
-			if (low.endsWith(".py")) return "已识别为 Python 脚本：将自动使用本机 Python 并开启 UTF-8、以脚本目录为工作目录";
-			if (low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")) return "已识别为 Node.js 脚本：将自动使用本机 Node 运行";
-			if (low.endsWith(".ps1")) return "已识别为 PowerShell 脚本：将自动以 Bypass 模式静默运行";
-			if (low.endsWith(".bat") || low.endsWith(".cmd")) return "已识别为批处理脚本：将自动通过 cmd 运行";
-			return "已识别为可执行程序：将直接运行";
+			if (low.endsWith(".py")) return "Python · UTF-8";
+			if (low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")) return "Node.js";
+			if (low.endsWith(".ps1")) return "PowerShell · 执行策略 Bypass";
+			if (low.endsWith(".bat") || low.endsWith(".cmd")) return "批处理 · cmd";
+			return "直接运行此文件";
 		}
+
+		const draftFromJob = (job) => {
+			const steps = Array.isArray(job.steps) ? job.steps : [];
+			const firstTimeout = (steps[0]?.timeoutSeconds ?? 1800) / 60;
+			return {
+				isNew: false,
+				id: job.id || "",
+				name: job.name || "",
+				enabled: job.enabled !== false,
+				scriptPath: "",
+				timeoutMinutes: String(Number(firstTimeout.toFixed(3))),
+				triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
+				dailyTime: (job.trigger && job.trigger.time) || "20:00",
+				intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
+				steps: (steps.length ? steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
+					command: s.command || "",
+					originalArgs: s.args,
+					argsText: Array.isArray(s.args) ? s.args.join("\n") : "",
+					cwd: s.cwd || "",
+					timeoutSeconds: String(s.timeoutSeconds ?? 1800),
+				})),
+			};
+		};
+		function schedulePayload(d) {
+			const payload = {
+				...(d.id ? { id: d.id } : {}),
+				name: d.name, enabled: d.enabled,
+				trigger: d.triggerKind === "interval"
+					? { kind: "interval", minutes: Number(d.intervalMinutes) }
+					: { kind: "daily", time: d.dailyTime },
+			};
+			if (!d.steps.length) {
+				if (!d.scriptPath.trim()) throw new Error("请选择脚本或粘贴路径");
+				return { ...payload, scriptPath: d.scriptPath.trim(), timeoutSeconds: Math.round(Number(d.timeoutMinutes) * 60) };
+			}
+			payload.steps = d.steps.map((step) => ({
+				command: step.command, cwd: step.cwd,
+				args: step.originalArgs?.join("\n") === step.argsText ? step.originalArgs
+					: step.argsText ? step.argsText.split(/\r?\n/) : [],
+				timeoutSeconds: Number(step.timeoutSeconds),
+			}));
+			return payload;
+		}
+
+		function scheduleTimeout(d, value) {
+			const steps = d.steps.slice();
+			if (steps.length) steps[0] = { ...steps[0], timeoutSeconds: String(Math.round(Number(value) * 60)) };
+			return { ...d, timeoutMinutes: value, steps };
+		}
+
+		function collapseScheduleSteps(d) {
+			if (d.steps.length !== 1) return d;
+			const step = d.steps[0];
+			const minutes = Number(step.timeoutSeconds) / 60;
+			const timeoutMinutes = Number.isFinite(minutes) ? String(Number(minutes.toFixed(3))) : "";
+			const original = d.initialStep;
+			const unchanged = original && ["command", "argsText", "cwd"].every((key) => original[key] === step[key]);
+			return { ...d, timeoutMinutes, steps: d.isNew && unchanged ? [] : d.steps };
+		}
+
+		const runLabels = { running: "运行中", success: "成功", skipped: "已跳过", failed: "失败", interrupted: "已中断", timeout: "超时" };
 
 		function SchedulesView({ initialData = null } = {}) {
 			const [data, setData] = react.useState(initialData);
@@ -9272,6 +9333,7 @@ window.__ModuleLoader__.load({
 			const [saving, setSaving] = react.useState(false);
 			const [runsOpenId, setRunsOpenId] = react.useState("");
 			const [runsMap, setRunsMap] = react.useState({});
+			const [runsError, setRunsError] = react.useState("");
 			const [expandedRunId, setExpandedRunId] = react.useState("");
 
 			const localTz = (() => {
@@ -9282,10 +9344,16 @@ window.__ModuleLoader__.load({
 				}
 			})();
 
+			const listPending = react.useRef(false);
+			const listSeq = react.useRef(0);
+			const runsSeq = react.useRef(0);
 			const loadList = react.useCallback(async (silent = false) => {
+				const seq = ++listSeq.current;
+				listPending.current = true;
 				if (!silent) setLoading(true);
 				try {
 					const res = await fetchJson(API.schedules);
+					if (seq !== listSeq.current) return;
 					if (res && res.ok !== false) {
 						setData(res);
 						setError("");
@@ -9293,34 +9361,46 @@ window.__ModuleLoader__.load({
 						setError((res && res.error) || "读取定时任务失败");
 					}
 				} catch (err) {
-					setError((err && err.message) || String(err));
+					if (seq === listSeq.current) setError((err && err.message) || String(err));
 				} finally {
-					if (!silent) setLoading(false);
+					if (seq === listSeq.current) {
+						listPending.current = false;
+						setLoading(false);
+					}
 				}
 			}, []);
 
 			const loadRuns = react.useCallback(async (jobId) => {
+				const seq = ++runsSeq.current;
 				if (!jobId) return;
 				try {
 					const res = await fetchJson(`${API.schedulesRuns}?id=${encodeURIComponent(jobId)}&limit=20`);
-					if (res && res.ok !== false && Array.isArray(res.runs)) {
+					if (seq === runsSeq.current && res && res.ok !== false && Array.isArray(res.runs)) {
+						setRunsError("");
 						setRunsMap((prev) => ({ ...prev, [jobId]: res.runs }));
 					}
 				} catch (err) {
-					notify.error((err && err.message) || String(err));
+					if (seq === runsSeq.current) setRunsError(err.message || "读取运行记录失败");
 				}
 			}, []);
 
 			react.useEffect(() => {
 				if (!initialData) void loadList(false);
+				return () => { listSeq.current++; runsSeq.current++; };
+			}, [initialData, loadList]);
+
+			const paused = Boolean(editing || picking || saving || workingId);
+			react.useEffect(() => {
+				if (paused) return;
 				const t = setInterval(() => {
-					void loadList(true);
+					if (!listPending.current) void loadList(true);
 				}, 4000);
 				return () => clearInterval(t);
-			}, [initialData, loadList]);
+			}, [paused, loadList]);
 
 			react.useEffect(() => {
 				if (runsOpenId) void loadRuns(runsOpenId);
+				return () => { runsSeq.current++; };
 			}, [runsOpenId, data, loadRuns]);
 
 			const blankDraft = () => ({
@@ -9336,33 +9416,12 @@ window.__ModuleLoader__.load({
 				steps: [],
 			});
 
-			const draftFromJob = (job) => {
-				const steps = Array.isArray(job.steps) ? job.steps : [];
-				const firstTimeout = steps[0] && Number(steps[0].timeoutSeconds) > 0 ? Math.max(1, Math.round(Number(steps[0].timeoutSeconds) / 60)) : 30;
-				return {
-					isNew: false,
-					id: job.id || "",
-					name: job.name || "",
-					enabled: job.enabled !== false,
-					scriptPath: "",
-					timeoutMinutes: String(firstTimeout),
-					triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
-					dailyTime: (job.trigger && job.trigger.time) || "20:00",
-					intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
-					steps: (steps.length ? steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
-						command: s.command || "",
-						argsText: Array.isArray(s.args) ? s.args.join("\n") : "",
-						cwd: s.cwd || "",
-						timeoutSeconds: String(s.timeoutSeconds ?? 1800),
-					})),
-				};
-			};
-
-			const handlePickFile = async () => {
+			const handlePickFile = async (expand = false) => {
+				if (picking || saving) return;
 				setPicking(true);
 				setFormError("");
 				try {
-					const res = await fetchJson(API.schedulesPick, {});
+					const res = await fetchJson(API.schedulesPick, expand ? { scriptPath: editing.scriptPath } : {});
 					if (!res || res.ok === false) {
 						setFormError((res && res.error) || "打开文件选择框失败");
 						return;
@@ -9375,16 +9434,18 @@ window.__ModuleLoader__.load({
 									command: res.step.command || "",
 									argsText: Array.isArray(res.step.args) ? res.step.args.join("\n") : "",
 									cwd: res.step.cwd || "",
-									timeoutSeconds: String((Number(d.timeoutMinutes) || 30) * 60),
+									timeoutSeconds: String(Math.round(Number(d.timeoutMinutes) * 60)),
 								}
 							: null;
 						return {
 							...d,
 							scriptPath: res.path,
 							name: d.name.trim() ? d.name : res.suggestedName || d.name,
-							steps: nextStep ? [nextStep] : d.steps,
+							initialStep: expand ? nextStep : null,
+							steps: expand && nextStep ? [nextStep] : d.steps,
 						};
 					});
+					if (expand) setAdvOpen(true);
 				} catch (err) {
 					setFormError((err && err.message) || String(err));
 				} finally {
@@ -9393,33 +9454,11 @@ window.__ModuleLoader__.load({
 			};
 
 			const handleSaveForm = async () => {
-				if (!editing) return;
+				if (!editing || picking || saving) return;
 				setFormError("");
 				setSaving(true);
 				try {
-					const useSimpleScript = editing.isNew && !advOpen && editing.scriptPath.trim();
-					const timeoutSecs = Math.max(1, Math.min(86400, Math.round((Number(editing.timeoutMinutes) || 30) * 60)));
-					const payload = {
-						...(editing.id ? { id: editing.id } : {}),
-						name: editing.name,
-						enabled: editing.enabled,
-						trigger:
-							editing.triggerKind === "interval"
-								? { kind: "interval", minutes: Number(editing.intervalMinutes) }
-								: { kind: "daily", time: editing.dailyTime },
-						...(useSimpleScript
-							? { scriptPath: editing.scriptPath.trim(), timeoutSeconds: timeoutSecs }
-							: {
-									steps: (editing.steps.length ? editing.steps : [{ command: "", argsText: "", cwd: "", timeoutSeconds: String(timeoutSecs) }]).map((s) => ({
-										command: s.command,
-										args: String(s.argsText || "")
-											.split(/\r?\n/)
-											.filter((line) => line !== ""),
-										cwd: s.cwd,
-										timeoutSeconds: Number(s.timeoutSeconds) || timeoutSecs,
-									})),
-								}),
-					};
+					const payload = schedulePayload(editing);
 					const res = await fetchJson(API.schedulesSave, { job: payload });
 					if (!res || res.ok === false) {
 						setFormError((res && res.error) || "保存失败");
@@ -9440,7 +9479,7 @@ window.__ModuleLoader__.load({
 				setWorkingId(job.id);
 				try {
 					await fetchJson(API.schedulesSave, {
-						job: { id: job.id, name: job.name, enabled: nextEnabled, trigger: job.trigger, steps: job.steps },
+						job: { id: job.id, enabled: nextEnabled },
 					});
 					notify.success(nextEnabled ? `已启用「${job.name}」` : `已停用「${job.name}」`);
 					await loadList(true);
@@ -9455,10 +9494,11 @@ window.__ModuleLoader__.load({
 				setWorkingId(job.id);
 				try {
 					await fetchJson(API.schedulesRun, { id: job.id });
-					notify.success(`已触发「${job.name}」立即运行`);
+					notify.success(`已启动「${job.name}」`);
+					setRunsError("");
+					setExpandedRunId("");
 					setRunsOpenId(job.id);
 					await loadList(true);
-					await loadRuns(job.id);
 				} catch (err) {
 					notify.error((err && err.message) || String(err));
 				} finally {
@@ -9498,7 +9538,7 @@ window.__ModuleLoader__.load({
 				border: `1px solid ${T.border.base}`,
 				background: T.color.bgBase,
 				color: T.color.text,
-				outline: "none",
+				minWidth: 0,
 				boxSizing: "border-box",
 				width: "100%",
 			};
@@ -9526,8 +9566,8 @@ window.__ModuleLoader__.load({
 			const renderEditorBody = () => {
 				if (!editing) return null;
 				return h(
-					"div",
-					{ style: { display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: editing.isNew ? 0 : T.space[3], borderTop: editing.isNew ? "none" : `1px solid ${T.border.subtle}` } },
+					"fieldset",
+					{ disabled: saving || picking, style: { minWidth: 0, padding: 0, margin: 0, border: 0, display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: editing.isNew ? 0 : T.space[3], borderTop: editing.isNew ? "none" : `1px solid ${T.border.subtle}` } },
 					formError
 						? h(
 								"div",
@@ -9545,19 +9585,19 @@ window.__ModuleLoader__.load({
 								formError,
 							)
 						: null,
-					// 新建模式：一行选文件，零门槛！
-					editing.isNew
+					// 展开为步骤后，以步骤为准。
+					!editing.steps.length
 						? h(
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
-								h("span", { style: fieldLabel }, "选择要定时运行的脚本或程序"),
+								h("span", { style: fieldLabel }, "脚本或程序"),
 								h(
 									"div",
 									{ style: { ...row, gap: T.space[2] } },
 									h("input", {
 										type: "text",
-										placeholder: "点击右侧「浏览文件…」直接点选，或粘贴 .py / .js / .ps1 / .exe 路径",
-										value: editing.scriptPath,
+										placeholder: "粘贴文件路径",
+										value: editing.scriptPath, disabled: picking,
 										style: { ...fieldInput, flex: 1 },
 										onChange: (e) => setEditing((d) => ({ ...d, scriptPath: e.target.value })),
 									}),
@@ -9578,14 +9618,14 @@ window.__ModuleLoader__.load({
 					// 核心字段：任务名称 + 触发方式
 					h(
 						"div",
-						{ style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: T.space[4], alignItems: "end" } },
+						{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: T.space[4], alignItems: "end" } },
 						h(
 							"label",
 							{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
 							h("span", { style: fieldLabel }, "任务名称"),
 							h("input", {
 								type: "text",
-								placeholder: "选完文件会自动填，也可自定义名称",
+								placeholder: "例如，每晚备份",
 								value: editing.name,
 								style: fieldInput,
 								onChange: (e) => setEditing((d) => ({ ...d, name: e.target.value })),
@@ -9631,18 +9671,19 @@ window.__ModuleLoader__.load({
 									}),
 									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟执行一次"),
 								),
-						editing.isNew
+						!advOpen && editing.steps.length <= 1
 							? h(
 									"div",
 									{ style: { ...row, gap: T.space[2] } },
 									h("span", { style: fieldLabel }, "超时"),
 									h("input", {
 										type: "number",
-										min: 1,
+										min: 1 / 60,
 										max: 1440,
+										step: "any",
 										value: editing.timeoutMinutes,
 										style: { ...fieldInput, width: "86px" },
-										onChange: (e) => setEditing((d) => ({ ...d, timeoutMinutes: e.target.value })),
+										onChange: (e) => setEditing((d) => scheduleTimeout(d, e.target.value)),
 									}),
 									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟"),
 								)
@@ -9656,21 +9697,25 @@ window.__ModuleLoader__.load({
 							"button",
 							withFocus({
 								type: "button",
-								style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.textTertiary, paddingLeft: 0 },
+								style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.textTertiary, paddingLeft: 0 }, disabled: picking, "aria-expanded": advOpen,
 								onClick: () => {
 									if (!advOpen && editing.steps.length === 0) {
-										setEditing((d) => ({ ...d, steps: [{ command: "", argsText: "", cwd: "", timeoutSeconds: String((Number(d.timeoutMinutes) || 30) * 60) }] }));
+										if (editing.scriptPath.trim()) return void handlePickFile(true);
+										const initialStep = { command: "", argsText: "", cwd: "", timeoutSeconds: String(Math.round(Number(editing.timeoutMinutes) * 60)) };
+										setEditing((d) => ({ ...d, initialStep, steps: [initialStep] }));
+									} else if (advOpen) {
+										setEditing(collapseScheduleSteps);
 									}
 									setAdvOpen((v) => !v);
 								},
 							}),
-							advOpen ? "▾ 收起高级设置（解释器 / 参数 / 多步骤）" : "▸ 高级设置（自定义解释器、参数或多步串行）",
+							advOpen ? "▾ 收起步骤" : editing.steps.length ? `▸ 编辑步骤（${editing.steps.length}）` : "▸ 高级设置 · 执行步骤",
 						),
 						h(
 							"div",
 							{ style: { ...row, gap: T.space[2] } },
-							h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => { setEditing(null); setAdvOpen(false); } }), "取消"),
-							h("button", withFocus({ type: "button", style: primaryBtn, disabled: saving, onClick: () => void handleSaveForm() }), saving ? "保存中…" : "保存"),
+							h("button", withFocus({ type: "button", style: ghostBtn, disabled: picking || saving, onClick: () => { setEditing(null); setAdvOpen(false); } }), "取消"),
+							h("button", withFocus({ type: "button", style: primaryBtn, disabled: saving || picking, onClick: () => void handleSaveForm() }), saving ? "保存中…" : "保存"),
 						),
 					),
 					// 专家模式（仅主动展开才显示）
@@ -9681,7 +9726,7 @@ window.__ModuleLoader__.load({
 								h(
 									"div",
 									{ style: { ...row, justifyContent: "space-between" } },
-									h("span", { style: fieldLabel }, `执行步骤（${editing.steps.length} 步，串行）`),
+									h("span", { style: fieldLabel }, `依次运行 · ${editing.steps.length} 步`),
 									editing.steps.length < 10
 										? h(
 												"button",
@@ -9753,7 +9798,7 @@ window.__ModuleLoader__.load({
 										),
 										h(
 											"div",
-											{ style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) 150px", gap: T.space[3] } },
+											{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))", gap: T.space[3] } },
 											h(
 												"label",
 												{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
@@ -9792,7 +9837,7 @@ window.__ModuleLoader__.load({
 				"div",
 				{
 					"data-dsh-schedules-view": "",
-					style: { width: "100%", display: "flex", flexDirection: "column", gap: T.space[5] },
+					style: { width: "100%", minWidth: 0, overflowWrap: "anywhere", display: "flex", flexDirection: "column", gap: T.space[5] },
 				},
 				// 标题栏
 				h(
@@ -9802,13 +9847,14 @@ window.__ModuleLoader__.load({
 						"div",
 						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
 						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "定时脚本"),
-						h("span", { style: muted }, "选一个本地脚本，定好时间，到点自动运行（零模型开销）"),
+						h("span", { style: muted }, "可以直接选本地脚本，也可以请助手帮你写脚本、设好运行时间。"),
 					),
 					h(
 						"button",
 						withFocus({
 							type: "button",
 							style: primaryBtn,
+							disabled: Boolean(editing || workingId),
 							onClick: () => {
 								setFormError("");
 								setAdvOpen(false);
@@ -9829,7 +9875,7 @@ window.__ModuleLoader__.load({
 								"div",
 								{ style: { ...row, justifyContent: "space-between" } },
 								h("strong", { style: { fontSize: T.font.md } }, "新建定时脚本"),
-								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => { setEditing(null); setAdvOpen(false); } }), "关闭"),
+								h("button", withFocus({ type: "button", style: ghostBtn, disabled: picking || saving, onClick: () => { setEditing(null); setAdvOpen(false); } }), "关闭"),
 							),
 							renderEditorBody(),
 						)
@@ -9839,15 +9885,7 @@ window.__ModuleLoader__.load({
 				loading && !data
 					? h(UiSkeleton, { lines: 4 })
 					: jobs.length === 0
-						? h(UiEmptyState, {
-								message: "还没有定时脚本任务。点右上角「+ 新建任务」选一个本地脚本即可。",
-								actionLabel: "+ 新建任务",
-								onAction: () => {
-									setFormError("");
-									setAdvOpen(false);
-									setEditing(blankDraft());
-								},
-							})
+						? editing || error ? null : h(UiEmptyState, { message: "还没有定时脚本。请保持 DSH 运行，任务才能按时执行。" })
 						: h(
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
@@ -9856,7 +9894,7 @@ window.__ModuleLoader__.load({
 									const isEditingThis = Boolean(editing && !editing.isNew && editing.id === job.id);
 									const isRunsOpen = runsOpenId === job.id;
 									const jobRuns = Array.isArray(runsMap[job.id]) ? runsMap[job.id] : [];
-									const busy = workingId === job.id;
+									const busy = Boolean(workingId || editing);
 									const steps = Array.isArray(job.steps) ? job.steps : [];
 									const cmdSummary = steps.map(summarizeStepCommand).join("  →  ");
 									const totalTimeout = steps.reduce((sum, s) => sum + (Number(s.timeoutSeconds) || 0), 0);
@@ -9904,7 +9942,8 @@ window.__ModuleLoader__.load({
 													withFocus({
 														type: "button",
 														style: ghostBtn,
-														onClick: () => setRunsOpenId(isRunsOpen ? "" : job.id),
+														"aria-expanded": isRunsOpen,
+														onClick: () => { setRunsError(""); setExpandedRunId(""); setRunsOpenId(isRunsOpen ? "" : job.id); },
 													}),
 													isRunsOpen ? "收起记录" : "运行记录",
 												),
@@ -9913,14 +9952,14 @@ window.__ModuleLoader__.load({
 													withFocus({
 														type: "button",
 														style: { ...ghostBtn, color: isEditingThis ? T.palette.accent : undefined },
-														disabled: busy,
+														disabled: busy && (!isEditingThis || saving || picking),
 														onClick: () => {
 															setFormError("");
 															setAdvOpen(false);
 															setEditing(isEditingThis ? null : draftFromJob(job));
 														},
 													}),
-													isEditingThis ? "收起" : "编辑",
+													isEditingThis ? "取消编辑" : "编辑",
 												),
 												h(ConfirmButton, {
 													label: "删除",
@@ -9963,10 +10002,10 @@ window.__ModuleLoader__.load({
 											),
 											h(
 												"span",
-												{ style: { color: T.color.textTertiary, flexShrink: 0 } },
-												`下次：${formatScheduleNextRun(job.nextRun, job.enabled)} · 超时 ${formatTimeoutLabel(totalTimeout)}` +
+												{ style: { color: T.color.textTertiary, minWidth: 0 } },
+												`下次 ${formatScheduleNextRun(job.nextRun, job.enabled)} · 超时 ${formatTimeoutLabel(totalTimeout)}` +
 													(job.lastRun
-														? ` · 上次 ${formatRelativeTime(job.lastRun.startedAt)}（${formatDurationMs(job.lastRun.startedAt, job.lastRun.endedAt)}，exit ${job.lastRun.exitCode ?? "-"}）`
+														? ` · 上次 ${formatRelativeTime(job.lastRun.startedAt)}（${formatDurationMs(job.lastRun.startedAt, job.lastRun.endedAt)}，退出码 ${job.lastRun.exitCode ?? "-"}）`
 														: ""),
 											),
 										),
@@ -9975,8 +10014,10 @@ window.__ModuleLoader__.load({
 											? h(
 													"div",
 													{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2] } },
-													jobRuns.length === 0
-														? h("div", { style: muted }, "暂无运行记录，可点上方「立即运行」测试一次。")
+													runsError ? h("div", { style: muted }, runsError)
+													: !runsMap[job.id] ? h(UiSkeleton, { lines: 2 })
+													: jobRuns.length === 0
+														? h("div", { style: muted }, "还没有运行记录。")
 														: jobRuns.map((run) => {
 																const isExp = expandedRunId === run.id;
 																return h(
@@ -10015,7 +10056,7 @@ window.__ModuleLoader__.load({
 																		h(
 																			"span",
 																			null,
-																			`${isExp ? "▾" : "▸"} ${formatTime(run.startedAt)} · ${run.trigger === "manual" ? "手动" : "计划"} · ${run.status}${run.exitCode !== null && run.exitCode !== undefined ? ` (exit ${run.exitCode})` : ""}`,
+																			`${isExp ? "▾" : "▸"} ${formatTime(run.startedAt)} · ${run.trigger === "manual" ? "手动" : "计划"} · ${runLabels[run.status] || run.status}${run.exitCode !== null && run.exitCode !== undefined ? ` (退出码 ${run.exitCode})` : ""}`,
 																		),
 																		h("span", { style: muted }, formatDurationMs(run.startedAt, run.endedAt)),
 																	),
@@ -10030,7 +10071,7 @@ window.__ModuleLoader__.load({
 																						h(
 																							"div",
 																							{ style: { fontSize: T.font.xs, color: T.color.textSecondary } },
-																							`${summarizeStepCommand(st)} · ${st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (exit ${st.exitCode})` : ""}`,
+																							`${summarizeStepCommand(st)} · ${runLabels[st.status] || st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (退出码 ${st.exitCode})` : ""}`,
 																						),
 																						st.stdoutTail ? h("pre", { style: monoBox }, st.stdoutTail) : null,
 																						st.stderrTail ? h("pre", { style: { ...monoBox, borderLeft: `3px solid ${T.color.danger}` } }, st.stderrTail) : null,
@@ -10079,7 +10120,7 @@ window.__ModuleLoader__.load({
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
 								h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "心跳"),
-								h("span", { style: muted }, "按门禁与约定时间唤醒会话，防重复触发"),
+								h("span", { style: muted }, "按约定时间唤醒会话，自动跳过重复提醒。"),
 							),
 							h(HeartbeatPanel, null),
 						),
@@ -12923,7 +12964,7 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, SchedulesView, formatScheduleTrigger, formatScheduleNextRun, scheduleStatusMeta, formatDurationMs, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
+		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, SchedulesView, collapseScheduleSteps, draftFromJob, schedulePayload, scheduleTimeout, formatScheduleTrigger, formatScheduleNextRun, scheduleStatusMeta, formatDurationMs, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
 		return module.exports;
 	},
 });

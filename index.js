@@ -48,7 +48,7 @@ import { createLocalHrrEmbedder, LOCAL_HRR_MODEL } from './src/local-embedder.js
 import { createVectorStore } from './src/vector-store.js';
 import { createGraphRag } from './src/graph-rag.js';
 import { createPrefetcher } from './src/prefetch.js';
-import { createExtractor, isInjectedContextText } from './src/extractor.js';
+import { createExtractor, stripInjectedBlocks } from './src/extractor.js';
 import { createReflector } from './src/reflect.js';
 import { createRuminator } from './src/ruminate.js';
 import { createGatewayBridge } from './src/gateway/bridge.js';
@@ -849,8 +849,8 @@ export function apply(ctx, config = {}) {
         if (type === 'turn/start' || type === 'user/message') {
           const d = event?.data || {};
           if (d.isInternal || d.internal || d.source === 'heartbeat' || d.source === 'system') return;
-          const text = extractEventText(event);
-          if (text && !isInjectedContextText(text)) {
+          const text = stripInjectedBlocks(extractEventText(event));
+          if (text) {
             const prev = buf[buf.length - 1];
             if (!prev || prev.role !== 'user' || prev.content !== text) {
               buf.push({ role: 'user', content: text });

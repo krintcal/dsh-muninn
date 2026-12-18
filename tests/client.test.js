@@ -1044,3 +1044,21 @@ test("Gateway keeps Telegram credentials separate from WeChat and shared edits",
 	state[1] = "telegram";
 	assert.equal(control(render(), "Telegram 消息通道").props.checked, true);
 });
+
+test("定时脚本保留秒数和原始参数，收起步骤后仍保存多步配置", async () => {
+	const { SchedulesView, collapseScheduleSteps, draftFromJob, scheduleTimeout, schedulePayload } = (await loadBundle()).factory(requireStub(fakeReact())).__test;
+	const steps = [
+		{ command: "node", args: ["", "a\nb"], cwd: "", timeoutSeconds: 73 },
+		{ command: "next", args: [], cwd: "", timeoutSeconds: 45 },
+	];
+	const d = draftFromJob({ id: "a", name: "备份", steps });
+	assert.deepEqual(schedulePayload(d).steps, steps);
+	const changed = scheduleTimeout({ ...d, isNew: true, scriptPath: "old.js" }, "2.5");
+	const simple = { ...changed, initialStep: d.steps[0], steps: [changed.steps[0]] };
+	assert.equal(collapseScheduleSteps(simple).steps.length, 0);
+	assert.equal(schedulePayload(collapseScheduleSteps(simple)).timeoutSeconds, 150);
+	const edited = { ...simple, steps: [{ ...simple.steps[0], argsText: "custom" }] };
+	assert.deepEqual(schedulePayload(collapseScheduleSteps(edited)).steps[0].args, ["custom"]);
+	assert.deepEqual(schedulePayload(collapseScheduleSteps(changed)).steps, [{ ...steps[0], timeoutSeconds: 150 }, steps[1]]);
+	assert.match(JSON.stringify(SchedulesView({ initialData: { jobs: [] } })), /助手帮你写脚本/);
+});
