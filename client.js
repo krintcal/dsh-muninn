@@ -9873,6 +9873,43 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		function HeartbeatHubView() {
+			const initSub = storageGet("dsh-muninn:hb-subtab", "heartbeat");
+			const [subTab, setSubTab] = react.useState(initSub === "schedules" ? "schedules" : "heartbeat");
+			return h(
+				"div",
+				{ className: "dmn-fade", style: { maxWidth: "780px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] } },
+				h(
+					"div",
+					{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+					h(UiSegmented, {
+						options: [
+							{ id: "heartbeat", label: "心跳" },
+							{ id: "schedules", label: "定时脚本" },
+						],
+						value: subTab,
+						onChange: (next) => {
+							storageSet("dsh-muninn:hb-subtab", next);
+							setSubTab(next);
+						},
+					}),
+				),
+				subTab === "schedules"
+					? h(SchedulesView, null)
+					: h(
+							"div",
+							{ style: { display: "flex", flexDirection: "column", gap: T.space[6] } },
+							h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+								h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "心跳"),
+								h("span", { style: muted }, "按门禁与约定时间唤醒会话，防重复触发"),
+							),
+							h(HeartbeatPanel, null),
+						),
+			);
+		}
+
 		function PanelPage() {
 			const [state, setState] = react.useState(null);
 			const [error, setError] = react.useState("");
@@ -10249,7 +10286,6 @@ window.__ModuleLoader__.load({
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "skills"), onClick: () => setMainView("skills") }), "技能"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "gateway"), onClick: () => setMainView("gateway") }), "连接"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "heartbeat"), onClick: () => setMainView("heartbeat") }), "心跳"),
-							h("button", withFocus({ type: "button", style: navBtn(mainView === "schedules"), onClick: () => setMainView("schedules") }), "定时"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "system"), onClick: () => { setSettingsTabHint("memory"); setMainView("system"); } }), "设置"),
 						),
 					),
@@ -10404,22 +10440,8 @@ window.__ModuleLoader__.load({
 				mainView === "skills" ? h(SkillsView, null) : null,
 				// 视图 6：多平台 IM 连接管理
 				mainView === "gateway" ? h(GatewayView, null) : null,
-				// 视图 7：独立心跳期待控制台
-				mainView === "heartbeat"
-					? h(
-							"div",
-							{ className: "dmn-fade", style: { maxWidth: "740px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[6] } },
-							h(
-								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
-								h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "心跳"),
-								h("span", { style: muted }, "按门禁与约定时间唤醒会话，防重复触发"),
-							),
-							h(HeartbeatPanel, null),
-						)
-					: null,
-				// 视图 8：零模型定时脚本
-				mainView === "schedules" ? h(SchedulesView, null) : null,
+				// 视图 7：心跳与定时脚本中心（子栏切换：心跳 | 定时脚本）
+				mainView === "heartbeat" ? h(HeartbeatHubView, null) : null,
 				// 视图 4：设置（热生效设置表单 + 引擎维护 + 精简同步）
 				mainView === "system"
 					? h(SettingsView, {
