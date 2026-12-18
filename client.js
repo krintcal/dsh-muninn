@@ -9227,12 +9227,33 @@ window.__ModuleLoader__.load({
 			return `${m}m ${rem}s`;
 		}
 
+		function summarizeStepCommand(step) {
+			if (!step || !step.command) return "未配置命令";
+			const baseCmd = String(step.command).split(/[\\/]/).pop() || step.command;
+			const args = Array.isArray(step.args) ? step.args : [];
+			const scriptArg = [...args].reverse().find((a) => /\.(py|js|mjs|cjs|ps1|bat|cmd|exe|sh)$/i.test(a));
+			if (scriptArg) {
+				const scriptName = String(scriptArg).split(/[\\/]/).pop();
+				return `${baseCmd} → ${scriptName}`;
+			}
+			const preview = args.length ? ` ${args.slice(0, 2).join(" ")}${args.length > 2 ? " …" : ""}` : "";
+			return `${baseCmd}${preview}`;
+		}
+
+		function formatTimeoutLabel(secs) {
+			const n = Number(secs) || 0;
+			if (n <= 0) return "--";
+			if (n < 60) return `${n} 秒`;
+			if (n % 60 === 0) return `${n / 60} 分钟`;
+			return `${Math.round(n / 60)} 分钟`;
+		}
+
 		function SchedulesView({ initialData = null } = {}) {
 			const [data, setData] = react.useState(initialData);
 			const [loading, setLoading] = react.useState(!initialData);
 			const [error, setError] = react.useState("");
 			const [workingId, setWorkingId] = react.useState("");
-			const [editing, setEditing] = react.useState(null); // null | draft object
+			const [editing, setEditing] = react.useState(null);
 			const [formError, setFormError] = react.useState("");
 			const [saving, setSaving] = react.useState(false);
 			const [runsOpenId, setRunsOpenId] = react.useState("");
@@ -9312,6 +9333,30 @@ window.__ModuleLoader__.load({
 					timeoutSeconds: String(s.timeoutSeconds ?? 1800),
 				})),
 			});
+
+			const applyStepPreset = (idx, kind) => {
+				setEditing((d) => ({
+					...d,
+					steps: d.steps.map((x, i) => {
+						if (i !== idx) return x;
+						if (kind === "python") {
+							return {
+								...x,
+								command: x.command || "python",
+								argsText: x.argsText || "-X\nutf8\n你的脚本路径.py",
+							};
+						}
+						if (kind === "node") {
+							return {
+								...x,
+								command: x.command || "node",
+								argsText: x.argsText || "你的脚本路径.mjs",
+							};
+						}
+						return x;
+					}),
+				}));
+			};
 
 			const handleSaveForm = async () => {
 				if (!editing) return;
@@ -9412,7 +9457,7 @@ window.__ModuleLoader__.load({
 			const fieldInput = {
 				font: "inherit",
 				fontSize: T.font.sm,
-				padding: `${T.space[2]} ${T.space[3]}`,
+				padding: `${T.space[2]} ${T.space[4]}`,
 				borderRadius: T.radius.md,
 				border: `1px solid ${T.border.base}`,
 				background: T.color.bgBase,
@@ -9421,10 +9466,15 @@ window.__ModuleLoader__.load({
 				boxSizing: "border-box",
 				width: "100%",
 			};
+			const fieldLabel = {
+				fontSize: T.font.xs,
+				color: T.color.textSecondary,
+				fontWeight: 500,
+			};
 			const monoBox = {
 				margin: T.space[0],
-				padding: `${T.space[2]} ${T.space[3]}`,
-				borderRadius: T.radius.sm,
+				padding: `${T.space[3]} ${T.space[4]}`,
+				borderRadius: T.radius.md,
 				background: T.color.bgBase,
 				border: `1px solid ${T.border.subtle}`,
 				fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
@@ -9442,19 +9492,18 @@ window.__ModuleLoader__.load({
 			return h(
 				"div",
 				{
-					className: "dmn-fade",
 					"data-dsh-schedules-view": "",
-					style: { maxWidth: "780px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[6] },
+					style: { width: "100%", display: "flex", flexDirection: "column", gap: T.space[5] },
 				},
-				// 顶部栏
+				// 标题栏
 				h(
 					"div",
-					{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+					{ style: { ...row, justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: T.space[3] } },
 					h(
 						"div",
 						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
-						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "定时"),
-						h("span", { style: muted }, "到点直接在 DSH 宿主里跑脚本，不经过模型"),
+						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "定时脚本"),
+						h("span", { style: muted }, "到点直接在 DSH 宿主里运行本地脚本，零模型开销"),
 					),
 					h(
 						"button",
@@ -9466,21 +9515,21 @@ window.__ModuleLoader__.load({
 								setEditing(blankDraft());
 							},
 						}),
-						"新建任务",
+						"+ 新建任务",
 					),
 				),
 				error ? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, error) : null,
 
-				// 新建 / 编辑表单
+				// 新建 / 编辑表单（带清晰字段标签与模板快捷填充）
 				editing
 					? h(
 							"section",
-							{ style: cardBox },
+							{ style: { ...cardBox, border: `1px solid ${T.mindmap.accentBorder}` } },
 							h(
 								"div",
 								{ style: { ...row, justifyContent: "space-between" } },
-								h("strong", { style: { fontSize: T.font.md } }, editing.id ? "编辑定时任务" : "新建定时任务"),
-								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditing(null) }), "取消"),
+								h("strong", { style: { fontSize: T.font.md } }, editing.id ? `编辑任务 · ${editing.name || "未命名"}` : "新建定时脚本"),
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditing(null) }), "关闭"),
 							),
 							formError
 								? h(
@@ -9499,16 +9548,17 @@ window.__ModuleLoader__.load({
 										formError,
 									)
 								: null,
+							// 基本信息：名称 + 启用开关
 							h(
 								"div",
-								{ style: { display: "grid", gridTemplateColumns: "1fr auto", gap: T.space[3], alignItems: "end" } },
+								{ style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: T.space[4], alignItems: "end" } },
 								h(
 									"label",
-									{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
-									"任务名称",
+									{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+									h("span", { style: fieldLabel }, "任务名称"),
 									h("input", {
 										type: "text",
-										placeholder: "例如：游戏日常",
+										placeholder: "例如：明日方舟日常 (MAA)",
 										value: editing.name,
 										style: fieldInput,
 										onChange: (e) => setEditing((d) => ({ ...d, name: e.target.value })),
@@ -9516,39 +9566,26 @@ window.__ModuleLoader__.load({
 								),
 								h(UiSwitch, {
 									checked: editing.enabled,
-									label: "启用",
+									label: "启用调度",
 									onChange: (v) => setEditing((d) => ({ ...d, enabled: v })),
 								}),
 							),
-							// 触发方式
+							// 触发时间：分段按钮 + 时间/分钟输入
 							h(
 								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[2], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}` } },
 								h(
 									"div",
-									{ style: { ...row, gap: T.space[4], flexWrap: "wrap" } },
-									h(
-										"label",
-										{ style: { ...row, gap: T.space[2], fontSize: T.font.sm, cursor: "pointer" } },
-										h("input", {
-											type: "radio",
-											name: "dmn-sched-kind",
-											checked: editing.triggerKind === "daily",
-											onChange: () => setEditing((d) => ({ ...d, triggerKind: "daily" })),
-										}),
-										"每天固定时间",
-									),
-									h(
-										"label",
-										{ style: { ...row, gap: T.space[2], fontSize: T.font.sm, cursor: "pointer" } },
-										h("input", {
-											type: "radio",
-											name: "dmn-sched-kind",
-											checked: editing.triggerKind === "interval",
-											onChange: () => setEditing((d) => ({ ...d, triggerKind: "interval" })),
-										}),
-										"每隔 N 分钟",
-									),
+									{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+									h("span", { style: fieldLabel }, "触发计划"),
+									h(UiSegmented, {
+										options: [
+											{ id: "daily", label: "每天固定时间" },
+											{ id: "interval", label: "每隔 N 分钟" },
+										],
+										value: editing.triggerKind,
+										onChange: (v) => setEditing((d) => ({ ...d, triggerKind: v })),
+									}),
 								),
 								editing.triggerKind === "daily"
 									? h(
@@ -9557,10 +9594,10 @@ window.__ModuleLoader__.load({
 											h("input", {
 												type: "time",
 												value: editing.dailyTime,
-												style: { ...fieldInput, width: "140px" },
+												style: { ...fieldInput, width: "148px" },
 												onChange: (e) => setEditing((d) => ({ ...d, dailyTime: e.target.value })),
 											}),
-											h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `按本机时区（${localTz}），DSH 未运行时错过的点不补跑`),
+											h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `本机时区（${localTz}）· DSH 关闭期间错过的点不补跑`),
 										)
 									: h(
 											"div",
@@ -9570,20 +9607,20 @@ window.__ModuleLoader__.load({
 												min: 1,
 												max: 10080,
 												value: editing.intervalMinutes,
-												style: { ...fieldInput, width: "140px" },
+												style: { ...fieldInput, width: "148px" },
 												onChange: (e) => setEditing((d) => ({ ...d, intervalMinutes: e.target.value })),
 											}),
 											h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟（1 ～ 10080）"),
 										),
 							),
-							// 步骤列表
+							// 执行步骤
 							h(
 								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}` } },
 								h(
 									"div",
-									{ style: { ...row, justifyContent: "space-between" } },
-									h("strong", { style: { fontSize: T.font.sm } }, `执行步骤（串行，${editing.steps.length}/10）`),
+									{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
+									h("span", { style: fieldLabel }, `执行命令（${editing.steps.length} 步，按顺序执行）`),
 									editing.steps.length < 10
 										? h(
 												"button",
@@ -9596,7 +9633,7 @@ window.__ModuleLoader__.load({
 															steps: [...d.steps, { command: "", argsText: "", cwd: "", timeoutSeconds: "1800" }],
 														})),
 												}),
-												"+ 添加步骤",
+												"+ 添加下一步",
 											)
 										: null,
 								),
@@ -9606,7 +9643,7 @@ window.__ModuleLoader__.load({
 										{
 											key: `step-${idx}`,
 											style: {
-												padding: T.space[4],
+												padding: `${T.space[4]} ${T.space[5]}`,
 												borderRadius: T.radius.md,
 												background: T.color.bgBase,
 												border: `1px solid ${T.border.subtle}`,
@@ -9617,73 +9654,98 @@ window.__ModuleLoader__.load({
 										},
 										h(
 											"div",
-											{ style: { ...row, justifyContent: "space-between" } },
-											h("span", { style: { fontSize: T.font.xs, fontWeight: 600, color: T.color.textSecondary } }, `步骤 ${idx + 1}`),
-											editing.steps.length > 1
-												? h(
-														"button",
-														withFocus({
-															type: "button",
-															style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.danger },
-															onClick: () =>
-																setEditing((d) => ({
-																	...d,
-																	steps: d.steps.filter((_, i) => i !== idx),
-																})),
-														}),
-														"删除此步",
-													)
-												: null,
+											{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
+											h("strong", { style: { fontSize: T.font.xs, color: T.color.text } }, editing.steps.length > 1 ? `步骤 ${idx + 1}` : "脚本命令"),
+											h(
+												"div",
+												{ style: { ...row, gap: T.space[2] } },
+												h("button", withFocus({ type: "button", style: { ...ghostBtn, fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` }, onClick: () => applyStepPreset(idx, "python") }), "填 Python 模板"),
+												h("button", withFocus({ type: "button", style: { ...ghostBtn, fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` }, onClick: () => applyStepPreset(idx, "node") }), "填 Node 模板"),
+												editing.steps.length > 1
+													? h(
+															"button",
+															withFocus({
+																type: "button",
+																style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.danger, padding: `${T.space[1]} ${T.space[2]}` },
+																onClick: () =>
+																	setEditing((d) => ({
+																		...d,
+																		steps: d.steps.filter((_, i) => i !== idx),
+																	})),
+															}),
+															"删除",
+														)
+													: null,
+											),
 										),
-										h("input", {
-											type: "text",
-											placeholder: "可执行程序路径（如 python.exe 或 node）",
-											value: st.command,
-											style: fieldInput,
-											onChange: (e) =>
-												setEditing((d) => ({
-													...d,
-													steps: d.steps.map((x, i) => (i === idx ? { ...x, command: e.target.value } : x)),
-												})),
-										}),
-										h("textarea", {
-											rows: 3,
-											placeholder: "参数列表（每行一个参数，原样透传，不拆分空格和引号）",
-											value: st.argsText,
-											style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs },
-											onChange: (e) =>
-												setEditing((d) => ({
-													...d,
-													steps: d.steps.map((x, i) => (i === idx ? { ...x, argsText: e.target.value } : x)),
-												})),
-										}),
 										h(
-											"div",
-											{ style: { display: "grid", gridTemplateColumns: "1fr 140px", gap: T.space[3] } },
+											"label",
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+											h("span", { style: fieldLabel }, "可执行程序路径（command）"),
 											h("input", {
 												type: "text",
-												placeholder: "工作目录（可选，留空用默认目录）",
-												value: st.cwd,
-												style: fieldInput,
+												placeholder: "例如：C:\\...\\python.exe 或 node",
+												value: st.command,
+												style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs },
 												onChange: (e) =>
 													setEditing((d) => ({
 														...d,
-														steps: d.steps.map((x, i) => (i === idx ? { ...x, cwd: e.target.value } : x)),
+														steps: d.steps.map((x, i) => (i === idx ? { ...x, command: e.target.value } : x)),
 													})),
 											}),
-											h("input", {
-												type: "number",
-												min: 1,
-												max: 86400,
-												placeholder: "超时（秒）",
-												value: st.timeoutSeconds,
-												style: fieldInput,
+										),
+										h(
+											"label",
+											{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+											h("span", { style: fieldLabel }, "启动参数（每行一个参数，原样传入，不拆分空格）"),
+											h("textarea", {
+												rows: 3,
+												placeholder: "-X\nutf8\nE:\\dsh\\work\\...\\script.py",
+												value: st.argsText,
+												style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs, lineHeight: T.line.base },
 												onChange: (e) =>
 													setEditing((d) => ({
 														...d,
-														steps: d.steps.map((x, i) => (i === idx ? { ...x, timeoutSeconds: e.target.value } : x)),
+														steps: d.steps.map((x, i) => (i === idx ? { ...x, argsText: e.target.value } : x)),
 													})),
 											}),
+										),
+										h(
+											"div",
+											{ style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) 160px", gap: T.space[3] } },
+											h(
+												"label",
+												{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+												h("span", { style: fieldLabel }, "工作目录（可选）"),
+												h("input", {
+													type: "text",
+													placeholder: "留空使用默认工作目录",
+													value: st.cwd,
+													style: { ...fieldInput, fontSize: T.font.xs },
+													onChange: (e) =>
+														setEditing((d) => ({
+															...d,
+															steps: d.steps.map((x, i) => (i === idx ? { ...x, cwd: e.target.value } : x)),
+														})),
+												}),
+											),
+											h(
+												"label",
+												{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+												h("span", { style: fieldLabel }, `超时上限（秒 · ${formatTimeoutLabel(st.timeoutSeconds)}）`),
+												h("input", {
+													type: "number",
+													min: 1,
+													max: 86400,
+													value: st.timeoutSeconds,
+													style: { ...fieldInput, fontSize: T.font.xs },
+													onChange: (e) =>
+														setEditing((d) => ({
+															...d,
+															steps: d.steps.map((x, i) => (i === idx ? { ...x, timeoutSeconds: e.target.value } : x)),
+														})),
+												}),
+											),
 										),
 									),
 								),
@@ -9697,13 +9759,13 @@ window.__ModuleLoader__.load({
 						)
 					: null,
 
-				// 任务列表
+				// 任务列表卡片（清晰直观的 2 行排版 + 命令摘要）
 				loading && !data
 					? h(UiSkeleton, { lines: 4 })
 					: jobs.length === 0
 						? h(UiEmptyState, {
-								message: "还没有定时脚本任务。点击右上角「新建任务」添加每天或定间隔执行的本地脚本。",
-								actionLabel: "新建任务",
+								message: "还没有定时脚本任务。点击右上角「+ 新建任务」添加每天或定间隔执行的本地脚本。",
+								actionLabel: "+ 新建任务",
 								onAction: () => {
 									setFormError("");
 									setEditing(blankDraft());
@@ -9717,35 +9779,28 @@ window.__ModuleLoader__.load({
 									const isRunsOpen = runsOpenId === job.id;
 									const jobRuns = Array.isArray(runsMap[job.id]) ? runsMap[job.id] : [];
 									const busy = workingId === job.id;
+									const steps = Array.isArray(job.steps) ? job.steps : [];
+									const cmdSummary = steps.map(summarizeStepCommand).join("  →  ");
+									const totalTimeout = steps.reduce((sum, s) => sum + (Number(s.timeoutSeconds) || 0), 0);
 									return h(
 										"section",
-										{ key: job.id, style: cardBox },
+										{
+											key: job.id,
+											style: {
+												...cardBox,
+												opacity: job.enabled === false ? 0.72 : 1,
+											},
+										},
 										h(
 											"div",
 											{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
 											h(
 												"div",
-												{ style: { display: "flex", flexDirection: "column", gap: T.space[1], minWidth: 0 } },
-												h(
-													"div",
-													{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
-													h("strong", { style: { fontSize: T.font.md } }, job.name),
-													h("span", { style: { ...pillChip, fontSize: T.font.xs } }, formatScheduleTrigger(job.trigger)),
-													h(
-														"span",
-														{ style: { ...pillChip, fontSize: T.font.xs, display: "inline-flex", alignItems: "center", gap: T.space[1] } },
-														h(UiStatusDot, { tone: statusMeta.tone, size: 6 }),
-														statusMeta.label,
-													),
-												),
-												h(
-													"div",
-													{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
-													`下次：${formatScheduleNextRun(job.nextRun, job.enabled)} · ${Array.isArray(job.steps) ? job.steps.length : 0} 个步骤` +
-														(job.lastRun
-															? ` · 上次：${formatRelativeTime(job.lastRun.startedAt)}（耗时 ${formatDurationMs(job.lastRun.startedAt, job.lastRun.endedAt)}${job.lastRun.exitCode !== null && job.lastRun.exitCode !== undefined ? `，退出码 ${job.lastRun.exitCode}` : ""}）`
-															: ""),
-												),
+												{ style: { display: "flex", alignItems: "center", gap: T.space[3], flexWrap: "wrap", minWidth: 0 } },
+												h(UiStatusDot, { tone: statusMeta.tone, size: 8 }),
+												h("strong", { style: { fontSize: T.font.lg } }, job.name),
+												h("span", { style: { ...pillChip, fontSize: T.font.xs, color: T.palette.accent, borderColor: T.mindmap.accentBorder, background: T.palette.accentSoft } }, formatScheduleTrigger(job.trigger)),
+												h("span", { style: { fontSize: T.font.xs, color: T.color.textSecondary } }, statusMeta.label),
 											),
 											h(
 												"div",
@@ -9770,6 +9825,15 @@ window.__ModuleLoader__.load({
 													withFocus({
 														type: "button",
 														style: ghostBtn,
+														onClick: () => setRunsOpenId(isRunsOpen ? "" : job.id),
+													}),
+													isRunsOpen ? "收起记录" : "运行记录",
+												),
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: ghostBtn,
 														disabled: busy,
 														onClick: () => {
 															setFormError("");
@@ -9777,15 +9841,6 @@ window.__ModuleLoader__.load({
 														},
 													}),
 													"编辑",
-												),
-												h(
-													"button",
-													withFocus({
-														type: "button",
-														style: ghostBtn,
-														onClick: () => setRunsOpenId(isRunsOpen ? "" : job.id),
-													}),
-													isRunsOpen ? "收起记录" : "记录",
 												),
 												h(ConfirmButton, {
 													label: "删除",
@@ -9796,12 +9851,52 @@ window.__ModuleLoader__.load({
 												}),
 											),
 										),
+										// 第二行：直观脚本预览 + 下次与上次运行摘要
+										h(
+											"div",
+											{
+												style: {
+													display: "flex",
+													alignItems: "center",
+													justifyContent: "space-between",
+													flexWrap: "wrap",
+													gap: T.space[3],
+													padding: `${T.space[2]} ${T.space[4]}`,
+													borderRadius: T.radius.md,
+													background: T.color.bgBase,
+													border: `1px solid ${T.border.subtle}`,
+													fontSize: T.font.xs,
+												},
+											},
+											h(
+												"span",
+												{
+													style: {
+														fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+														color: T.color.textSecondary,
+														overflow: "hidden",
+														textOverflow: "ellipsis",
+														whiteSpace: "nowrap",
+													},
+													title: cmdSummary,
+												},
+												cmdSummary,
+											),
+											h(
+												"span",
+												{ style: { color: T.color.textTertiary, flexShrink: 0 } },
+												`下次：${formatScheduleNextRun(job.nextRun, job.enabled)} · 超时 ${formatTimeoutLabel(totalTimeout)}` +
+													(job.lastRun
+														? ` · 上次 ${formatRelativeTime(job.lastRun.startedAt)}（${formatDurationMs(job.lastRun.startedAt, job.lastRun.endedAt)}，exit ${job.lastRun.exitCode ?? "-"}）`
+														: ""),
+											),
+										),
 										isRunsOpen
 											? h(
 													"div",
 													{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2] } },
 													jobRuns.length === 0
-														? h("div", { style: muted }, "暂无运行记录")
+														? h("div", { style: muted }, "暂无运行记录，可点上方「立即运行」测试一次。")
 														: jobRuns.map((run) => {
 																const isExp = expandedRunId === run.id;
 																return h(
@@ -9809,7 +9904,7 @@ window.__ModuleLoader__.load({
 																	{
 																		key: run.id,
 																		style: {
-																			padding: `${T.space[2]} ${T.space[3]}`,
+																			padding: `${T.space[2]} ${T.space[4]}`,
 																			borderRadius: T.radius.md,
 																			background: T.color.bgBase,
 																			border: `1px solid ${T.border.subtle}`,
@@ -9855,7 +9950,7 @@ window.__ModuleLoader__.load({
 																						h(
 																							"div",
 																							{ style: { fontSize: T.font.xs, color: T.color.textSecondary } },
-																							`步骤 ${sIdx + 1}：${st.command} ${(st.args || []).join(" ")} · ${st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (exit ${st.exitCode})` : ""}`,
+																							`${summarizeStepCommand(st)} · ${st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (exit ${st.exitCode})` : ""}`,
 																						),
 																						st.stdoutTail ? h("pre", { style: monoBox }, st.stdoutTail) : null,
 																						st.stderrTail ? h("pre", { style: { ...monoBox, borderLeft: `3px solid ${T.color.danger}` } }, st.stderrTail) : null,
@@ -9878,10 +9973,10 @@ window.__ModuleLoader__.load({
 			const [subTab, setSubTab] = react.useState(initSub === "schedules" ? "schedules" : "heartbeat");
 			return h(
 				"div",
-				{ className: "dmn-fade", style: { maxWidth: "780px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] } },
+				{ className: "dmn-fade", style: { maxWidth: "820px", width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[5] } },
 				h(
 					"div",
-					{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+					{ style: { display: "flex", alignItems: "center", justifyContent: "flex-start" } },
 					h(UiSegmented, {
 						options: [
 							{ id: "heartbeat", label: "心跳" },
@@ -9909,6 +10004,7 @@ window.__ModuleLoader__.load({
 						),
 			);
 		}
+
 
 		function PanelPage() {
 			const [state, setState] = react.useState(null);
