@@ -330,3 +330,29 @@ test('超限自动冷归档溢出：优先归档最冷非置顶条目，全置�
   assert.ok(Array.isArray(caught.detail?.evict_candidates) && caught.detail.evict_candidates.length >= 1);
   assert.equal(caught.detail.evict_candidates[0].pinned, true);
 });
+
+test('防回声室与子串去重：memory:snapshot 不被 L1 重复抽取，已有条目的截断子串无法绕过 store.add', () => {
+  const dir = tmpDir();
+  const store = new MemoryStore({ dir, memoryCharLimit: 2000, entryCharLimit: 300, addSimilarityLimit: 0.75 });
+  const fullEntry =
+    'Blender 5.0 本机在 E:\\blender\\blender.exe（4.2+ 脚本需适配：Sky MULTIPLE_SCATTERING、合成器 compositing_node_group+NodeGroupOutput、Glare MENU 插座字符串、Boolean cutter 用 visible_camera=False 而非 hide_render）。建模工作区 E:\\建模\\。';
+  const truncatedSlice =
+    '本机在 E:\\blender\\blender.exe（4.2+ 脚本需适配：Sky MULTIPLE_SCATTERING、合成器 compositing_node_group+NodeGroupOutput、Glare MENU 插座字符串、Boolean cutter 用 visib';
+
+  store.add('memory', fullEntry);
+
+  // 1. 截断子串即使 Jaccard 相似度 < 0.75，也必须被 store.add 的子串包含门禁拦截
+  assert.throws(
+    () => store.add('memory', truncatedSlice),
+    /already covered verbatim/,
+  );
+
+  // 2. 注入的 memory:snapshot 文本必须被 stripInjectedBlocks 整块剥离，extractFactsL1 不得从中二次抽取
+  const injectedSnapshot =
+    'Persistent memory is injected as a runtime context message.\n\n' +
+    '=== MEMORY (your personal notes) ===\n' +
+    fullEntry +
+    '\n§\n另一条记忆';
+  assert.equal(stripInjectedBlocks(injectedSnapshot), '');
+  assert.deepEqual(extractFactsL1(injectedSnapshot), []);
+});

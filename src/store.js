@@ -698,6 +698,17 @@ export class MemoryStore {
         { success: false, target, ...this.currentPreview(current), usage: this.usageShort(target) },
       );
     }
+    if (!isLog && !skipGates && this.addSimilarityLimit > 0 && value.length >= 24) {
+      const container = current.find((entry) => entry.includes(value));
+      if (container) {
+        const preview = container.length > 120 ? `${container.slice(0, 120)}...` : container;
+        throw new MemoryError(
+          `Not added: already covered verbatim by an existing ${target} entry (truncated duplicate rejected). ` +
+            `UPDATE that entry with patch instead. Existing entry: "${preview}"`,
+          { success: false, target, ...this.currentPreview(current), usage: this.usageShort(target) },
+        );
+      }
+    }
     // 0.19.0：项目文档去重（仅对 memory / key 生效）
     let docOverlap = null;
     if (!skipGates && this.cwd && this.docDedupMode !== 'off' && (target === 'memory' || target === 'key')) {
@@ -711,6 +722,9 @@ export class MemoryStore {
     }
     let evictedEntries = [];
     let budgetSoftWarning = '';
+    if (options && typeof options.source === 'string' && options.source && !this.lastSource) {
+      this.lastSource = options.source;
+    }
     this.write(target, (entries) => {
       const at = Number.isInteger(options && options.position) ? options.position : -1;
       const next = at >= 0 && at <= entries.length ? [...entries.slice(0, at), value, ...entries.slice(at)] : [...entries, value];
