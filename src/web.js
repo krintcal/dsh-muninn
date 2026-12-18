@@ -48,6 +48,7 @@ const ROUTES = {
   schedules: '/api/dsh-memory-notes/schedules',
   schedulesSave: '/api/dsh-memory-notes/schedules/save',
   schedulesRun: '/api/dsh-memory-notes/schedules/run',
+  schedulesStop: '/api/dsh-memory-notes/schedules/stop',
   schedulesDelete: '/api/dsh-memory-notes/schedules/delete',
   schedulesRuns: '/api/dsh-memory-notes/schedules/runs',
   schedulesPick: '/api/dsh-memory-notes/schedules/pick',
@@ -1008,7 +1009,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
     schedulesSave(body) {
       if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
       const input = body && typeof body === 'object' ? body : {};
-      const payload = input.job && typeof input.job === 'object' ? input.job : input;
+      const payload = Object.hasOwn(input, 'job') ? input.job : input;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { ok: false, status: 400, error: '任务配置必须是对象' };
+      }
       return schedules.save(payload);
     },
 
@@ -1019,7 +1023,15 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
       const res = schedules.runNow(id);
       if (!res.ok) return { ok: false, status: res.status || 400, error: res.error };
-      return { ok: true, runId: res.runId };
+      return { ok: true, runId: res.runId, queued: Boolean(res.queued), mutexGroup: res.mutexGroup || '' };
+    },
+
+    schedulesStop(body) {
+      if (!schedules) return { ok: false, status: 503, error: '定时服务暂不可用' };
+      const input = body && typeof body === 'object' ? body : {};
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
+      return schedules.stopRun(id);
     },
 
     schedulesDelete(body) {
@@ -1398,7 +1410,7 @@ function heartbeatRouteHandler(api, authorize) {
 function scheduleJsonRoute(methodExpected, fn, authorize) {
   return async (req, res) => {
     try {
-      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (typeof authorize === 'function' && await authorize(req, res) === true) return;
       if (!isLoopbackRequest(req)) {
         writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
         return;
@@ -1458,6 +1470,7 @@ export function buildRoutes(api, options = {}) {
     { kind: 'exact', path: ROUTES.schedules, handler: scheduleJsonRoute('GET', () => api.schedulesList(), authorize) },
     { kind: 'exact', path: ROUTES.schedulesSave, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesSave(body), authorize) },
     { kind: 'exact', path: ROUTES.schedulesRun, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesRun(body), authorize) },
+    { kind: 'exact', path: ROUTES.schedulesStop, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesStop(body), authorize) },
     { kind: 'exact', path: ROUTES.schedulesDelete, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesDelete(body), authorize) },
     {
       kind: 'exact',

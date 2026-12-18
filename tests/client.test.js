@@ -1051,7 +1051,9 @@ test("定时脚本保留秒数和原始参数，收起步骤后仍保存多步�
 		{ command: "node", args: ["", "a\nb"], cwd: "", timeoutSeconds: 73 },
 		{ command: "next", args: [], cwd: "", timeoutSeconds: 45 },
 	];
-	const d = draftFromJob({ id: "a", name: "备份", steps });
+	const trigger = { kind: "once", at: "2027-01-02T03:04:56.789Z" };
+	const d = draftFromJob({ id: "a", name: "备份", steps, trigger });
+	assert.deepEqual(schedulePayload(d).trigger, trigger);
 	assert.deepEqual(schedulePayload(d).steps, steps);
 	const changed = scheduleTimeout({ ...d, isNew: true, scriptPath: "old.js" }, "2.5");
 	const simple = { ...changed, initialStep: d.steps[0], steps: [changed.steps[0]] };

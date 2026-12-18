@@ -56,6 +56,7 @@ import { gatewayToolDefinition } from './src/gateway/tool.js';
 import { createHeartbeatEngine } from './src/heartbeat/wake.js';
 import { heartbeatToolDefinition } from './src/heartbeat/tool.js';
 import { createScheduleManager } from './src/schedules.js';
+import { scheduleToolDefinition } from './src/schedule-tool.js';
 import { registerTopbarRestart } from './src/restart/index.js';
 import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
@@ -501,8 +502,21 @@ export function apply(ctx, config = {}) {
     if (typeof ctx.effect === 'function') ctx.effect(() => () => heartbeat.stop());
   }
 
-  // 0.28.0：零模型定时脚本调度器（宿主机内按 daily/interval 串行拉起本地脚本）
-  const schedules = createScheduleManager({ dir: store.dir });
+  // 0.28.0 / 0.29.0：零模型定时脚本调度器（支持 daily/weekly/interval/once、互斥排队、手动停止、零模型微信通知）
+  const schedules = createScheduleManager({
+    dir: store.dir,
+    onRunFinished: async ({ platform, text, run }) => {
+      if (!gateway || typeof gateway.sendProactive !== 'function') {
+        return { ok: false, error: 'gateway unavailable' };
+      }
+      const urgent = run?.status === 'failed' || run?.status === 'timeout';
+      return gateway.sendProactive({
+        text,
+        platform: platform || 'weixin',
+        urgent,
+      });
+    },
+  });
   if (config.schedulesTimer !== false) {
     schedules.start();
   }
@@ -673,6 +687,7 @@ export function apply(ctx, config = {}) {
   if (library) ctx.tools.register(skillToolDefinition({ library, curator, enabled: () => settingsStore.get().skillsEnabled !== false }));
   if (heartbeat) ctx.tools.register(heartbeatToolDefinition({ heartbeat }));
   if (gateway) ctx.tools.register(gatewayToolDefinition({ gateway }));
+  if (schedules) ctx.tools.register(scheduleToolDefinition({ schedules, approval: toolDeps.approval ?? (() => undefined), getAgent: toolDeps.getAgent }));
 
   if (curator && typeof ctx.on === 'function') {
     ctx.effect(() => {

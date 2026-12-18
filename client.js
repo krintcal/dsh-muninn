@@ -12,6 +12,10 @@ window.__ModuleLoader__.load({
 		// 颜色走 DSH 主题变量（--dsw-alias-*，light/dark 由主题包切换），
 		// 第二参数是脱离宿主（单测/离线渲染）时的 fallback。
 		const T = {
+			schedule: {
+				line: "1px", stripe: "3px", logHeight: "240px", fieldMin: "160px", stepMin: "150px",
+				time: "136px", dateTime: "210px", interval: "110px", timeout: "86px", retries: "68px", delay: "92px",
+			},
 			font: { xs: "11px", sm: "12px", md: "13px", lg: "14px", xl: "15px", display: "20px" },
 			serif: "Georgia, 'Songti SC', 'Noto Serif SC', 'Times New Roman', serif",
 			radius: { xs: "4px", sm: "6px", md: "8px", lg: "12px", pill: "999px" },
@@ -133,6 +137,7 @@ window.__ModuleLoader__.load({
 			schedules: "api/dsh-memory-notes/schedules",
 			schedulesSave: "api/dsh-memory-notes/schedules/save",
 			schedulesRun: "api/dsh-memory-notes/schedules/run",
+			schedulesStop: "api/dsh-memory-notes/schedules/stop",
 			schedulesDelete: "api/dsh-memory-notes/schedules/delete",
 			schedulesRuns: "api/dsh-memory-notes/schedules/runs",
 			schedulesPick: "api/dsh-memory-notes/schedules/pick",
@@ -9194,11 +9199,32 @@ window.__ModuleLoader__.load({
 			}
 		}
 
+		const WEEKDAY_LABELS = ["日", "一", "二", "三", "四", "五", "六"];
+		const TRIGGER_LABELS = { manual: "手动", schedule: "计划", catchup: "补跑", retry: "重试" };
+
 		function formatScheduleTrigger(trigger) {
 			if (!trigger || typeof trigger !== "object") return "未配置";
 			if (trigger.kind === "daily") return `每天 ${trigger.time || "00:00"}`;
+			if (trigger.kind === "weekly") {
+				const days = Array.isArray(trigger.days) ? [...trigger.days].sort((a, b) => a - b) : [];
+				const key = days.join(",");
+				let dayLabel = "";
+				if (key === "1,2,3,4,5") dayLabel = "工作日";
+				else if (key === "0,6") dayLabel = "周末";
+				else if (days.length === 7) dayLabel = "每天";
+				else dayLabel = `每周${days.map((d) => WEEKDAY_LABELS[d] || "").join("、")}`;
+				return `${dayLabel} ${trigger.time || "00:00"}`;
+			}
 			if (trigger.kind === "interval") return `每 ${trigger.minutes || 1} 分钟`;
+			if (trigger.kind === "once") return `单次 ${formatTime(trigger.at)}`;
 			return "未知触发";
+		}
+
+		function toLocalDateTimeInput(iso) {
+			const d = iso ? new Date(iso) : new Date(Date.now() + 60 * 60 * 1000);
+			if (Number.isNaN(d.getTime())) return "";
+			const pad = (n) => String(n).padStart(2, "0");
+			return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 		}
 
 		function formatScheduleNextRun(iso, enabled = true, nowMs = Date.now()) {
@@ -9220,11 +9246,13 @@ window.__ModuleLoader__.load({
 
 		function scheduleStatusMeta(job) {
 			if (job && job.running) return { label: "运行中", tone: "accent" };
+			if (job && job.queued) return { label: "排队中", tone: "warn" };
+			if (job && job.retrying) return { label: `待重试 (${job.retrying.attempt})`, tone: "warn" };
 			const st = job && job.lastRun ? job.lastRun.status : "";
 			if (st === "success") return { label: "上次成功", tone: "success" };
 			if (st === "timeout") return { label: "上次超时", tone: "warn" };
 			if (st === "failed") return { label: "上次失败", tone: "danger" };
-			if (st === "interrupted") return { label: "上次中断", tone: "warn" };
+			if (st === "interrupted") return { label: "已停止", tone: "warn" };
 			if (st === "skipped") return { label: "上次跳过", tone: "muted" };
 			return { label: "空闲", tone: "muted" };
 		}
@@ -9275,6 +9303,7 @@ window.__ModuleLoader__.load({
 		const draftFromJob = (job) => {
 			const steps = Array.isArray(job.steps) ? job.steps : [];
 			const firstTimeout = (steps[0]?.timeoutSeconds ?? 1800) / 60;
+			const kind = ["daily", "weekly", "interval", "once"].includes(job.trigger?.kind) ? job.trigger.kind : "daily";
 			return {
 				isNew: false,
 				id: job.id || "",
@@ -9282,9 +9311,18 @@ window.__ModuleLoader__.load({
 				enabled: job.enabled !== false,
 				scriptPath: "",
 				timeoutMinutes: String(Number(firstTimeout.toFixed(3))),
-				triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
+				triggerKind: kind,
 				dailyTime: (job.trigger && job.trigger.time) || "20:00",
+				weeklyDays: Array.isArray(job.trigger?.days) && job.trigger.days.length ? [...job.trigger.days] : [0],
 				intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
+				onceAtLocal: toLocalDateTimeInput(job.trigger?.at || ""),
+				originalAt: job.trigger?.at,
+				mutexGroup: job.mutexGroup || "",
+				notifyMode: job.notify?.mode || "off",
+				notifyPlatform: job.notify?.platform === "telegram" ? "telegram" : "weixin",
+				maxRetries: String(job.retryOnFailure?.maxRetries ?? 0),
+				retryDelaySeconds: String(job.retryOnFailure?.delaySeconds ?? 120),
+				missedPolicy: job.missedPolicy === "run_once" ? "run_once" : "skip",
 				steps: (steps.length ? steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
 					command: s.command || "",
 					originalArgs: s.args,
@@ -9295,12 +9333,34 @@ window.__ModuleLoader__.load({
 			};
 		};
 		function schedulePayload(d) {
+			let trigger;
+			if (d.triggerKind === "interval") {
+				trigger = { kind: "interval", minutes: Number(d.intervalMinutes) };
+			} else if (d.triggerKind === "weekly") {
+				trigger = { kind: "weekly", days: Array.isArray(d.weeklyDays) ? d.weeklyDays : [], time: d.dailyTime };
+			} else if (d.triggerKind === "once") {
+				const parsed = d.onceAtLocal ? new Date(d.onceAtLocal) : null;
+				if (!parsed || Number.isNaN(parsed.getTime())) throw new Error("请选择有效的单次执行时间");
+				const unchanged = d.originalAt && d.onceAtLocal === toLocalDateTimeInput(d.originalAt);
+				trigger = { kind: "once", at: unchanged ? d.originalAt : parsed.toISOString() };
+			} else {
+				trigger = { kind: "daily", time: d.dailyTime };
+			}
 			const payload = {
 				...(d.id ? { id: d.id } : {}),
-				name: d.name, enabled: d.enabled,
-				trigger: d.triggerKind === "interval"
-					? { kind: "interval", minutes: Number(d.intervalMinutes) }
-					: { kind: "daily", time: d.dailyTime },
+				name: d.name,
+				enabled: d.enabled,
+				trigger,
+				mutexGroup: String(d.mutexGroup || "").trim(),
+				notify: {
+					mode: d.notifyMode || "off",
+					platform: d.notifyPlatform === "telegram" ? "telegram" : "weixin",
+				},
+				retryOnFailure: {
+					maxRetries: Number(d.maxRetries) || 0,
+					delaySeconds: Number(d.retryDelaySeconds || 120),
+				},
+				missedPolicy: d.missedPolicy === "run_once" ? "run_once" : "skip",
 			};
 			if (!d.steps.length) {
 				if (!d.scriptPath.trim()) throw new Error("请选择脚本或粘贴路径");
@@ -9424,7 +9484,15 @@ window.__ModuleLoader__.load({
 				timeoutMinutes: "30",
 				triggerKind: "daily",
 				dailyTime: "20:00",
+				weeklyDays: [0],
 				intervalMinutes: "60",
+				onceAtLocal: toLocalDateTimeInput(""),
+				mutexGroup: "",
+				notifyMode: "off",
+				notifyPlatform: "weixin",
+				maxRetries: "0",
+				retryDelaySeconds: "120",
+				missedPolicy: "skip",
 				steps: [],
 			});
 
@@ -9505,11 +9573,29 @@ window.__ModuleLoader__.load({
 			const handleRunNow = async (job) => {
 				setWorkingId(job.id);
 				try {
-					await fetchJson(API.schedulesRun, { id: job.id });
-					notify.success(`已启动「${job.name}」`);
+					const res = await fetchJson(API.schedulesRun, { id: job.id });
+					notify.success(res && res.queued ? `「${job.name}」已加入互斥队列等待` : `已启动「${job.name}」`);
 					setRunsError("");
 					setExpandedRunId("");
 					setRunsOpenId(job.id);
+					await loadList(true);
+				} catch (err) {
+					notify.error((err && err.message) || String(err));
+				} finally {
+					setWorkingId("");
+				}
+			};
+
+			const handleStopRun = async (job) => {
+				setWorkingId(job.id);
+				try {
+					const res = await fetchJson(API.schedulesStop, { id: job.id });
+					const label = res && res.action === "dequeued"
+						? `已取消排队「${job.name}」`
+						: res && res.action === "retry_cancelled"
+							? `已取消重试「${job.name}」`
+							: `已请求停止「${job.name}」`;
+					notify.success(label);
 					await loadList(true);
 				} catch (err) {
 					notify.error((err && err.message) || String(err));
@@ -9537,7 +9623,7 @@ window.__ModuleLoader__.load({
 				padding: `${T.space[5]} ${T.space[6]}`,
 				borderRadius: T.radius.lg,
 				background: T.color.bgLayer2,
-				border: `1px solid ${T.border.subtle}`,
+				border: `${T.schedule.line} solid ${T.border.subtle}`,
 				display: "flex",
 				flexDirection: "column",
 				gap: T.space[4],
@@ -9547,7 +9633,7 @@ window.__ModuleLoader__.load({
 				fontSize: T.font.sm,
 				padding: `${T.space[2]} ${T.space[4]}`,
 				borderRadius: T.radius.md,
-				border: `1px solid ${T.border.base}`,
+				border: `${T.schedule.line} solid ${T.border.base}`,
 				background: T.color.bgBase,
 				color: T.color.text,
 				minWidth: 0,
@@ -9564,13 +9650,13 @@ window.__ModuleLoader__.load({
 				padding: `${T.space[3]} ${T.space[4]}`,
 				borderRadius: T.radius.md,
 				background: T.color.bgBase,
-				border: `1px solid ${T.border.subtle}`,
+				border: `${T.schedule.line} solid ${T.border.subtle}`,
 				fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
 				fontSize: T.font.xs,
 				lineHeight: T.line.base,
 				whiteSpace: "pre-wrap",
 				wordBreak: "break-word",
-				maxHeight: "240px",
+				maxHeight: T.schedule.logHeight,
 				overflowY: "auto",
 				color: T.color.text,
 			};
@@ -9579,7 +9665,7 @@ window.__ModuleLoader__.load({
 				if (!editing) return null;
 				return h(
 					"fieldset",
-					{ disabled: saving || picking, style: { minWidth: 0, padding: 0, margin: 0, border: 0, display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: editing.isNew ? 0 : T.space[3], borderTop: editing.isNew ? "none" : `1px solid ${T.border.subtle}` } },
+					{ disabled: saving || picking, style: { minWidth: 0, padding: 0, margin: 0, border: 0, display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: editing.isNew ? 0 : T.space[3], borderTop: editing.isNew ? "none" : `${T.schedule.line} solid ${T.border.subtle}` } },
 					formError
 						? h(
 								"div",
@@ -9588,8 +9674,8 @@ window.__ModuleLoader__.load({
 										padding: `${T.space[2]} ${T.space[4]}`,
 										borderRadius: T.radius.md,
 										background: T.color.bgBase,
-										border: `1px solid ${T.border.subtle}`,
-										borderLeft: `3px solid ${T.color.danger}`,
+										border: `${T.schedule.line} solid ${T.border.subtle}`,
+										borderLeft: `${T.schedule.stripe} solid ${T.color.danger}`,
 										fontSize: T.font.xs,
 										color: T.color.danger,
 									},
@@ -9630,7 +9716,7 @@ window.__ModuleLoader__.load({
 					// 核心字段：任务名称 + 触发方式
 					h(
 						"div",
-						{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: T.space[4], alignItems: "end" } },
+						{ style: { display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${T.schedule.fieldMin}), 1fr))`, gap: T.space[4], alignItems: "end" } },
 						h(
 							"label",
 							{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
@@ -9646,17 +9732,54 @@ window.__ModuleLoader__.load({
 						h(UiSegmented, {
 							options: [
 								{ id: "daily", label: "每天" },
+								{ id: "weekly", label: "每周" },
 								{ id: "interval", label: "间隔" },
+								{ id: "once", label: "单次" },
 							],
 							value: editing.triggerKind,
 							onChange: (v) => setEditing((d) => ({ ...d, triggerKind: v })),
 						}),
 					),
+					// 每周星期多选
+					editing.triggerKind === "weekly"
+						? h(
+								"div",
+								{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+								h("span", { style: fieldLabel }, "执行日"),
+								[1, 2, 3, 4, 5, 6, 0].map((dayNum) => {
+									const active = Array.isArray(editing.weeklyDays) && editing.weeklyDays.includes(dayNum);
+									return h(
+										"button",
+										withFocus({
+											key: `wk-${dayNum}`,
+											type: "button",
+											style: {
+												...pillChip,
+												cursor: "pointer",
+												borderColor: active ? T.palette.accent : T.border.base,
+												background: active ? T.palette.accentSoft : T.color.bgBase,
+												color: active ? T.palette.accent : T.color.textSecondary,
+												fontWeight: active ? 600 : 400,
+											},
+											onClick: () =>
+												setEditing((d) => {
+													const prev = Array.isArray(d.weeklyDays) ? d.weeklyDays : [];
+													const next = prev.includes(dayNum)
+														? (prev.length > 1 ? prev.filter((x) => x !== dayNum) : prev)
+														: [...prev, dayNum].sort((a, b) => a - b);
+													return { ...d, weeklyDays: next };
+												}),
+										}),
+										`周${WEEKDAY_LABELS[dayNum]}`,
+									);
+								}),
+							)
+						: null,
 					// 执行时间 + 超时（分钟）
 					h(
 						"div",
 						{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
-						editing.triggerKind === "daily"
+						editing.triggerKind === "daily" || editing.triggerKind === "weekly"
 							? h(
 									"div",
 									{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
@@ -9664,25 +9787,38 @@ window.__ModuleLoader__.load({
 									h("input", {
 										type: "time",
 										value: editing.dailyTime,
-										style: { ...fieldInput, width: "136px" },
+										style: { ...fieldInput, width: T.schedule.time },
 										onChange: (e) => setEditing((d) => ({ ...d, dailyTime: e.target.value })),
 									}),
 									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, localTz),
 								)
-							: h(
-									"div",
-									{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
-									h("span", { style: fieldLabel }, "每隔"),
-									h("input", {
-										type: "number",
-										min: 1,
-										max: 10080,
-										value: editing.intervalMinutes,
-										style: { ...fieldInput, width: "110px" },
-										onChange: (e) => setEditing((d) => ({ ...d, intervalMinutes: e.target.value })),
-									}),
-									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟执行一次"),
-								),
+							: editing.triggerKind === "once"
+								? h(
+										"div",
+										{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+										h("span", { style: fieldLabel }, "执行时间"),
+										h("input", {
+											type: "datetime-local",
+											value: editing.onceAtLocal,
+											style: { ...fieldInput, width: T.schedule.dateTime },
+											onChange: (e) => setEditing((d) => ({ ...d, onceAtLocal: e.target.value })),
+										}),
+										h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "跑完自动停用"),
+									)
+								: h(
+										"div",
+										{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+										h("span", { style: fieldLabel }, "每隔"),
+										h("input", {
+											type: "number",
+											min: 1,
+											max: 10080,
+											value: editing.intervalMinutes,
+											style: { ...fieldInput, width: T.schedule.interval },
+											onChange: (e) => setEditing((d) => ({ ...d, intervalMinutes: e.target.value })),
+										}),
+										h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟执行一次"),
+									),
 						!advOpen && editing.steps.length <= 1
 							? h(
 									"div",
@@ -9694,11 +9830,40 @@ window.__ModuleLoader__.load({
 										max: 1440,
 										step: "any",
 										value: editing.timeoutMinutes,
-										style: { ...fieldInput, width: "86px" },
+										style: { ...fieldInput, width: T.schedule.timeout },
 										onChange: (e) => setEditing((d) => scheduleTimeout(d, e.target.value)),
 									}),
 									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟"),
 								)
+							: null,
+					),
+					// 执行结果推送（零模型直推微信/Telegram）
+					h(
+						"div",
+						{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+						h(
+							"div",
+							{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+							h("span", { style: fieldLabel }, "结果通知"),
+							h(UiSegmented, {
+								options: [
+									{ id: "off", label: "关闭" },
+									{ id: "on_failure", label: "仅失败" },
+									{ id: "always", label: "每次推送" },
+								],
+								value: editing.notifyMode,
+								onChange: (v) => setEditing((d) => ({ ...d, notifyMode: v })),
+							}),
+						),
+						editing.notifyMode !== "off"
+							? h(UiSegmented, {
+									options: [
+										{ id: "weixin", label: "微信" },
+										{ id: "telegram", label: "Telegram" },
+									],
+									value: editing.notifyPlatform,
+									onChange: (v) => setEditing((d) => ({ ...d, notifyPlatform: v })),
+								})
 							: null,
 					),
 					// 折叠按钮：专家模式默认收起
@@ -9721,7 +9886,7 @@ window.__ModuleLoader__.load({
 									setAdvOpen((v) => !v);
 								},
 							}),
-							advOpen ? "▾ 收起步骤" : editing.steps.length ? `▸ 编辑步骤（${editing.steps.length}）` : "▸ 高级设置 · 执行步骤",
+							advOpen ? "▾ 收起更多选项" : editing.steps.length ? `▸ 更多选项 · 互斥 / 重试 / 步骤（${editing.steps.length}）` : "▸ 更多选项 · 互斥 / 重试 / 步骤",
 						),
 						h(
 							"div",
@@ -9734,7 +9899,63 @@ window.__ModuleLoader__.load({
 					advOpen
 						? h(
 								"div",
-								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}` } },
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: T.space[3], borderTop: `${T.schedule.line} solid ${T.border.subtle}` } },
+								// 互斥组 / 错过补跑 / 失败重试
+								h(
+									"div",
+									{ style: { display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${T.schedule.fieldMin}), 1fr))`, gap: T.space[3] } },
+									h(
+										"label",
+										{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+										h("span", { style: fieldLabel }, "互斥组（同组任务自动排队）"),
+										h("input", {
+											type: "text",
+											placeholder: "留空不互斥，例如 game-gui",
+											value: editing.mutexGroup,
+											style: { ...fieldInput, fontSize: T.font.xs },
+											onChange: (e) => setEditing((d) => ({ ...d, mutexGroup: e.target.value })),
+										}),
+									),
+									h(
+										"div",
+										{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+										h("span", { style: fieldLabel }, "错过计划点"),
+										h(UiSegmented, {
+											options: [
+												{ id: "skip", label: "跳过" },
+												{ id: "run_once", label: "开机补跑一次" },
+											],
+											value: editing.missedPolicy,
+											onChange: (v) => setEditing((d) => ({ ...d, missedPolicy: v })),
+										}),
+									),
+									h(
+										"div",
+										{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+										h("span", { style: fieldLabel }, "失败重试（次 / 间隔秒）"),
+										h(
+											"div",
+											{ style: { ...row, gap: T.space[2] } },
+											h("input", {
+												type: "number",
+												min: 0,
+												max: 3,
+												value: editing.maxRetries,
+												style: { ...fieldInput, width: T.schedule.retries, fontSize: T.font.xs },
+												onChange: (e) => setEditing((d) => ({ ...d, maxRetries: e.target.value })),
+											}),
+											h("input", {
+												type: "number",
+												min: 5,
+												max: 3600,
+												value: editing.retryDelaySeconds,
+												disabled: Number(editing.maxRetries) <= 0,
+												style: { ...fieldInput, width: T.schedule.delay, fontSize: T.font.xs },
+												onChange: (e) => setEditing((d) => ({ ...d, retryDelaySeconds: e.target.value })),
+											}),
+										),
+									),
+								),
 								h(
 									"div",
 									{ style: { ...row, justifyContent: "space-between" } },
@@ -9764,7 +9985,7 @@ window.__ModuleLoader__.load({
 												padding: `${T.space[4]} ${T.space[5]}`,
 												borderRadius: T.radius.md,
 												background: T.color.bgBase,
-												border: `1px solid ${T.border.subtle}`,
+												border: `${T.schedule.line} solid ${T.border.subtle}`,
 												display: "flex",
 												flexDirection: "column",
 												gap: T.space[3],
@@ -9810,7 +10031,7 @@ window.__ModuleLoader__.load({
 										),
 										h(
 											"div",
-											{ style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))", gap: T.space[3] } },
+											{ style: { display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${T.schedule.stepMin}), 1fr))`, gap: T.space[3] } },
 											h(
 												"label",
 												{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
@@ -9882,7 +10103,7 @@ window.__ModuleLoader__.load({
 				editing && editing.isNew
 					? h(
 							"section",
-							{ style: { ...cardBox, border: `1px solid ${T.mindmap.accentBorder}` } },
+							{ style: { ...cardBox, border: `${T.schedule.line} solid ${T.mindmap.accentBorder}` } },
 							h(
 								"div",
 								{ style: { ...row, justifyContent: "space-between" } },
@@ -9916,7 +10137,7 @@ window.__ModuleLoader__.load({
 											key: job.id,
 											style: {
 												...cardBox,
-												border: `1px solid ${isEditingThis ? T.mindmap.accentBorder : T.border.subtle}`,
+												border: `${T.schedule.line} solid ${isEditingThis ? T.mindmap.accentBorder : T.border.subtle}`,
 												opacity: job.enabled === false && !isEditingThis ? 0.72 : 1,
 											},
 										},
@@ -9929,6 +10150,16 @@ window.__ModuleLoader__.load({
 												h(UiStatusDot, { tone: statusMeta.tone, size: 8 }),
 												h("strong", { style: { fontSize: T.font.lg } }, job.name),
 												h("span", { style: { ...pillChip, fontSize: T.font.xs, color: T.palette.accent, borderColor: T.mindmap.accentBorder, background: T.palette.accentSoft } }, formatScheduleTrigger(job.trigger)),
+												job.mutexGroup
+													? h("span", { style: { ...pillChip, fontSize: T.font.xs, color: T.color.textSecondary } }, `互斥 · ${job.mutexGroup}`)
+													: null,
+												job.notify && job.notify.mode !== "off"
+													? h(
+															"span",
+															{ style: { ...pillChip, fontSize: T.font.xs, color: T.color.textSecondary } },
+															`${job.notify.platform === "telegram" ? "TG" : "微信"}${job.notify.mode === "always" ? "推送" : "告警"}`,
+														)
+													: null,
 												h("span", { style: { fontSize: T.font.xs, color: T.color.textSecondary } }, statusMeta.label),
 											),
 											h(
@@ -9939,16 +10170,27 @@ window.__ModuleLoader__.load({
 													disabled: busy,
 													onChange: (next) => void handleToggle(job, next),
 												}),
-												h(
-													"button",
-													withFocus({
-														type: "button",
-														style: smallBtn,
-														disabled: busy || job.running,
-														onClick: () => void handleRunNow(job),
-													}),
-													job.running ? "运行中…" : "立即运行",
-												),
+												job.running || job.queued || job.retrying
+													? h(
+															"button",
+															withFocus({
+																type: "button",
+																style: { ...smallBtn, borderColor: T.border.danger, color: T.color.danger },
+																disabled: busy,
+																onClick: () => void handleStopRun(job),
+															}),
+															job.running ? "停止" : job.queued ? "取消排队" : "取消重试",
+														)
+													: h(
+															"button",
+															withFocus({
+																type: "button",
+																style: smallBtn,
+																disabled: busy,
+																onClick: () => void handleRunNow(job),
+															}),
+															"立即运行",
+														),
 												h(
 													"button",
 													withFocus({
@@ -9994,7 +10236,7 @@ window.__ModuleLoader__.load({
 													padding: `${T.space[2]} ${T.space[4]}`,
 													borderRadius: T.radius.md,
 													background: T.color.bgBase,
-													border: `1px solid ${T.border.subtle}`,
+													border: `${T.schedule.line} solid ${T.border.subtle}`,
 													fontSize: T.font.xs,
 												},
 											},
@@ -10025,7 +10267,7 @@ window.__ModuleLoader__.load({
 										isRunsOpen
 											? h(
 													"div",
-													{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2] } },
+													{ style: { borderTop: `${T.schedule.line} solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2] } },
 													runsError ? h("div", { style: muted }, runsError)
 													: !runsMap[job.id] ? h(UiSkeleton, { lines: 2 })
 													: jobRuns.length === 0
@@ -10040,7 +10282,7 @@ window.__ModuleLoader__.load({
 																			padding: `${T.space[2]} ${T.space[4]}`,
 																			borderRadius: T.radius.md,
 																			background: T.color.bgBase,
-																			border: `1px solid ${T.border.subtle}`,
+																			border: `${T.schedule.line} solid ${T.border.subtle}`,
 																			display: "flex",
 																			flexDirection: "column",
 																			gap: T.space[2],
@@ -10068,7 +10310,7 @@ window.__ModuleLoader__.load({
 																		h(
 																			"span",
 																			null,
-																			`${isExp ? "▾" : "▸"} ${formatTime(run.startedAt)} · ${run.trigger === "manual" ? "手动" : "计划"} · ${runLabels[run.status] || run.status}${run.exitCode !== null && run.exitCode !== undefined ? ` (退出码 ${run.exitCode})` : ""}`,
+																			`${isExp ? "▾" : "▸"} ${formatTime(run.startedAt)} · ${TRIGGER_LABELS[run.trigger] || "计划"}${run.attempt > 1 ? ` #${run.attempt}` : ""} · ${runLabels[run.status] || run.status}${run.exitCode !== null && run.exitCode !== undefined ? ` (退出码 ${run.exitCode})` : ""}${run.notifyResult ? (run.notifyResult.ok ? " · 已推送" : " · 推送失败") : ""}`,
 																		),
 																		h("span", { style: muted }, formatDurationMs(run.startedAt, run.endedAt)),
 																	),
@@ -10086,7 +10328,7 @@ window.__ModuleLoader__.load({
 																							`${summarizeStepCommand(st)} · ${runLabels[st.status] || st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (退出码 ${st.exitCode})` : ""}`,
 																						),
 																						st.stdoutTail ? h("pre", { style: monoBox }, st.stdoutTail) : null,
-																						st.stderrTail ? h("pre", { style: { ...monoBox, borderLeft: `3px solid ${T.color.danger}` } }, st.stderrTail) : null,
+																						st.stderrTail ? h("pre", { style: { ...monoBox, borderLeft: `${T.schedule.stripe} solid ${T.color.danger}` } }, st.stderrTail) : null,
 																					),
 																				),
 																			)

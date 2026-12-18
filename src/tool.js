@@ -239,7 +239,7 @@ const REJECTED_RESULT = {
  * 向宿主审批服务要一个决定。返回 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable' | 'skip'。
  * 任何异常都降级成 'unavailable'，绝不让工具抛错。
  */
-export async function requestApproval({ approval, agent, callId }, description) {
+export async function requestApproval({ approval, agent, callId, toolName = 'memory' }, description) {
   if (!approval) return 'unavailable';
   try {
     if (approval.effectivePolicy?.(agent?.session) === 'never') return 'skip';
@@ -248,7 +248,7 @@ export async function requestApproval({ approval, agent, callId }, description) 
   }
   if (typeof approval.request !== 'function') return 'unavailable';
   try {
-    return await approval.request({ agent, toolName: 'memory', callId, reason: description });
+    return await approval.request({ agent, toolName, callId, reason: description });
   } catch {
     return 'unavailable';
   }
