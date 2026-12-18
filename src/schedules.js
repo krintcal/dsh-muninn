@@ -1,0 +1,677 @@
+/**
+ * src/schedules.js — 零模型、宿主机内「定时脚本」调度与执行引擎。
+ *
+ * 设计要点：
+ *  - 零第三方依赖，仅使用 node: 内置模块；
+ *  - 落盘：<dir>/schedules.json 与 <dir>/schedule-runs.json（tmp + rename 原子写）；
+ *  - 仅支持 daily (HH:MM 本地时区) 与 interval (1~10080 分钟)；错过不补跑；
+ *  - 单定时器 setTimeout 指向最近到期点，封顶 60s（兼看门狗），unref 不阻塞退出；
+ *  - 串行执行步骤（spawn, shell:false, windowsHide:true），任一步非 0 或超时即终止后续；
+ *  - 超时杀整棵进程树（Win: taskkill /PID /T /F；非 Win: SIGKILL）；
+ *  - 注：Windows 下若脚本以 Start-Process -Verb RunAs 提权拉起独立进程，非管理员宿主无法强杀提权孙进程。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+
+const MAX_RUNS_PER_JOB = 20;
+const MAX_BUFFER_BYTES = 64 * 1024;
+const MAX_TAIL_CHARS = 4000;
+const WATCHDOG_MAX_MS = 60_000;
+const DAILY_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function atomicWriteJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** 追加 UTF-8 片段并保留末尾最多 maxBytes 字节。 */
+function appendRingBuffer(prevBuf, chunk, maxBytes = MAX_BUFFER_BYTES) {
+  const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+  if (piece.length >= maxBytes) return piece.subarray(piece.length - maxBytes);
+  const combined = prevBuf.length ? Buffer.concat([prevBuf, piece]) : piece;
+  return combined.length > maxBytes ? combined.subarray(combined.length - maxBytes) : combined;
+}
+
+function tailText(buf, maxChars = MAX_TAIL_CHARS) {
+  if (!buf || !buf.length) return '';
+  const text = buf.toString('utf8');
+  return text.length > maxChars ? text.slice(text.length - maxChars) : text;
+}
+
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 5000,
+      });
+      return;
+    } catch {
+      /* fallback below */
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* already exited */
+  }
+}
+
+/** 校验并规范化 Job；失败返回 { ok: false, error }，成功返回 { ok: true, job }。 */
+export function validateJobInput(raw, { existing = null, checkCwdExists = true } = {}) {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: '任务配置必须是对象' };
+  }
+  const name = String(raw.name ?? '').trim();
+  if (!name) return { ok: false, error: '任务名称不能为空' };
+  if (name.length > 60) return { ok: false, error: '任务名称不能超过 60 个字符' };
+
+  const enabled = raw.enabled !== false;
+
+  const trig = raw.trigger;
+  if (!trig || typeof trig !== 'object') {
+    return { ok: false, error: '必须指定触发方式（daily 或 interval）' };
+  }
+  let trigger;
+  if (trig.kind === 'daily') {
+    const time = String(trig.time ?? '').trim();
+    if (!DAILY_TIME_RE.test(time)) {
+      return { ok: false, error: '每日触发时间格式必须是 HH:MM（00:00 ～ 23:59）' };
+    }
+    trigger = { kind: 'daily', time };
+  } else if (trig.kind === 'interval') {
+    const minutes = Number(trig.minutes);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) {
+      return { ok: false, error: '间隔触发的分钟数必须是 1 ～ 10080 之间的整数' };
+    }
+    trigger = { kind: 'interval', minutes };
+  } else {
+    return { ok: false, error: '触发方式仅支持 daily（每天固定时间）或 interval（每隔 N 分钟）' };
+  }
+
+  if (!Array.isArray(raw.steps) || raw.steps.length < 1) {
+    return { ok: false, error: '至少需要 1 个执行步骤' };
+  }
+  if (raw.steps.length > 10) {
+    return { ok: false, error: '单个任务最多包含 10 个步骤' };
+  }
+
+  const steps = [];
+  for (let i = 0; i < raw.steps.length; i += 1) {
+    const s = raw.steps[i];
+    if (!s || typeof s !== 'object') {
+      return { ok: false, error: `第 ${i + 1} 步配置无效` };
+    }
+    const command = String(s.command ?? '').trim();
+    if (!command) {
+      return { ok: false, error: `第 ${i + 1} 步的程序路径（command）不能为空` };
+    }
+    const argsRaw = s.args === undefined ? [] : s.args;
+    if (!Array.isArray(argsRaw) || !argsRaw.every((a) => typeof a === 'string')) {
+      return { ok: false, error: `第 ${i + 1} 步的参数（args）必须是字符串数组` };
+    }
+    const cwd = typeof s.cwd === 'string' ? s.cwd.trim() : '';
+    if (cwd && checkCwdExists) {
+      let stat = null;
+      try {
+        stat = fs.statSync(cwd);
+      } catch {
+        stat = null;
+      }
+      if (!stat || !stat.isDirectory()) {
+        return { ok: false, error: `第 ${i + 1} 步的工作目录不存在：${cwd}` };
+      }
+    }
+    const timeoutRaw = s.timeoutSeconds === undefined || s.timeoutSeconds === '' ? 1800 : Number(s.timeoutSeconds);
+    if (!Number.isInteger(timeoutRaw) || timeoutRaw < 1 || timeoutRaw > 86400) {
+      return { ok: false, error: `第 ${i + 1} 步的超时时间必须是 1 ～ 86400 之间的整数秒` };
+    }
+    steps.push({
+      command,
+      args: [...argsRaw],
+      cwd,
+      timeoutSeconds: timeoutRaw,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = existing?.id || `job-${randomUUID().slice(0, 8)}`;
+  const createdAt = existing?.createdAt || nowIso;
+  return {
+    ok: true,
+    job: {
+      id,
+      name,
+      enabled,
+      trigger,
+      steps,
+      createdAt,
+      updatedAt: nowIso,
+    },
+  };
+}
+
+/**
+ * 纯函数：计算下一次计划运行时间戳（毫秒）。
+ * - enabled:false -> null
+ * - daily：使用宿主本地时区 getHours/getMinutes，若今天该时刻 > now 则今天，否则明天
+ * - interval：若提供 anchorMs（上次计划触发时刻），从 anchorMs + N 分钟起算，且严格大于 now；否则 now + N 分钟
+ */
+export function computeNextRun(job, now = Date.now(), anchorMs = null) {
+  if (!job || job.enabled === false || !job.trigger) return null;
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  if (!Number.isFinite(nowMs)) return null;
+
+  if (job.trigger.kind === 'daily') {
+    const m = DAILY_TIME_RE.exec(String(job.trigger.time ?? ''));
+    if (!m) return null;
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    const d = new Date(nowMs);
+    const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm, 0, 0);
+    if (candidate.getTime() <= nowMs) {
+      candidate.setDate(candidate.getDate() + 1);
+    }
+    return candidate.getTime();
+  }
+
+  if (job.trigger.kind === 'interval') {
+    const mins = Number(job.trigger.minutes);
+    if (!Number.isInteger(mins) || mins < 1) return null;
+    const stepMs = mins * 60_000;
+    const base = Number.isFinite(anchorMs) ? anchorMs : nowMs;
+    let next = base + stepMs;
+    if (next <= nowMs) {
+      const k = Math.floor((nowMs - base) / stepMs) + 1;
+      next = base + k * stepMs;
+    }
+    return next;
+  }
+
+  return null;
+}
+
+export function createScheduleManager({ dir, logger = console, nowFn = () => Date.now() } = {}) {
+  const jobsFile = path.join(dir, 'schedules.json');
+  const runsFile = path.join(dir, 'schedule-runs.json');
+
+  let jobs = [];
+  let runsByJob = {};
+  const nextRunMap = new Map(); // jobId -> ms
+  const activeRuns = new Map(); // jobId -> { runId, child, abort }
+  let timer = null;
+  let started = false;
+  let disposed = false;
+
+  const log = (msg) => {
+    try {
+      logger?.warn?.(`[memory-notes] schedules: ${msg}`);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  function saveJobs() {
+    atomicWriteJson(jobsFile, { version: 1, jobs });
+  }
+
+  function saveRuns() {
+    atomicWriteJson(runsFile, { version: 1, runs: runsByJob });
+  }
+
+  function loadFromDisk() {
+    const jData = readJsonSafe(jobsFile, { version: 1, jobs: [] });
+    jobs = Array.isArray(jData.jobs) ? jData.jobs.filter((j) => j && typeof j.id === 'string') : [];
+
+    const rData = readJsonSafe(runsFile, { version: 1, runs: {} });
+    runsByJob = rData.runs && typeof rData.runs === 'object' ? { ...rData.runs } : {};
+
+    // 重启恢复：任何落盘时仍为 running 的记录一律标为 interrupted
+    let dirtyRuns = false;
+    const nowIso = new Date(nowFn()).toISOString();
+    for (const [jid, list] of Object.entries(runsByJob)) {
+      if (!Array.isArray(list)) {
+        runsByJob[jid] = [];
+        dirtyRuns = true;
+        continue;
+      }
+      for (const run of list) {
+        if (run && run.status === 'running') {
+          run.status = 'interrupted';
+          run.endedAt = run.endedAt || nowIso;
+          if (Array.isArray(run.steps)) {
+            for (const st of run.steps) {
+              if (st && st.status === 'running') {
+                st.status = 'interrupted';
+                st.endedAt = st.endedAt || nowIso;
+              }
+            }
+          }
+          dirtyRuns = true;
+        }
+      }
+      if (list.length > MAX_RUNS_PER_JOB) {
+        runsByJob[jid] = list.slice(0, MAX_RUNS_PER_JOB);
+        dirtyRuns = true;
+      }
+    }
+    if (dirtyRuns) {
+      try {
+        saveRuns();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function recordRun(jobId, run) {
+    const list = Array.isArray(runsByJob[jobId]) ? runsByJob[jobId] : [];
+    const idx = list.findIndex((r) => r.id === run.id);
+    if (idx >= 0) list[idx] = run;
+    else list.unshift(run);
+    runsByJob[jobId] = list.slice(0, MAX_RUNS_PER_JOB);
+    saveRuns();
+  }
+
+  function recomputeAllNextRuns(resetAll = false) {
+    const now = nowFn();
+    const validIds = new Set(jobs.map((j) => j.id));
+    for (const id of [...nextRunMap.keys()]) {
+      if (!validIds.has(id)) nextRunMap.delete(id);
+    }
+    for (const job of jobs) {
+      if (!job.enabled) {
+        nextRunMap.delete(job.id);
+        continue;
+      }
+      const existing = nextRunMap.get(job.id);
+      if (resetAll || !Number.isFinite(existing)) {
+        const nxt = computeNextRun(job, now);
+        if (nxt !== null) nextRunMap.set(job.id, nxt);
+        else nextRunMap.delete(job.id);
+      }
+    }
+  }
+
+  function armTimer() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!started || disposed) return;
+
+    let soonest = Infinity;
+    for (const ms of nextRunMap.values()) {
+      if (Number.isFinite(ms) && ms < soonest) soonest = ms;
+    }
+    if (!Number.isFinite(soonest)) return;
+
+    const delay = Math.min(WATCHDOG_MAX_MS, Math.max(50, soonest - nowFn()));
+    timer = setTimeout(() => {
+      timer = null;
+      onTick();
+    }, delay);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  function onTick() {
+    if (!started || disposed) return;
+    const now = nowFn();
+    const dueJobs = [];
+    for (const job of jobs) {
+      if (!job.enabled) continue;
+      const dueAt = nextRunMap.get(job.id);
+      if (Number.isFinite(dueAt) && dueAt <= now) {
+        dueJobs.push({ job, dueAt });
+      }
+    }
+
+    for (const { job, dueAt } of dueJobs) {
+      // 重算下一次（interval 从本次计划触发起算，daily 算下一次未来时间）
+      const next = computeNextRun(job, now, dueAt);
+      if (next !== null) nextRunMap.set(job.id, next);
+      else nextRunMap.delete(job.id);
+
+      if (activeRuns.has(job.id)) {
+        const nowIso = new Date(now).toISOString();
+        const skippedRun = {
+          id: `run-${randomUUID().slice(0, 8)}`,
+          jobId: job.id,
+          trigger: 'schedule',
+          startedAt: nowIso,
+          endedAt: nowIso,
+          status: 'skipped',
+          exitCode: null,
+          steps: [],
+        };
+        recordRun(job.id, skippedRun);
+        log(`跳过任务「${job.name}」(${job.id})：上一次运行尚未结束`);
+        continue;
+      }
+
+      void executeJob(job, 'schedule');
+    }
+
+    armTimer();
+  }
+
+  async function executeStep(job, step, trigger, activeCtx) {
+    const startedAt = new Date(nowFn()).toISOString();
+    const stepRecord = {
+      command: step.command,
+      args: [...step.args],
+      startedAt,
+      endedAt: null,
+      status: 'running',
+      exitCode: null,
+      stdoutTail: '',
+      stderrTail: '',
+    };
+
+    const cwd = step.cwd || process.cwd();
+    const timeoutMs = (step.timeoutSeconds || 1800) * 1000;
+
+    return new Promise((resolve) => {
+      let stdoutBuf = Buffer.alloc(0);
+      let stderrBuf = Buffer.alloc(0);
+      let settled = false;
+      let timedOut = false;
+      let stepTimer = null;
+
+      let child;
+      try {
+        child = spawn(step.command, step.args, {
+          cwd,
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            DSH_MUNINN_JOB: job.id,
+            DSH_MUNINN_TRIGGER: trigger,
+          },
+        });
+      } catch (err) {
+        stepRecord.endedAt = new Date(nowFn()).toISOString();
+        stepRecord.status = 'failed';
+        stepRecord.exitCode = null;
+        stepRecord.stderrTail = String(err?.message ?? err).slice(0, MAX_TAIL_CHARS);
+        resolve(stepRecord);
+        return;
+      }
+
+      activeCtx.child = child;
+
+      const finish = (status, exitCode, extraErr = '') => {
+        if (settled) return;
+        settled = true;
+        if (stepTimer) {
+          clearTimeout(stepTimer);
+          stepTimer = null;
+        }
+        if (activeCtx.child === child) activeCtx.child = null;
+        stepRecord.endedAt = new Date(nowFn()).toISOString();
+        stepRecord.status = status;
+        stepRecord.exitCode = typeof exitCode === 'number' ? exitCode : null;
+        stepRecord.stdoutTail = tailText(stdoutBuf);
+        const errOut = tailText(stderrBuf);
+        stepRecord.stderrTail = extraErr ? (errOut ? `${errOut}\n${extraErr}` : extraErr).slice(-MAX_TAIL_CHARS) : errOut;
+        resolve(stepRecord);
+      };
+
+      if (child.stdout) {
+        child.stdout.on('data', (chunk) => {
+          stdoutBuf = appendRingBuffer(stdoutBuf, chunk);
+        });
+      }
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => {
+          stderrBuf = appendRingBuffer(stderrBuf, chunk);
+        });
+      }
+
+      stepTimer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child);
+        finish('timeout', null, `步骤执行超时（>${step.timeoutSeconds}s），已终止进程树`);
+      }, timeoutMs);
+      if (typeof stepTimer.unref === 'function') stepTimer.unref();
+
+      child.on('error', (err) => {
+        if (activeCtx.aborted) finish('interrupted', null);
+        else if (timedOut) finish('timeout', null);
+        else finish('failed', null, String(err?.message ?? err));
+      });
+
+      child.on('close', (code) => {
+        if (activeCtx.aborted) finish('interrupted', code);
+        else if (timedOut) finish('timeout', code);
+        else if (code === 0) finish('success', 0);
+        else finish('failed', code);
+      });
+    });
+  }
+
+  async function executeJob(job, trigger) {
+    const runId = `run-${randomUUID().slice(0, 8)}`;
+    const run = {
+      id: runId,
+      jobId: job.id,
+      trigger,
+      startedAt: new Date(nowFn()).toISOString(),
+      endedAt: null,
+      status: 'running',
+      exitCode: null,
+      steps: [],
+    };
+    const activeCtx = { runId, child: null, aborted: false };
+    activeRuns.set(job.id, activeCtx);
+    recordRun(job.id, run);
+    log(`启动任务「${job.name}」(${job.id}, trigger=${trigger}, run=${runId})`);
+
+    let overallStatus = 'success';
+    let lastExitCode = 0;
+
+    try {
+      for (let i = 0; i < job.steps.length; i += 1) {
+        const step = job.steps[i];
+        if (activeCtx.aborted || disposed) {
+          overallStatus = 'interrupted';
+          lastExitCode = null;
+          for (let j = i; j < job.steps.length; j += 1) {
+            run.steps.push({
+              command: job.steps[j].command,
+              args: [...job.steps[j].args],
+              startedAt: null,
+              endedAt: null,
+              status: 'skipped',
+              exitCode: null,
+              stdoutTail: '',
+              stderrTail: '',
+            });
+          }
+          break;
+        }
+
+        const stepRes = await executeStep(job, step, trigger, activeCtx);
+        run.steps.push(stepRes);
+        lastExitCode = stepRes.exitCode;
+
+        if (stepRes.status !== 'success') {
+          overallStatus = stepRes.status; // 'failed' | 'timeout' | 'interrupted'
+          for (let j = i + 1; j < job.steps.length; j += 1) {
+            run.steps.push({
+              command: job.steps[j].command,
+              args: [...job.steps[j].args],
+              startedAt: null,
+              endedAt: null,
+              status: 'skipped',
+              exitCode: null,
+              stdoutTail: '',
+              stderrTail: '',
+            });
+          }
+          break;
+        }
+      }
+    } finally {
+      run.endedAt = new Date(nowFn()).toISOString();
+      run.status = activeCtx.aborted ? 'interrupted' : overallStatus;
+      run.exitCode = lastExitCode;
+      activeRuns.delete(job.id);
+      try {
+        recordRun(job.id, run);
+      } catch {
+        /* ignore */
+      }
+      log(`结束任务「${job.name}」(${job.id}, run=${runId}, status=${run.status}, exit=${run.exitCode})`);
+    }
+    return run;
+  }
+
+  loadFromDisk();
+  recomputeAllNextRuns(true);
+
+  return {
+    start() {
+      if (disposed) return;
+      started = true;
+      recomputeAllNextRuns(false);
+      armTimer();
+    },
+
+    dispose() {
+      disposed = true;
+      started = false;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const [jobId, ctx] of activeRuns.entries()) {
+        ctx.aborted = true;
+        if (ctx.child) killProcessTree(ctx.child);
+        const list = runsByJob[jobId];
+        const run = Array.isArray(list) ? list.find((r) => r.id === ctx.runId) : null;
+        if (run && run.status === 'running') {
+          run.status = 'interrupted';
+          run.endedAt = new Date(nowFn()).toISOString();
+        }
+      }
+      try {
+        if (activeRuns.size > 0) saveRuns();
+      } catch {
+        /* ignore */
+      }
+      activeRuns.clear();
+    },
+
+    list() {
+      const now = nowFn();
+      return {
+        ok: true,
+        now: new Date(now).toISOString(),
+        jobs: jobs.map((job) => {
+          const runs = Array.isArray(runsByJob[job.id]) ? runsByJob[job.id] : [];
+          const latest = runs[0] || null;
+          const nextMs = job.enabled ? (nextRunMap.get(job.id) ?? computeNextRun(job, now)) : null;
+          return {
+            ...job,
+            nextRun: nextMs !== null ? new Date(nextMs).toISOString() : null,
+            running: activeRuns.has(job.id),
+            lastRun: latest
+              ? {
+                  id: latest.id,
+                  trigger: latest.trigger,
+                  status: latest.status,
+                  startedAt: latest.startedAt,
+                  endedAt: latest.endedAt,
+                  exitCode: latest.exitCode,
+                }
+              : null,
+          };
+        }),
+      };
+    },
+
+    save(rawJob, { checkCwdExists = true } = {}) {
+      const existing = rawJob && typeof rawJob.id === 'string' ? jobs.find((j) => j.id === rawJob.id) || null : null;
+      const checked = validateJobInput(rawJob, { existing, checkCwdExists });
+      if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+
+      const job = checked.job;
+      if (existing) {
+        const idx = jobs.findIndex((j) => j.id === existing.id);
+        jobs[idx] = job;
+      } else {
+        jobs.push(job);
+      }
+      saveJobs();
+
+      // 热更新定时器（编辑启用态或触发方式后重新计算 nextRun）
+      if (job.enabled) {
+        const nxt = computeNextRun(job, nowFn());
+        if (nxt !== null) nextRunMap.set(job.id, nxt);
+        else nextRunMap.delete(job.id);
+      } else {
+        nextRunMap.delete(job.id);
+      }
+      armTimer();
+      return { ok: true, job };
+    },
+
+    runNow(id) {
+      const job = jobs.find((j) => j.id === id);
+      if (!job) return { ok: false, status: 404, error: `未找到任务：${id}` };
+      if (activeRuns.has(job.id)) {
+        return { ok: false, status: 409, error: '任务正在运行' };
+      }
+      // 手动运行不改变 nextRun
+      const promise = executeJob(job, 'manual');
+      const runId = activeRuns.get(job.id)?.runId || '';
+      return { ok: true, runId, promise };
+    },
+
+    remove(id) {
+      const idx = jobs.findIndex((j) => j.id === id);
+      if (idx < 0) return { ok: false, status: 404, error: `未找到任务：${id}` };
+      if (activeRuns.has(id)) {
+        return { ok: false, status: 409, error: '任务正在运行，无法删除' };
+      }
+      jobs.splice(idx, 1);
+      delete runsByJob[id];
+      nextRunMap.delete(id);
+      saveJobs();
+      saveRuns();
+      armTimer();
+      return { ok: true, id };
+    },
+
+    runs(id, limit = MAX_RUNS_PER_JOB) {
+      if (!id || !jobs.some((j) => j.id === id)) {
+        return { ok: false, status: 404, error: `未找到任务：${id || '(空)'}` };
+      }
+      const cap = Math.max(1, Math.min(MAX_RUNS_PER_JOB, Number(limit) || MAX_RUNS_PER_JOB));
+      const list = Array.isArray(runsByJob[id]) ? runsByJob[id].slice(0, cap) : [];
+      return { ok: true, runs: list };
+    },
+
+    /** 测试辅助：立即驱动一次到期检查。 */
+    _tickForTest: onTick,
+  };
+}

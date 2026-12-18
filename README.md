@@ -206,6 +206,17 @@ npm run sync
 
 ---
 
+## 定时脚本（零模型）
+
+左侧栏记忆面板顶部提供独立 **「定时」** 视图，用于在 DSH 宿主进程内按计划顺序执行本地脚本（例如游戏日常、本地同步、定时备份等）：
+
+- **零模型开销**：到点由宿主直接 `spawn(command, args, { shell: false, windowsHide: true })` 拉起脚本，不唤起任何 LLM 或对话轮次。
+- **两种触发方式**：`daily`（按本机时区每天固定 `HH:MM`）与 `interval`（每隔 `1～10080` 分钟）；DSH 关闭期间错过的点不补跑。
+- **串行步骤与超时保护**：单任务支持 1～10 个串行步骤，任一步返回非 0 退出码或超时即终止后续步骤（后续记 `skipped`）；超时在 Windows 下通过 `taskkill /PID /T /F` 清理进程树（注：若脚本以 UAC 提权 `RunAs` 拉起独立进程，非管理员宿主无法强杀提权孙进程）。
+- **落盘与记录**：配置保存在 `<store.dir>/schedules.json`，运行历史保存在 `<store.dir>/schedule-runs.json`（每任务保留最近 20 条，含每步 `stdout`/`stderr` 末尾 4000 字符）；重启时未结束的 `running` 记录自动标为 `interrupted`。
+
+---
+
 ## 配置参考
 
 所有核心配置均可在左侧栏 **「设置」「连接」「心跳」** 中热生效修改（无需重启），也可在 `cordis.patch.yml` 的 `config` 对象中按需覆盖：

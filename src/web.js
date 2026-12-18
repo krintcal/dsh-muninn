@@ -44,6 +44,11 @@ const ROUTES = {
   gateway: '/api/dsh-memory-notes/gateway',
   heartbeat: '/api/dsh-memory-notes/heartbeat',
   turns: '/api/dsh-memory-notes/turns',
+  schedules: '/api/dsh-memory-notes/schedules',
+  schedulesSave: '/api/dsh-memory-notes/schedules/save',
+  schedulesRun: '/api/dsh-memory-notes/schedules/run',
+  schedulesDelete: '/api/dsh-memory-notes/schedules/delete',
+  schedulesRuns: '/api/dsh-memory-notes/schedules/runs',
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -110,7 +115,7 @@ function targetView(store, target) {
   };
 }
 
-export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger } = {}) {
+export function createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger, schedules } = {}) {
   const pendingEnabled = pending?.enabled === true;
   const suggestionsEnabled = typeof suggestions?.take === 'function';
 
@@ -992,6 +997,41 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
         return { ok: false, error: err?.message ?? String(err) };
       }
     },
+
+    schedulesList() {
+      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      return schedules.list();
+    },
+
+    schedulesSave(body) {
+      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const payload = input.job && typeof input.job === 'object' ? input.job : input;
+      return schedules.save(payload);
+    },
+
+    schedulesRun(body) {
+      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
+      const res = schedules.runNow(id);
+      if (!res.ok) return { ok: false, status: res.status || 400, error: res.error };
+      return { ok: true, runId: res.runId };
+    },
+
+    schedulesDelete(body) {
+      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      const input = body && typeof body === 'object' ? body : {};
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!id) return { ok: false, status: 400, error: '缺少任务 id' };
+      return schedules.remove(id);
+    },
+
+    schedulesRuns(id, limit) {
+      if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
+      return schedules.runs(id, limit);
+    },
   };
 }
 
@@ -1347,6 +1387,38 @@ function heartbeatRouteHandler(api, authorize) {
   };
 }
 
+function scheduleJsonRoute(methodExpected, fn, authorize) {
+  return async (req, res) => {
+    try {
+      if (typeof authorize === 'function' && authorize(req, res) === true) return;
+      if (!isLoopbackRequest(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback requests only' });
+        return;
+      }
+      const method = String(req.method ?? '').toUpperCase();
+      if (method !== methodExpected) {
+        writeJson(res, 405, { ok: false, error: `method ${methodExpected} only` });
+        return;
+      }
+      let body;
+      if (methodExpected === 'POST') {
+        if (!isJsonContentType(req.headers?.['content-type'])) {
+          writeJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+          return;
+        }
+        body = await readJsonBody(req);
+      }
+      const result = await fn(req, body);
+      const status = typeof result?.status === 'number' ? result.status : result?.ok === false ? 400 : 200;
+      const out = { ...result };
+      delete out.status;
+      writeJson(res, status, out);
+    } catch (err) {
+      writeJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+    }
+  };
+}
+
 /** 组装路由（形状同 webServer.register 契约：{kind:'exact', path, handler}）。 */
 export function buildRoutes(api, options = {}) {
   const { authorize } = options;
@@ -1375,6 +1447,22 @@ export function buildRoutes(api, options = {}) {
     { kind: 'exact', path: ROUTES.gateway, handler: gatewayRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.heartbeat, handler: heartbeatRouteHandler(api, authorize) },
     { kind: 'exact', path: ROUTES.turns, handler: turnsRouteHandler(api, authorize) },
+    { kind: 'exact', path: ROUTES.schedules, handler: scheduleJsonRoute('GET', () => api.schedulesList(), authorize) },
+    { kind: 'exact', path: ROUTES.schedulesSave, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesSave(body), authorize) },
+    { kind: 'exact', path: ROUTES.schedulesRun, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesRun(body), authorize) },
+    { kind: 'exact', path: ROUTES.schedulesDelete, handler: scheduleJsonRoute('POST', (_req, body) => api.schedulesDelete(body), authorize) },
+    {
+      kind: 'exact',
+      path: ROUTES.schedulesRuns,
+      handler: scheduleJsonRoute(
+        'GET',
+        (req) => {
+          const parsed = new URL(req.url || ROUTES.schedulesRuns, 'http://localhost');
+          return api.schedulesRuns(parsed.searchParams.get('id') || '', parsed.searchParams.get('limit'));
+        },
+        authorize,
+      ),
+    },
   ];
 }
 
@@ -1386,9 +1474,9 @@ export function buildRoutes(api, options = {}) {
  * （Host/Origin fence + 浏览器 cookie 鉴权），拿不到 connection 服务的宿主
  * fail-open（纯 CLI 宿主本来就没有 HTTP 入口）。
  */
-export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger }) {
+export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger, schedules }) {
   if (typeof ctx?.inject !== 'function') return;
-  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger });
+  const api = createWebApi({ store, pending, reviewLog, writeLog, suggestions, review, meta, soul, memoryManager, library, skillCases, curator, settings, ruminator, gateway, heartbeat, turnLedger, schedules });
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     try {
       const service = (name) => {

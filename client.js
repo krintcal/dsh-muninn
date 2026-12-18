@@ -130,6 +130,11 @@ window.__ModuleLoader__.load({
 			gateway: "api/dsh-memory-notes/gateway",
 			heartbeat: "api/dsh-memory-notes/heartbeat",
 			turns: "api/dsh-memory-notes/turns",
+			schedules: "api/dsh-memory-notes/schedules",
+			schedulesSave: "api/dsh-memory-notes/schedules/save",
+			schedulesRun: "api/dsh-memory-notes/schedules/run",
+			schedulesDelete: "api/dsh-memory-notes/schedules/delete",
+			schedulesRuns: "api/dsh-memory-notes/schedules/runs",
 		};
 
 		async function fetchJson(url, body) {
@@ -9174,6 +9179,700 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		/* -------------------- Schedules View (第 8 主视图：零模型定时脚本) -------------------- */
+
+		function formatScheduleTrigger(trigger) {
+			if (!trigger || typeof trigger !== "object") return "未配置";
+			if (trigger.kind === "daily") return `每天 ${trigger.time || "00:00"}`;
+			if (trigger.kind === "interval") return `每 ${trigger.minutes || 1} 分钟`;
+			return "未知触发";
+		}
+
+		function formatScheduleNextRun(iso, enabled = true, nowMs = Date.now()) {
+			if (!enabled) return "已停用";
+			if (!iso) return "--";
+			const ts = Date.parse(iso);
+			if (!Number.isFinite(ts)) return "--";
+			const d = new Date(ts);
+			const now = new Date(nowMs);
+			const pad = (n) => String(n).padStart(2, "0");
+			const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+			const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+			if (sameDay) return `今天 ${hm}`;
+			const tmr = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+			const isTomorrow = d.getFullYear() === tmr.getFullYear() && d.getMonth() === tmr.getMonth() && d.getDate() === tmr.getDate();
+			if (isTomorrow) return `明天 ${hm}`;
+			return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+		}
+
+		function scheduleStatusMeta(job) {
+			if (job && job.running) return { label: "运行中", tone: "accent" };
+			const st = job && job.lastRun ? job.lastRun.status : "";
+			if (st === "success") return { label: "上次成功", tone: "success" };
+			if (st === "timeout") return { label: "上次超时", tone: "warn" };
+			if (st === "failed") return { label: "上次失败", tone: "danger" };
+			if (st === "interrupted") return { label: "上次中断", tone: "warn" };
+			if (st === "skipped") return { label: "上次跳过", tone: "muted" };
+			return { label: "空闲", tone: "muted" };
+		}
+
+		function formatDurationMs(startIso, endIso) {
+			const s = Date.parse(startIso || "");
+			const e = Date.parse(endIso || "");
+			if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return "--";
+			const sec = (e - s) / 1000;
+			if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
+			const m = Math.floor(sec / 60);
+			const rem = Math.round(sec % 60);
+			return `${m}m ${rem}s`;
+		}
+
+		function SchedulesView({ initialData = null } = {}) {
+			const [data, setData] = react.useState(initialData);
+			const [loading, setLoading] = react.useState(!initialData);
+			const [error, setError] = react.useState("");
+			const [workingId, setWorkingId] = react.useState("");
+			const [editing, setEditing] = react.useState(null); // null | draft object
+			const [formError, setFormError] = react.useState("");
+			const [saving, setSaving] = react.useState(false);
+			const [runsOpenId, setRunsOpenId] = react.useState("");
+			const [runsMap, setRunsMap] = react.useState({});
+			const [expandedRunId, setExpandedRunId] = react.useState("");
+
+			const localTz = (() => {
+				try {
+					return Intl.DateTimeFormat().resolvedOptions().timeZone || "本地时区";
+				} catch {
+					return "本地时区";
+				}
+			})();
+
+			const loadList = react.useCallback(async (silent = false) => {
+				if (!silent) setLoading(true);
+				try {
+					const res = await fetchJson(API.schedules);
+					if (res && res.ok !== false) {
+						setData(res);
+						setError("");
+					} else {
+						setError((res && res.error) || "读取定时任务失败");
+					}
+				} catch (err) {
+					setError((err && err.message) || String(err));
+				} finally {
+					if (!silent) setLoading(false);
+				}
+			}, []);
+
+			const loadRuns = react.useCallback(async (jobId) => {
+				if (!jobId) return;
+				try {
+					const res = await fetchJson(`${API.schedulesRuns}?id=${encodeURIComponent(jobId)}&limit=20`);
+					if (res && res.ok !== false && Array.isArray(res.runs)) {
+						setRunsMap((prev) => ({ ...prev, [jobId]: res.runs }));
+					}
+				} catch (err) {
+					notify.error((err && err.message) || String(err));
+				}
+			}, []);
+
+			react.useEffect(() => {
+				if (!initialData) void loadList(false);
+				const t = setInterval(() => {
+					void loadList(true);
+				}, 4000);
+				return () => clearInterval(t);
+			}, [initialData, loadList]);
+
+			react.useEffect(() => {
+				if (runsOpenId) void loadRuns(runsOpenId);
+			}, [runsOpenId, data, loadRuns]);
+
+			const blankDraft = () => ({
+				id: "",
+				name: "",
+				enabled: true,
+				triggerKind: "daily",
+				dailyTime: "20:00",
+				intervalMinutes: "60",
+				steps: [{ command: "", argsText: "", cwd: "", timeoutSeconds: "1800" }],
+			});
+
+			const draftFromJob = (job) => ({
+				id: job.id || "",
+				name: job.name || "",
+				enabled: job.enabled !== false,
+				triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
+				dailyTime: (job.trigger && job.trigger.time) || "20:00",
+				intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
+				steps: (Array.isArray(job.steps) && job.steps.length ? job.steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
+					command: s.command || "",
+					argsText: Array.isArray(s.args) ? s.args.join("\n") : "",
+					cwd: s.cwd || "",
+					timeoutSeconds: String(s.timeoutSeconds ?? 1800),
+				})),
+			});
+
+			const handleSaveForm = async () => {
+				if (!editing) return;
+				setFormError("");
+				setSaving(true);
+				try {
+					const payload = {
+						...(editing.id ? { id: editing.id } : {}),
+						name: editing.name,
+						enabled: editing.enabled,
+						trigger:
+							editing.triggerKind === "interval"
+								? { kind: "interval", minutes: Number(editing.intervalMinutes) }
+								: { kind: "daily", time: editing.dailyTime },
+						steps: editing.steps.map((s) => ({
+							command: s.command,
+							args: String(s.argsText || "")
+								.split(/\r?\n/)
+								.filter((line) => line !== ""),
+							cwd: s.cwd,
+							timeoutSeconds: Number(s.timeoutSeconds),
+						})),
+					};
+					const res = await fetchJson(API.schedulesSave, { job: payload });
+					if (!res || res.ok === false) {
+						setFormError((res && res.error) || "保存失败");
+						return;
+					}
+					notify.success(editing.id ? `已更新任务「${res.job.name}」` : `已创建任务「${res.job.name}」`);
+					setEditing(null);
+					await loadList(true);
+				} catch (err) {
+					setFormError((err && err.message) || String(err));
+				} finally {
+					setSaving(false);
+				}
+			};
+
+			const handleToggle = async (job, nextEnabled) => {
+				setWorkingId(job.id);
+				try {
+					await fetchJson(API.schedulesSave, {
+						job: {
+							id: job.id,
+							name: job.name,
+							enabled: nextEnabled,
+							trigger: job.trigger,
+							steps: job.steps,
+						},
+					});
+					notify.success(nextEnabled ? `已启用「${job.name}」` : `已停用「${job.name}」`);
+					await loadList(true);
+				} catch (err) {
+					notify.error((err && err.message) || String(err));
+				} finally {
+					setWorkingId("");
+				}
+			};
+
+			const handleRunNow = async (job) => {
+				setWorkingId(job.id);
+				try {
+					await fetchJson(API.schedulesRun, { id: job.id });
+					notify.success(`已触发「${job.name}」立即运行`);
+					setRunsOpenId(job.id);
+					await loadList(true);
+					await loadRuns(job.id);
+				} catch (err) {
+					notify.error((err && err.message) || String(err));
+				} finally {
+					setWorkingId("");
+				}
+			};
+
+			const handleDelete = async (job) => {
+				setWorkingId(job.id);
+				try {
+					await fetchJson(API.schedulesDelete, { id: job.id });
+					if (runsOpenId === job.id) setRunsOpenId("");
+					notify.success(`已删除任务「${job.name}」`);
+					await loadList(true);
+				} catch (err) {
+					notify.error((err && err.message) || String(err));
+				} finally {
+					setWorkingId("");
+				}
+			};
+
+			const cardBox = {
+				padding: `${T.space[5]} ${T.space[6]}`,
+				borderRadius: T.radius.lg,
+				background: T.color.bgLayer2,
+				border: `1px solid ${T.border.subtle}`,
+				display: "flex",
+				flexDirection: "column",
+				gap: T.space[4],
+			};
+			const fieldInput = {
+				font: "inherit",
+				fontSize: T.font.sm,
+				padding: `${T.space[2]} ${T.space[3]}`,
+				borderRadius: T.radius.md,
+				border: `1px solid ${T.border.base}`,
+				background: T.color.bgBase,
+				color: T.color.text,
+				outline: "none",
+				boxSizing: "border-box",
+				width: "100%",
+			};
+			const monoBox = {
+				margin: T.space[0],
+				padding: `${T.space[2]} ${T.space[3]}`,
+				borderRadius: T.radius.sm,
+				background: T.color.bgBase,
+				border: `1px solid ${T.border.subtle}`,
+				fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+				fontSize: T.font.xs,
+				lineHeight: T.line.base,
+				whiteSpace: "pre-wrap",
+				wordBreak: "break-word",
+				maxHeight: "240px",
+				overflowY: "auto",
+				color: T.color.text,
+			};
+
+			const jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
+
+			return h(
+				"div",
+				{
+					className: "dmn-fade",
+					"data-dsh-schedules-view": "",
+					style: { maxWidth: "780px", margin: "0 auto", display: "flex", flexDirection: "column", gap: T.space[6] },
+				},
+				// 顶部栏
+				h(
+					"div",
+					{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "定时"),
+						h("span", { style: muted }, "到点直接在 DSH 宿主里跑脚本，不经过模型"),
+					),
+					h(
+						"button",
+						withFocus({
+							type: "button",
+							style: primaryBtn,
+							onClick: () => {
+								setFormError("");
+								setEditing(blankDraft());
+							},
+						}),
+						"新建任务",
+					),
+				),
+				error ? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, error) : null,
+
+				// 新建 / 编辑表单
+				editing
+					? h(
+							"section",
+							{ style: cardBox },
+							h(
+								"div",
+								{ style: { ...row, justifyContent: "space-between" } },
+								h("strong", { style: { fontSize: T.font.md } }, editing.id ? "编辑定时任务" : "新建定时任务"),
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditing(null) }), "取消"),
+							),
+							formError
+								? h(
+										"div",
+										{
+											style: {
+												padding: `${T.space[2]} ${T.space[4]}`,
+												borderRadius: T.radius.md,
+												background: T.color.bgBase,
+												border: `1px solid ${T.border.subtle}`,
+												borderLeft: `3px solid ${T.color.danger}`,
+												fontSize: T.font.xs,
+												color: T.color.danger,
+											},
+										},
+										formError,
+									)
+								: null,
+							h(
+								"div",
+								{ style: { display: "grid", gridTemplateColumns: "1fr auto", gap: T.space[3], alignItems: "end" } },
+								h(
+									"label",
+									{ style: { display: "flex", flexDirection: "column", gap: T.space[1], fontSize: T.font.xs, color: T.color.textSecondary } },
+									"任务名称",
+									h("input", {
+										type: "text",
+										placeholder: "例如：游戏日常",
+										value: editing.name,
+										style: fieldInput,
+										onChange: (e) => setEditing((d) => ({ ...d, name: e.target.value })),
+									}),
+								),
+								h(UiSwitch, {
+									checked: editing.enabled,
+									label: "启用",
+									onChange: (v) => setEditing((d) => ({ ...d, enabled: v })),
+								}),
+							),
+							// 触发方式
+							h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[2], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
+								h(
+									"div",
+									{ style: { ...row, gap: T.space[4], flexWrap: "wrap" } },
+									h(
+										"label",
+										{ style: { ...row, gap: T.space[2], fontSize: T.font.sm, cursor: "pointer" } },
+										h("input", {
+											type: "radio",
+											name: "dmn-sched-kind",
+											checked: editing.triggerKind === "daily",
+											onChange: () => setEditing((d) => ({ ...d, triggerKind: "daily" })),
+										}),
+										"每天固定时间",
+									),
+									h(
+										"label",
+										{ style: { ...row, gap: T.space[2], fontSize: T.font.sm, cursor: "pointer" } },
+										h("input", {
+											type: "radio",
+											name: "dmn-sched-kind",
+											checked: editing.triggerKind === "interval",
+											onChange: () => setEditing((d) => ({ ...d, triggerKind: "interval" })),
+										}),
+										"每隔 N 分钟",
+									),
+								),
+								editing.triggerKind === "daily"
+									? h(
+											"div",
+											{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+											h("input", {
+												type: "time",
+												value: editing.dailyTime,
+												style: { ...fieldInput, width: "140px" },
+												onChange: (e) => setEditing((d) => ({ ...d, dailyTime: e.target.value })),
+											}),
+											h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `按本机时区（${localTz}），DSH 未运行时错过的点不补跑`),
+										)
+									: h(
+											"div",
+											{ style: { ...row, gap: T.space[3], flexWrap: "wrap" } },
+											h("input", {
+												type: "number",
+												min: 1,
+												max: 10080,
+												value: editing.intervalMinutes,
+												style: { ...fieldInput, width: "140px" },
+												onChange: (e) => setEditing((d) => ({ ...d, intervalMinutes: e.target.value })),
+											}),
+											h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟（1 ～ 10080）"),
+										),
+							),
+							// 步骤列表
+							h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[2], borderTop: `1px solid ${T.border.subtle}` } },
+								h(
+									"div",
+									{ style: { ...row, justifyContent: "space-between" } },
+									h("strong", { style: { fontSize: T.font.sm } }, `执行步骤（串行，${editing.steps.length}/10）`),
+									editing.steps.length < 10
+										? h(
+												"button",
+												withFocus({
+													type: "button",
+													style: smallBtn,
+													onClick: () =>
+														setEditing((d) => ({
+															...d,
+															steps: [...d.steps, { command: "", argsText: "", cwd: "", timeoutSeconds: "1800" }],
+														})),
+												}),
+												"+ 添加步骤",
+											)
+										: null,
+								),
+								editing.steps.map((st, idx) =>
+									h(
+										"div",
+										{
+											key: `step-${idx}`,
+											style: {
+												padding: T.space[4],
+												borderRadius: T.radius.md,
+												background: T.color.bgBase,
+												border: `1px solid ${T.border.subtle}`,
+												display: "flex",
+												flexDirection: "column",
+												gap: T.space[3],
+											},
+										},
+										h(
+											"div",
+											{ style: { ...row, justifyContent: "space-between" } },
+											h("span", { style: { fontSize: T.font.xs, fontWeight: 600, color: T.color.textSecondary } }, `步骤 ${idx + 1}`),
+											editing.steps.length > 1
+												? h(
+														"button",
+														withFocus({
+															type: "button",
+															style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.danger },
+															onClick: () =>
+																setEditing((d) => ({
+																	...d,
+																	steps: d.steps.filter((_, i) => i !== idx),
+																})),
+														}),
+														"删除此步",
+													)
+												: null,
+										),
+										h("input", {
+											type: "text",
+											placeholder: "可执行程序路径（如 python.exe 或 node）",
+											value: st.command,
+											style: fieldInput,
+											onChange: (e) =>
+												setEditing((d) => ({
+													...d,
+													steps: d.steps.map((x, i) => (i === idx ? { ...x, command: e.target.value } : x)),
+												})),
+										}),
+										h("textarea", {
+											rows: 3,
+											placeholder: "参数列表（每行一个参数，原样透传，不拆分空格和引号）",
+											value: st.argsText,
+											style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs },
+											onChange: (e) =>
+												setEditing((d) => ({
+													...d,
+													steps: d.steps.map((x, i) => (i === idx ? { ...x, argsText: e.target.value } : x)),
+												})),
+										}),
+										h(
+											"div",
+											{ style: { display: "grid", gridTemplateColumns: "1fr 140px", gap: T.space[3] } },
+											h("input", {
+												type: "text",
+												placeholder: "工作目录（可选，留空用默认目录）",
+												value: st.cwd,
+												style: fieldInput,
+												onChange: (e) =>
+													setEditing((d) => ({
+														...d,
+														steps: d.steps.map((x, i) => (i === idx ? { ...x, cwd: e.target.value } : x)),
+													})),
+											}),
+											h("input", {
+												type: "number",
+												min: 1,
+												max: 86400,
+												placeholder: "超时（秒）",
+												value: st.timeoutSeconds,
+												style: fieldInput,
+												onChange: (e) =>
+													setEditing((d) => ({
+														...d,
+														steps: d.steps.map((x, i) => (i === idx ? { ...x, timeoutSeconds: e.target.value } : x)),
+													})),
+											}),
+										),
+									),
+								),
+							),
+							h(
+								"div",
+								{ style: { ...row, justifyContent: "flex-end", gap: T.space[2] } },
+								h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => setEditing(null) }), "取消"),
+								h("button", withFocus({ type: "button", style: primaryBtn, disabled: saving, onClick: () => void handleSaveForm() }), saving ? "保存中…" : "保存任务"),
+							),
+						)
+					: null,
+
+				// 任务列表
+				loading && !data
+					? h(UiSkeleton, { lines: 4 })
+					: jobs.length === 0
+						? h(UiEmptyState, {
+								message: "还没有定时脚本任务。点击右上角「新建任务」添加每天或定间隔执行的本地脚本。",
+								actionLabel: "新建任务",
+								onAction: () => {
+									setFormError("");
+									setEditing(blankDraft());
+								},
+							})
+						: h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
+								jobs.map((job) => {
+									const statusMeta = scheduleStatusMeta(job);
+									const isRunsOpen = runsOpenId === job.id;
+									const jobRuns = Array.isArray(runsMap[job.id]) ? runsMap[job.id] : [];
+									const busy = workingId === job.id;
+									return h(
+										"section",
+										{ key: job.id, style: cardBox },
+										h(
+											"div",
+											{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
+											h(
+												"div",
+												{ style: { display: "flex", flexDirection: "column", gap: T.space[1], minWidth: 0 } },
+												h(
+													"div",
+													{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+													h("strong", { style: { fontSize: T.font.md } }, job.name),
+													h("span", { style: { ...pillChip, fontSize: T.font.xs } }, formatScheduleTrigger(job.trigger)),
+													h(
+														"span",
+														{ style: { ...pillChip, fontSize: T.font.xs, display: "inline-flex", alignItems: "center", gap: T.space[1] } },
+														h(UiStatusDot, { tone: statusMeta.tone, size: 6 }),
+														statusMeta.label,
+													),
+												),
+												h(
+													"div",
+													{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
+													`下次：${formatScheduleNextRun(job.nextRun, job.enabled)} · ${Array.isArray(job.steps) ? job.steps.length : 0} 个步骤` +
+														(job.lastRun
+															? ` · 上次：${formatRelativeTime(job.lastRun.startedAt)}（耗时 ${formatDurationMs(job.lastRun.startedAt, job.lastRun.endedAt)}${job.lastRun.exitCode !== null && job.lastRun.exitCode !== undefined ? `，退出码 ${job.lastRun.exitCode}` : ""}）`
+															: ""),
+												),
+											),
+											h(
+												"div",
+												{ style: { ...row, gap: T.space[2], flexWrap: "wrap" } },
+												h(UiSwitch, {
+													checked: job.enabled !== false,
+													disabled: busy,
+													onChange: (next) => void handleToggle(job, next),
+												}),
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: smallBtn,
+														disabled: busy || job.running,
+														onClick: () => void handleRunNow(job),
+													}),
+													job.running ? "运行中…" : "立即运行",
+												),
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: ghostBtn,
+														disabled: busy,
+														onClick: () => {
+															setFormError("");
+															setEditing(draftFromJob(job));
+														},
+													}),
+													"编辑",
+												),
+												h(
+													"button",
+													withFocus({
+														type: "button",
+														style: ghostBtn,
+														onClick: () => setRunsOpenId(isRunsOpen ? "" : job.id),
+													}),
+													isRunsOpen ? "收起记录" : "记录",
+												),
+												h(ConfirmButton, {
+													label: "删除",
+													confirmLabel: "确认删除？",
+													danger: true,
+													disabled: busy || job.running,
+													onConfirm: () => void handleDelete(job),
+												}),
+											),
+										),
+										isRunsOpen
+											? h(
+													"div",
+													{ style: { borderTop: `1px solid ${T.border.subtle}`, paddingTop: T.space[3], display: "flex", flexDirection: "column", gap: T.space[2] } },
+													jobRuns.length === 0
+														? h("div", { style: muted }, "暂无运行记录")
+														: jobRuns.map((run) => {
+																const isExp = expandedRunId === run.id;
+																return h(
+																	"div",
+																	{
+																		key: run.id,
+																		style: {
+																			padding: `${T.space[2]} ${T.space[3]}`,
+																			borderRadius: T.radius.md,
+																			background: T.color.bgBase,
+																			border: `1px solid ${T.border.subtle}`,
+																			display: "flex",
+																			flexDirection: "column",
+																			gap: T.space[2],
+																		},
+																	},
+																	h(
+																		"button",
+																		withFocus({
+																			type: "button",
+																			style: {
+																				display: "flex",
+																				alignItems: "center",
+																				justifyContent: "space-between",
+																				width: "100%",
+																				border: "none",
+																				background: "transparent",
+																				padding: 0,
+																				font: "inherit",
+																				fontSize: T.font.xs,
+																				color: T.color.text,
+																				cursor: "pointer",
+																			},
+																			onClick: () => setExpandedRunId(isExp ? "" : run.id),
+																		}),
+																		h(
+																			"span",
+																			null,
+																			`${isExp ? "▾" : "▸"} ${formatTime(run.startedAt)} · ${run.trigger === "manual" ? "手动" : "计划"} · ${run.status}${run.exitCode !== null && run.exitCode !== undefined ? ` (exit ${run.exitCode})` : ""}`,
+																		),
+																		h("span", { style: muted }, formatDurationMs(run.startedAt, run.endedAt)),
+																	),
+																	isExp && Array.isArray(run.steps)
+																		? h(
+																				"div",
+																				{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[2] } },
+																				run.steps.map((st, sIdx) =>
+																					h(
+																						"div",
+																						{ key: `${run.id}-st-${sIdx}`, style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
+																						h(
+																							"div",
+																							{ style: { fontSize: T.font.xs, color: T.color.textSecondary } },
+																							`步骤 ${sIdx + 1}：${st.command} ${(st.args || []).join(" ")} · ${st.status}${st.exitCode !== null && st.exitCode !== undefined ? ` (exit ${st.exitCode})` : ""}`,
+																						),
+																						st.stdoutTail ? h("pre", { style: monoBox }, st.stdoutTail) : null,
+																						st.stderrTail ? h("pre", { style: { ...monoBox, borderLeft: `3px solid ${T.color.danger}` } }, st.stderrTail) : null,
+																					),
+																				),
+																			)
+																		: null,
+																);
+															}),
+												)
+											: null,
+									);
+								}),
+							),
+			);
+		}
+
 		function PanelPage() {
 			const [state, setState] = react.useState(null);
 			const [error, setError] = react.useState("");
@@ -9550,6 +10249,7 @@ window.__ModuleLoader__.load({
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "skills"), onClick: () => setMainView("skills") }), "技能"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "gateway"), onClick: () => setMainView("gateway") }), "连接"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "heartbeat"), onClick: () => setMainView("heartbeat") }), "心跳"),
+							h("button", withFocus({ type: "button", style: navBtn(mainView === "schedules"), onClick: () => setMainView("schedules") }), "定时"),
 							h("button", withFocus({ type: "button", style: navBtn(mainView === "system"), onClick: () => { setSettingsTabHint("memory"); setMainView("system"); } }), "设置"),
 						),
 					),
@@ -9718,6 +10418,8 @@ window.__ModuleLoader__.load({
 							h(HeartbeatPanel, null),
 						)
 					: null,
+				// 视图 8：零模型定时脚本
+				mainView === "schedules" ? h(SchedulesView, null) : null,
 				// 视图 4：设置（热生效设置表单 + 引擎维护 + 精简同步）
 				mainView === "system"
 					? h(SettingsView, {
@@ -12022,7 +12724,7 @@ window.__ModuleLoader__.load({
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
+		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, SchedulesView, formatScheduleTrigger, formatScheduleNextRun, scheduleStatusMeta, formatDurationMs, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
 		return module.exports;
 	},
 });

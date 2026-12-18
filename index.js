@@ -55,6 +55,7 @@ import { createGatewayBridge } from './src/gateway/bridge.js';
 import { gatewayToolDefinition } from './src/gateway/tool.js';
 import { createHeartbeatEngine } from './src/heartbeat/wake.js';
 import { heartbeatToolDefinition } from './src/heartbeat/tool.js';
+import { createScheduleManager } from './src/schedules.js';
 import { registerTopbarRestart } from './src/restart/index.js';
 import { LocalSqliteProvider, createMemoryManager } from './src/provider.js';
 
@@ -500,6 +501,13 @@ export function apply(ctx, config = {}) {
     if (typeof ctx.effect === 'function') ctx.effect(() => () => heartbeat.stop());
   }
 
+  // 0.28.0：零模型定时脚本调度器（宿主机内按 daily/interval 串行拉起本地脚本）
+  const schedules = createScheduleManager({ dir: store.dir });
+  if (config.schedulesTimer !== false) {
+    schedules.start();
+  }
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => schedules.dispose());
+
   // 监听 DSH 会话中的真人消息，自动解除 waiting_reply 锁（排除 heartbeat/system/bot/internal）
   if (typeof ctx.on === 'function') {
     ctx.effect(() =>
@@ -648,6 +656,7 @@ export function apply(ctx, config = {}) {
       gateway,
       heartbeat,
       turnLedger,
+      schedules,
       review: () => {
         if (!scheduler) return { due: false, turns_since: 0, interval: reviewInterval, mode: 'off' };
         const status = reviewStatus(loadReviewState(store.dir), reviewInterval);

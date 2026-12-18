@@ -2,6 +2,24 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.28.0 — Zero-Model Local Script Scheduler（「定时」主视图）
+
+- **Zero-Dep In-Host Script Scheduler (`src/schedules.js`, `index.js`, `src/web.js`)**:
+  - Run local multi-step scripts directly inside the DSH host on a schedule (**no LLM/model invocation**, no Windows Task Scheduler dependency, no `shell: true` / bash).
+  - Supports `daily` (`HH:MM` local timezone) and `interval` (1–10080 minutes), single `setTimeout` watchdog (≤60s cap, `unref()`), sequential step execution with short-circuit on non-zero exit/timeout, per-step process-tree kill on timeout (`taskkill /PID /T /F` on Windows), 64KB ring buffer + 4000-char tail persistence (`schedules.json` & `schedule-runs.json`, last 20 runs per job), single-run concurrency guard (HTTP 409 on manual overlap, `skipped` on scheduled overlap), and restart recovery (`running` → `interrupted`).
+  - Added 5 authenticated loopback routes under `/api/dsh-memory-notes/schedules*`.
+- **「定时」Panel Tab (`client.js`)**:
+  - Added `SchedulesView` and top-level **「定时」** nav tab (job cards, trigger/next-run/status badges, enable switch, run-now/edit/delete, expandable run logs with monospace `stdout`/`stderr` tails, multiline per-arg step editor, 4s auto-refresh while open).
+- **Known Boundaries**:
+  - Missed schedules while DSH is closed are intentionally not caught up on restart (waits for the next future slot).
+  - On Windows, if a child script spawns an UAC-elevated process (`Start-Process -Verb RunAs`), a non-elevated DSH host cannot force-kill that elevated grandchild on timeout (Python and direct non-elevated children are terminated).
+
+## 0.27.5 — Memory Snapshot Echo-Chamber Fix & Verbatim Substring Dedup
+
+- **Anti-Echo-Chamber (`src/extractor.js`, `index.js`, `src/store.js`)**:
+  - Filtered injected `memory:snapshot`, `[Skill Nudge]`, `[自动召回相关记忆]`, and internal/heartbeat messages from `sessionHistory` and L1 extraction so truncated slices of existing `MEMORY.md` entries can never be re-extracted.
+  - Added verbatim substring containment dedup in `MemoryStore.add` (≥24 chars) and preserved `options.source` in write logs.
+
 ## 0.25.3 — WeChat Media & Reliability Hardening, Memory Trigger Fix, Windowless Daemon & 4-Tab Auto-Save Settings
 
 - **WeChat CDN Media Upload & Delivery Hardening (`src/gateway/weixin.js`, `src/gateway/telegram.js`, `src/gateway/tool.js`, `src/gateway/bridge.js`)**:

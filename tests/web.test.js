@@ -276,7 +276,7 @@ test('registerWebPanel 通过 ctx.effect 注册路由，dispose 时调用每个 
 
   registerWebPanel(ctx, { store, pending });
   assert.match(String(effectLabel), /web routes/);
-  assert.equal(registered.length, 16);
+  assert.equal(registered.length, 21);
   assert.equal(disposed.length, 0);
 
   cleanup();
@@ -288,6 +288,11 @@ test('registerWebPanel 通过 ctx.effect 注册路由，dispose 时调用每个 
     '/api/dsh-memory-notes/import',
     '/api/dsh-memory-notes/pending',
     '/api/dsh-memory-notes/pin',
+    '/api/dsh-memory-notes/schedules',
+    '/api/dsh-memory-notes/schedules/delete',
+    '/api/dsh-memory-notes/schedules/run',
+    '/api/dsh-memory-notes/schedules/runs',
+    '/api/dsh-memory-notes/schedules/save',
     '/api/dsh-memory-notes/search',
     '/api/dsh-memory-notes/settings',
     '/api/dsh-memory-notes/skills',
@@ -452,7 +457,7 @@ test('registerWebPanel 无 connection 服务时 fail-open（不阻断）', async
     },
   };
   registerWebPanel(ctx, { store, pending });
-  assert.equal(registered.length, 16);
+  assert.equal(registered.length, 21);
   const stateRoute = registered.find((route) => route.path.endsWith('/state'));
   const { res, payload } = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
   assert.equal(res.statusCode, 200);
