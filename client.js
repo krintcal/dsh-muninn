@@ -9182,6 +9182,18 @@ window.__ModuleLoader__.load({
 
 		/* -------------------- Schedules View (第 8 主视图：零模型定时脚本) -------------------- */
 
+		function formatTime(iso) {
+			if (!iso) return "—";
+			try {
+				const d = new Date(iso);
+				if (Number.isNaN(d.getTime())) return String(iso);
+				const pad = (n) => String(n).padStart(2, "0");
+				return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+			} catch {
+				return String(iso);
+			}
+		}
+
 		function formatScheduleTrigger(trigger) {
 			if (!trigger || typeof trigger !== "object") return "未配置";
 			if (trigger.kind === "daily") return `每天 ${trigger.time || "00:00"}`;
