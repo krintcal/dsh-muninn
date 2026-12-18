@@ -26,6 +26,7 @@ import { planInjection } from './snapshot.js';
 import { searchSessions } from './session-search.js';
 import { querySessionIndex, syncSessionIndex } from './session-indexer.js';
 import { computeTemperature } from './meta.js';
+import { pickLocalScriptFile } from './schedules.js';
 
 const ROUTES = {
   state: '/api/dsh-memory-notes/state',
@@ -49,6 +50,7 @@ const ROUTES = {
   schedulesRun: '/api/dsh-memory-notes/schedules/run',
   schedulesDelete: '/api/dsh-memory-notes/schedules/delete',
   schedulesRuns: '/api/dsh-memory-notes/schedules/runs',
+  schedulesPick: '/api/dsh-memory-notes/schedules/pick',
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -1032,6 +1034,10 @@ export function createWebApi({ store, pending, reviewLog, writeLog, suggestions,
       if (!schedules) return { ok: false, status: 503, error: 'schedules service is unavailable' };
       return schedules.runs(id, limit);
     },
+
+    schedulesPickFile() {
+      return pickLocalScriptFile();
+    },
   };
 }
 
@@ -1463,6 +1469,7 @@ export function buildRoutes(api, options = {}) {
         authorize,
       ),
     },
+    { kind: 'exact', path: ROUTES.schedulesPick, handler: scheduleJsonRoute('POST', () => api.schedulesPickFile(), authorize) },
   ];
 }
 

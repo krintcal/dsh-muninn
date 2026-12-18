@@ -21,6 +21,109 @@ const MAX_TAIL_CHARS = 4000;
 const WATCHDOG_MAX_MS = 60_000;
 const DAILY_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
+let cachedPythonBin = null;
+function detectPythonBinary() {
+  if (cachedPythonBin) return cachedPythonBin;
+  if (process.platform === 'win32') {
+    try {
+      const r = spawnSync('where.exe', ['python'], { windowsHide: true, encoding: 'utf8', timeout: 3000 });
+      const first = String(r.stdout || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find((s) => s && !s.toLowerCase().includes('windowsapps'));
+      if (first && fs.existsSync(first)) {
+        cachedPythonBin = first;
+        return first;
+      }
+    } catch {
+      /* fallback */
+    }
+  }
+  cachedPythonBin = process.platform === 'win32' ? 'python.exe' : 'python3';
+  return cachedPythonBin;
+}
+
+/**
+ * 面向普通用户的零门槛解析：只给一个脚本/程序路径，自动推断解释器、UTF-8 参数与工作目录。
+ */
+export function resolveScriptToStep(rawPath, { timeoutSeconds = 1800 } = {}) {
+  const cleaned = String(rawPath ?? '').trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) return { ok: false, error: '请选择或输入要运行的脚本/程序路径' };
+  const ext = path.extname(cleaned).toLowerCase();
+  const dir = path.dirname(cleaned);
+  const cwd = dir && dir !== '.' && fs.existsSync(dir) ? dir : '';
+  const timeout = Number.isInteger(Number(timeoutSeconds)) && Number(timeoutSeconds) >= 1 ? Math.min(86400, Number(timeoutSeconds)) : 1800;
+
+  if (ext === '.py') {
+    return {
+      ok: true,
+      kindLabel: 'Python 脚本（自动开启 UTF-8）',
+      suggestedName: path.basename(cleaned, ext),
+      step: { command: detectPythonBinary(), args: ['-X', 'utf8', cleaned], cwd, timeoutSeconds: timeout },
+    };
+  }
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    return {
+      ok: true,
+      kindLabel: 'Node.js 脚本',
+      suggestedName: path.basename(cleaned, ext),
+      step: { command: process.execPath, args: [cleaned], cwd, timeoutSeconds: timeout },
+    };
+  }
+  if (ext === '.ps1') {
+    return {
+      ok: true,
+      kindLabel: 'PowerShell 脚本',
+      suggestedName: path.basename(cleaned, ext),
+      step: { command: 'powershell.exe', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', cleaned], cwd, timeoutSeconds: timeout },
+    };
+  }
+  if (ext === '.bat' || ext === '.cmd') {
+    return {
+      ok: true,
+      kindLabel: 'Windows 批处理脚本',
+      suggestedName: path.basename(cleaned, ext),
+      step: { command: 'cmd.exe', args: ['/c', cleaned], cwd, timeoutSeconds: timeout },
+    };
+  }
+  return {
+    ok: true,
+    kindLabel: '可执行程序',
+    suggestedName: path.basename(cleaned, ext),
+    step: { command: cleaned, args: [], cwd, timeoutSeconds: timeout },
+  };
+}
+
+/** 调用 Windows 原生文件选择框，让用户点选本地脚本文件（无需手敲路径）。 */
+export function pickLocalScriptFile() {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: '当前系统暂不支持原生文件选择框，请直接粘贴脚本路径' };
+  }
+  const ps = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$f = New-Object System.Windows.Forms.OpenFileDialog',
+    '$f.Title = "选择要定时运行的脚本或程序"',
+    '$f.Filter = "脚本与程序 (*.py;*.js;*.mjs;*.ps1;*.bat;*.cmd;*.exe)|*.py;*.js;*.mjs;*.ps1;*.bat;*.cmd;*.exe|所有文件 (*.*)|*.*"',
+    '$f.Multiselect = $false',
+    'if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }',
+  ].join('; ');
+  try {
+    const res = spawnSync('powershell.exe', ['-NoProfile', '-STA', '-Command', ps], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    const picked = String(res.stdout || '').trim();
+    if (!picked) return { ok: true, cancelled: true };
+    const resolved = resolveScriptToStep(picked);
+    if (!resolved.ok) return resolved;
+    return { ok: true, cancelled: false, path: picked, ...resolved };
+  } catch (err) {
+    return { ok: false, error: `打开文件选择框失败：${err?.message ?? err}` };
+  }
+}
+
 function atomicWriteJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -610,8 +713,19 @@ export function createScheduleManager({ dir, logger = console, nowFn = () => Dat
     },
 
     save(rawJob, { checkCwdExists = true } = {}) {
-      const existing = rawJob && typeof rawJob.id === 'string' ? jobs.find((j) => j.id === rawJob.id) || null : null;
-      const checked = validateJobInput(rawJob, { existing, checkCwdExists });
+      let input = rawJob;
+      if (input && typeof input === 'object' && typeof input.scriptPath === 'string' && input.scriptPath.trim() && (!Array.isArray(input.steps) || input.steps.length === 0)) {
+        const timeoutSecs = Number(input.timeoutSeconds) || (Number(input.timeoutMinutes) > 0 ? Math.round(Number(input.timeoutMinutes) * 60) : 1800);
+        const resolved = resolveScriptToStep(input.scriptPath, { timeoutSeconds: timeoutSecs });
+        if (!resolved.ok) return { ok: false, status: 400, error: resolved.error };
+        input = {
+          ...input,
+          name: String(input.name ?? '').trim() || resolved.suggestedName,
+          steps: [resolved.step],
+        };
+      }
+      const existing = input && typeof input.id === 'string' ? jobs.find((j) => j.id === input.id) || null : null;
+      const checked = validateJobInput(input, { existing, checkCwdExists });
       if (!checked.ok) return { ok: false, status: 400, error: checked.error };
 
       const job = checked.job;

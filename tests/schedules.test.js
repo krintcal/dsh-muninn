@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
-import { computeNextRun, createScheduleManager, validateJobInput } from '../src/schedules.js';
+import { computeNextRun, createScheduleManager, resolveScriptToStep, validateJobInput } from '../src/schedules.js';
 import { buildRoutes, createWebApi } from '../src/web.js';
 
 function tmpDir(prefix = 'muninn-sched-') {
@@ -348,5 +348,34 @@ test('Web API /schedules/* 路由：鉴权、CRUD、400 校验、409 并发与 r
   assert.equal(listAfter.payload.jobs.length, 0);
 
   schedules.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('零门槛 scriptPath 自动解析：.py/.js/.ps1 自动补解释器、UTF-8 与工作目录', () => {
+  const dir = tmpDir();
+  const pyFile = path.join(dir, 'demo_daily.py');
+  const jsFile = path.join(dir, 'demo_task.mjs');
+  fs.writeFileSync(pyFile, 'print("hi")\n', 'utf8');
+  fs.writeFileSync(jsFile, 'console.log("hi")\n', 'utf8');
+
+  const rPy = resolveScriptToStep(pyFile, { timeoutSeconds: 900 });
+  assert.equal(rPy.ok, true);
+  assert.equal(rPy.suggestedName, 'demo_daily');
+  assert.deepEqual(rPy.step.args, ['-X', 'utf8', pyFile]);
+  assert.equal(rPy.step.cwd, dir);
+
+  const mgr = createScheduleManager({ dir });
+  const saved = mgr.save({
+    name: '',
+    scriptPath: jsFile,
+    timeoutMinutes: 10,
+    trigger: { kind: 'daily', time: '09:00' },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.job.name, 'demo_task');
+  assert.equal(saved.job.steps[0].command, process.execPath);
+  assert.deepEqual(saved.job.steps[0].args, [jsFile]);
+  assert.equal(saved.job.steps[0].timeoutSeconds, 600);
+  mgr.dispose();
   fs.rmSync(dir, { recursive: true, force: true });
 });

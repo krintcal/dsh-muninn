@@ -135,6 +135,7 @@ window.__ModuleLoader__.load({
 			schedulesRun: "api/dsh-memory-notes/schedules/run",
 			schedulesDelete: "api/dsh-memory-notes/schedules/delete",
 			schedulesRuns: "api/dsh-memory-notes/schedules/runs",
+			schedulesPick: "api/dsh-memory-notes/schedules/pick",
 		};
 
 		async function fetchJson(url, body) {
@@ -9248,13 +9249,25 @@ window.__ModuleLoader__.load({
 			return `${Math.round(n / 60)} 分钟`;
 		}
 
+		function detectScriptKindHint(filePath) {
+			const clean = String(filePath || "").trim().replace(/^["']|["']$/g, "");
+			if (!clean) return "支持直接选择 .py / .js / .ps1 / .bat / .exe，自动配置解释器与 UTF-8";
+			const low = clean.toLowerCase();
+			if (low.endsWith(".py")) return "已识别为 Python 脚本：将自动使用本机 Python 并开启 UTF-8、以脚本目录为工作目录";
+			if (low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")) return "已识别为 Node.js 脚本：将自动使用本机 Node 运行";
+			if (low.endsWith(".ps1")) return "已识别为 PowerShell 脚本：将自动以 Bypass 模式静默运行";
+			if (low.endsWith(".bat") || low.endsWith(".cmd")) return "已识别为批处理脚本：将自动通过 cmd 运行";
+			return "已识别为可执行程序：将直接运行";
+		}
+
 		function SchedulesView({ initialData = null } = {}) {
 			const [data, setData] = react.useState(initialData);
 			const [loading, setLoading] = react.useState(!initialData);
 			const [error, setError] = react.useState("");
 			const [workingId, setWorkingId] = react.useState("");
-			const [editing, setEditing] = react.useState(null); // null | { isNew, id, ... }
+			const [editing, setEditing] = react.useState(null);
 			const [advOpen, setAdvOpen] = react.useState(false);
+			const [picking, setPicking] = react.useState(false);
 			const [formError, setFormError] = react.useState("");
 			const [saving, setSaving] = react.useState(false);
 			const [runsOpenId, setRunsOpenId] = react.useState("");
@@ -9315,42 +9328,68 @@ window.__ModuleLoader__.load({
 				id: "",
 				name: "",
 				enabled: true,
+				scriptPath: "",
+				timeoutMinutes: "30",
 				triggerKind: "daily",
 				dailyTime: "20:00",
 				intervalMinutes: "60",
-				steps: [{ command: "", argsText: "", cwd: "", timeoutSeconds: "1800" }],
+				steps: [],
 			});
 
-			const draftFromJob = (job) => ({
-				isNew: false,
-				id: job.id || "",
-				name: job.name || "",
-				enabled: job.enabled !== false,
-				triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
-				dailyTime: (job.trigger && job.trigger.time) || "20:00",
-				intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
-				steps: (Array.isArray(job.steps) && job.steps.length ? job.steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
-					command: s.command || "",
-					argsText: Array.isArray(s.args) ? s.args.join("\n") : "",
-					cwd: s.cwd || "",
-					timeoutSeconds: String(s.timeoutSeconds ?? 1800),
-				})),
-			});
+			const draftFromJob = (job) => {
+				const steps = Array.isArray(job.steps) ? job.steps : [];
+				const firstTimeout = steps[0] && Number(steps[0].timeoutSeconds) > 0 ? Math.max(1, Math.round(Number(steps[0].timeoutSeconds) / 60)) : 30;
+				return {
+					isNew: false,
+					id: job.id || "",
+					name: job.name || "",
+					enabled: job.enabled !== false,
+					scriptPath: "",
+					timeoutMinutes: String(firstTimeout),
+					triggerKind: job.trigger && job.trigger.kind === "interval" ? "interval" : "daily",
+					dailyTime: (job.trigger && job.trigger.time) || "20:00",
+					intervalMinutes: String((job.trigger && job.trigger.minutes) || 60),
+					steps: (steps.length ? steps : [{ command: "", args: [], cwd: "", timeoutSeconds: 1800 }]).map((s) => ({
+						command: s.command || "",
+						argsText: Array.isArray(s.args) ? s.args.join("\n") : "",
+						cwd: s.cwd || "",
+						timeoutSeconds: String(s.timeoutSeconds ?? 1800),
+					})),
+				};
+			};
 
-			const applyStepPreset = (idx, kind) => {
-				setEditing((d) => ({
-					...d,
-					steps: d.steps.map((x, i) => {
-						if (i !== idx) return x;
-						if (kind === "python") {
-							return { ...x, command: x.command || "python", argsText: x.argsText || "-X\nutf8\n你的脚本路径.py" };
-						}
-						if (kind === "node") {
-							return { ...x, command: x.command || "node", argsText: x.argsText || "你的脚本路径.mjs" };
-						}
-						return x;
-					}),
-				}));
+			const handlePickFile = async () => {
+				setPicking(true);
+				setFormError("");
+				try {
+					const res = await fetchJson(API.schedulesPick, {});
+					if (!res || res.ok === false) {
+						setFormError((res && res.error) || "打开文件选择框失败");
+						return;
+					}
+					if (res.cancelled || !res.path) return;
+					setEditing((d) => {
+						if (!d) return d;
+						const nextStep = res.step
+							? {
+									command: res.step.command || "",
+									argsText: Array.isArray(res.step.args) ? res.step.args.join("\n") : "",
+									cwd: res.step.cwd || "",
+									timeoutSeconds: String((Number(d.timeoutMinutes) || 30) * 60),
+								}
+							: null;
+						return {
+							...d,
+							scriptPath: res.path,
+							name: d.name.trim() ? d.name : res.suggestedName || d.name,
+							steps: nextStep ? [nextStep] : d.steps,
+						};
+					});
+				} catch (err) {
+					setFormError((err && err.message) || String(err));
+				} finally {
+					setPicking(false);
+				}
 			};
 
 			const handleSaveForm = async () => {
@@ -9358,6 +9397,8 @@ window.__ModuleLoader__.load({
 				setFormError("");
 				setSaving(true);
 				try {
+					const useSimpleScript = editing.isNew && !advOpen && editing.scriptPath.trim();
+					const timeoutSecs = Math.max(1, Math.min(86400, Math.round((Number(editing.timeoutMinutes) || 30) * 60)));
 					const payload = {
 						...(editing.id ? { id: editing.id } : {}),
 						name: editing.name,
@@ -9366,14 +9407,18 @@ window.__ModuleLoader__.load({
 							editing.triggerKind === "interval"
 								? { kind: "interval", minutes: Number(editing.intervalMinutes) }
 								: { kind: "daily", time: editing.dailyTime },
-						steps: editing.steps.map((s) => ({
-							command: s.command,
-							args: String(s.argsText || "")
-								.split(/\r?\n/)
-								.filter((line) => line !== ""),
-							cwd: s.cwd,
-							timeoutSeconds: Number(s.timeoutSeconds),
-						})),
+						...(useSimpleScript
+							? { scriptPath: editing.scriptPath.trim(), timeoutSeconds: timeoutSecs }
+							: {
+									steps: (editing.steps.length ? editing.steps : [{ command: "", argsText: "", cwd: "", timeoutSeconds: String(timeoutSecs) }]).map((s) => ({
+										command: s.command,
+										args: String(s.argsText || "")
+											.split(/\r?\n/)
+											.filter((line) => line !== ""),
+										cwd: s.cwd,
+										timeoutSeconds: Number(s.timeoutSeconds) || timeoutSecs,
+									})),
+								}),
 					};
 					const res = await fetchJson(API.schedulesSave, { job: payload });
 					if (!res || res.ok === false) {
@@ -9480,7 +9525,6 @@ window.__ModuleLoader__.load({
 
 			const renderEditorBody = () => {
 				if (!editing) return null;
-				const showAdv = editing.isNew || advOpen;
 				return h(
 					"div",
 					{ style: { display: "flex", flexDirection: "column", gap: T.space[4], paddingTop: editing.isNew ? 0 : T.space[3], borderTop: editing.isNew ? "none" : `1px solid ${T.border.subtle}` } },
@@ -9501,7 +9545,37 @@ window.__ModuleLoader__.load({
 								formError,
 							)
 						: null,
-					// 给人改的核心字段：名称 + 执行时间（一行搞定）
+					// 新建模式：一行选文件，零门槛！
+					editing.isNew
+						? h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[2] } },
+								h("span", { style: fieldLabel }, "选择要定时运行的脚本或程序"),
+								h(
+									"div",
+									{ style: { ...row, gap: T.space[2] } },
+									h("input", {
+										type: "text",
+										placeholder: "点击右侧「浏览文件…」直接点选，或粘贴 .py / .js / .ps1 / .exe 路径",
+										value: editing.scriptPath,
+										style: { ...fieldInput, flex: 1 },
+										onChange: (e) => setEditing((d) => ({ ...d, scriptPath: e.target.value })),
+									}),
+									h(
+										"button",
+										withFocus({
+											type: "button",
+											style: smallBtn,
+											disabled: picking,
+											onClick: () => void handlePickFile(),
+										}),
+										picking ? "选择中…" : "浏览文件…",
+									),
+								),
+								h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, detectScriptKindHint(editing.scriptPath)),
+							)
+						: null,
+					// 核心字段：任务名称 + 触发方式
 					h(
 						"div",
 						{ style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: T.space[4], alignItems: "end" } },
@@ -9511,7 +9585,7 @@ window.__ModuleLoader__.load({
 							h("span", { style: fieldLabel }, "任务名称"),
 							h("input", {
 								type: "text",
-								placeholder: "例如：明日方舟日常 (MAA)",
+								placeholder: "选完文件会自动填，也可自定义名称",
 								value: editing.name,
 								style: fieldInput,
 								onChange: (e) => setEditing((d) => ({ ...d, name: e.target.value })),
@@ -9526,6 +9600,7 @@ window.__ModuleLoader__.load({
 							onChange: (v) => setEditing((d) => ({ ...d, triggerKind: v })),
 						}),
 					),
+					// 执行时间 + 超时（分钟）
 					h(
 						"div",
 						{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[3] } },
@@ -9540,7 +9615,7 @@ window.__ModuleLoader__.load({
 										style: { ...fieldInput, width: "136px" },
 										onChange: (e) => setEditing((d) => ({ ...d, dailyTime: e.target.value })),
 									}),
-									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, `本机时间（${localTz}）`),
+									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, localTz),
 								)
 							: h(
 									"div",
@@ -9556,27 +9631,57 @@ window.__ModuleLoader__.load({
 									}),
 									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟执行一次"),
 								),
-						!editing.isNew
+						editing.isNew
 							? h(
-									"button",
-									withFocus({
-										type: "button",
-										style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.textSecondary },
-										onClick: () => setAdvOpen((v) => !v),
+									"div",
+									{ style: { ...row, gap: T.space[2] } },
+									h("span", { style: fieldLabel }, "超时"),
+									h("input", {
+										type: "number",
+										min: 1,
+										max: 1440,
+										value: editing.timeoutMinutes,
+										style: { ...fieldInput, width: "86px" },
+										onChange: (e) => setEditing((d) => ({ ...d, timeoutMinutes: e.target.value })),
 									}),
-									advOpen ? "▾ 收起脚本命令与高级参数" : "▸ 展开脚本命令与高级参数（一般由 AI 维护）",
+									h("span", { style: { fontSize: T.font.xs, color: T.color.textTertiary } }, "分钟"),
 								)
 							: null,
 					),
-					// 高级脚本命令区（编辑已有任务时默认折叠，不干扰日常改时间/改名）
-					showAdv
+					// 折叠按钮：专家模式默认收起
+					h(
+						"div",
+						{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.textTertiary, paddingLeft: 0 },
+								onClick: () => {
+									if (!advOpen && editing.steps.length === 0) {
+										setEditing((d) => ({ ...d, steps: [{ command: "", argsText: "", cwd: "", timeoutSeconds: String((Number(d.timeoutMinutes) || 30) * 60) }] }));
+									}
+									setAdvOpen((v) => !v);
+								},
+							}),
+							advOpen ? "▾ 收起高级设置（解释器 / 参数 / 多步骤）" : "▸ 高级设置（自定义解释器、参数或多步串行）",
+						),
+						h(
+							"div",
+							{ style: { ...row, gap: T.space[2] } },
+							h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => { setEditing(null); setAdvOpen(false); } }), "取消"),
+							h("button", withFocus({ type: "button", style: primaryBtn, disabled: saving, onClick: () => void handleSaveForm() }), saving ? "保存中…" : "保存"),
+						),
+					),
+					// 专家模式（仅主动展开才显示）
+					advOpen
 						? h(
 								"div",
 								{ style: { display: "flex", flexDirection: "column", gap: T.space[3], paddingTop: T.space[3], borderTop: `1px solid ${T.border.subtle}` } },
 								h(
 									"div",
-									{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
-									h("span", { style: fieldLabel }, `脚本命令（${editing.steps.length} 步）`),
+									{ style: { ...row, justifyContent: "space-between" } },
+									h("span", { style: fieldLabel }, `执行步骤（${editing.steps.length} 步，串行）`),
 									editing.steps.length < 10
 										? h(
 												"button",
@@ -9589,7 +9694,7 @@ window.__ModuleLoader__.load({
 															steps: [...d.steps, { command: "", argsText: "", cwd: "", timeoutSeconds: "1800" }],
 														})),
 												}),
-												"+ 添加下一步",
+												"+ 添加步骤",
 											)
 										: null,
 								),
@@ -9610,33 +9715,26 @@ window.__ModuleLoader__.load({
 										},
 										h(
 											"div",
-											{ style: { ...row, justifyContent: "space-between", flexWrap: "wrap", gap: T.space[2] } },
-											h("strong", { style: { fontSize: T.font.xs, color: T.color.text } }, editing.steps.length > 1 ? `步骤 ${idx + 1}` : "脚本命令"),
-											h(
-												"div",
-												{ style: { ...row, gap: T.space[2] } },
-												h("button", withFocus({ type: "button", style: { ...ghostBtn, fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` }, onClick: () => applyStepPreset(idx, "python") }), "Python 模板"),
-												h("button", withFocus({ type: "button", style: { ...ghostBtn, fontSize: T.font.xs, padding: `${T.space[1]} ${T.space[2]}` }, onClick: () => applyStepPreset(idx, "node") }), "Node 模板"),
-												editing.steps.length > 1
-													? h(
-															"button",
-															withFocus({
-																type: "button",
-																style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.danger, padding: `${T.space[1]} ${T.space[2]}` },
-																onClick: () => setEditing((d) => ({ ...d, steps: d.steps.filter((_, i) => i !== idx) })),
-															}),
-															"删除",
-														)
-													: null,
-											),
+											{ style: { ...row, justifyContent: "space-between" } },
+											h("strong", { style: { fontSize: T.font.xs, color: T.color.text } }, `步骤 ${idx + 1}`),
+											editing.steps.length > 1
+												? h(
+														"button",
+														withFocus({
+															type: "button",
+															style: { ...ghostBtn, fontSize: T.font.xs, color: T.color.danger },
+															onClick: () => setEditing((d) => ({ ...d, steps: d.steps.filter((_, i) => i !== idx) })),
+														}),
+														"删除",
+													)
+												: null,
 										),
 										h(
 											"label",
 											{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
-											h("span", { style: fieldLabel }, "程序路径（command）"),
+											h("span", { style: fieldLabel }, "程序路径"),
 											h("input", {
 												type: "text",
-												placeholder: "例如：python.exe 或 node",
 												value: st.command,
 												style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs },
 												onChange: (e) => setEditing((d) => ({ ...d, steps: d.steps.map((x, i) => (i === idx ? { ...x, command: e.target.value } : x)) })),
@@ -9648,7 +9746,6 @@ window.__ModuleLoader__.load({
 											h("span", { style: fieldLabel }, "参数（每行一项）"),
 											h("textarea", {
 												rows: 3,
-												placeholder: "-X\nutf8\n脚本路径.py",
 												value: st.argsText,
 												style: { ...fieldInput, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: T.font.xs, lineHeight: T.line.base },
 												onChange: (e) => setEditing((d) => ({ ...d, steps: d.steps.map((x, i) => (i === idx ? { ...x, argsText: e.target.value } : x)) })),
@@ -9660,10 +9757,9 @@ window.__ModuleLoader__.load({
 											h(
 												"label",
 												{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
-												h("span", { style: fieldLabel }, "工作目录（可选）"),
+												h("span", { style: fieldLabel }, "工作目录"),
 												h("input", {
 													type: "text",
-													placeholder: "留空使用默认目录",
 													value: st.cwd,
 													style: { ...fieldInput, fontSize: T.font.xs },
 													onChange: (e) => setEditing((d) => ({ ...d, steps: d.steps.map((x, i) => (i === idx ? { ...x, cwd: e.target.value } : x)) })),
@@ -9687,12 +9783,6 @@ window.__ModuleLoader__.load({
 								),
 							)
 						: null,
-					h(
-						"div",
-						{ style: { ...row, justifyContent: "flex-end", gap: T.space[2] } },
-						h("button", withFocus({ type: "button", style: ghostBtn, onClick: () => { setEditing(null); setAdvOpen(false); } }), "取消"),
-						h("button", withFocus({ type: "button", style: primaryBtn, disabled: saving, onClick: () => void handleSaveForm() }), saving ? "保存中…" : "保存"),
-					),
 				);
 			};
 
@@ -9712,7 +9802,7 @@ window.__ModuleLoader__.load({
 						"div",
 						{ style: { display: "flex", flexDirection: "column", gap: T.space[1] } },
 						h("span", { style: { fontFamily: T.serif, fontSize: T.font.display, fontWeight: 600 } }, "定时脚本"),
-						h("span", { style: muted }, "到点直接在 DSH 宿主里运行本地脚本，零模型开销"),
+						h("span", { style: muted }, "选一个本地脚本，定好时间，到点自动运行（零模型开销）"),
 					),
 					h(
 						"button",
@@ -9721,7 +9811,7 @@ window.__ModuleLoader__.load({
 							style: primaryBtn,
 							onClick: () => {
 								setFormError("");
-								setAdvOpen(true);
+								setAdvOpen(false);
 								setEditing(blankDraft());
 							},
 						}),
@@ -9730,7 +9820,7 @@ window.__ModuleLoader__.load({
 				),
 				error ? h("div", { style: { fontSize: T.font.xs, color: T.color.danger } }, error) : null,
 
-				// 仅「新建任务」时在顶部弹出卡片
+				// 仅「新建任务」时在顶部弹出极简卡片
 				editing && editing.isNew
 					? h(
 							"section",
@@ -9745,16 +9835,16 @@ window.__ModuleLoader__.load({
 						)
 					: null,
 
-				// 任务列表卡片（点击「编辑」在当前卡片内部原地展开！）
+				// 任务列表卡片（点击「编辑」在当前卡片内部原地展开）
 				loading && !data
 					? h(UiSkeleton, { lines: 4 })
 					: jobs.length === 0
 						? h(UiEmptyState, {
-								message: "还没有定时脚本任务。可以让 AI 帮你添加，或点右上角「+ 新建任务」。",
+								message: "还没有定时脚本任务。点右上角「+ 新建任务」选一个本地脚本即可。",
 								actionLabel: "+ 新建任务",
 								onAction: () => {
 									setFormError("");
-									setAdvOpen(true);
+									setAdvOpen(false);
 									setEditing(blankDraft());
 								},
 							})
@@ -9841,7 +9931,6 @@ window.__ModuleLoader__.load({
 												}),
 											),
 										),
-										// 第二行：直观摘要条
 										h(
 											"div",
 											{
@@ -9881,9 +9970,7 @@ window.__ModuleLoader__.load({
 														: ""),
 											),
 										),
-										// 原地展开的编辑面板（在当前任务卡片内部！）
 										isEditingThis ? renderEditorBody() : null,
-										// 原地展开的运行记录
 										isRunsOpen
 											? h(
 													"div",
