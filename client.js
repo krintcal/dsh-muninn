@@ -410,6 +410,9 @@ window.__ModuleLoader__.load({
 #dmn-topbar-restart-host[hidden] {
   display: none;
 }
+html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
+  display: none;
+}
 .dmn-tr-divider {
   flex: none;
   width: 1px;
@@ -12909,6 +12912,7 @@ window.__ModuleLoader__.load({
 			let errorTimer = 0;
 			let busyTimer = 0;
 			let toastTimer = 0;
+			let supported = true;
 
 			const host = document.createElement("div");
 			host.id = "dmn-topbar-restart-host";
@@ -13093,10 +13097,71 @@ window.__ModuleLoader__.load({
 				return null;
 			};
 
+			const beforeConversationHeaderRight = () => {
+				// 会话头部最右侧是 corner 槽位，其左边紧挨 utilities（可能为空）。按钮放在它们左侧。
+				const corner = document.querySelector("[data-conversation-header-corner]");
+				if (corner) {
+					for (const el of [corner.previousElementSibling, corner]) {
+						if (!el) continue;
+						const rect = el.getBoundingClientRect();
+						if (rect.width > 0 && rect.height > 0 && rect.top < 120) {
+							return { mode: "before", right: rect.left - 10, top: rect.top, height: rect.height };
+						}
+					}
+				}
+				return { mode: "before", right: window.innerWidth - 16, top: 11, height: 28 };
+			};
+
+			const findDarwinAnchor = () => {
+				if (document.documentElement.getAttribute("data-platform") !== "darwin") return null;
+				const leading = document.querySelector("[data-shell-leading]");
+				// 侧栏收起：DSH 把“展开侧栏 / 新会话”挪到红绿灯右侧的 leading 座；顶栏空间要被会话标题占用，
+				// 所以把重启键挂在会话头部右侧工具按钮的左边（全局面板没有会话头时退回到窗口右上角）。
+				if (leading && !leading.hasAttribute("inert")) {
+					const rect = leading.getBoundingClientRect();
+					if (rect.width > 0 && rect.height > 0) return beforeConversationHeaderRight();
+				}
+				// 侧栏展开：贴在侧栏右上角的收起按钮左侧。
+				const toggle = document.querySelector("[data-sidebar-toggle]");
+				if (toggle) {
+					const rect = toggle.getBoundingClientRect();
+					if (rect.width > 0 && rect.height > 0 && rect.top < 80) {
+						return { mode: "before", right: rect.left - 6, top: rect.top, height: Math.max(28, rect.height) };
+					}
+				}
+				return null;
+			};
+
 			const tickPlace = () => {
 				if (disposed) return;
+				if (!supported) {
+					host.hidden = true;
+					return;
+				}
 				// 如果旧版独立插件已挂载，主动隐藏避免双按钮重复
 				if (document.getElementById("dsh-topbar-restart-host")) {
+					host.hidden = true;
+					return;
+				}
+				// macOS：DSH 没有 Windows 菜单条。侧栏展开时贴在侧栏右上角收起按钮的左侧；
+				// 侧栏收起时接在 DSH 自带的“展开侧栏 / 新会话”按钮右侧（红绿灯之后）。
+				const anchor = findDarwinAnchor();
+				if (anchor) {
+					host.hidden = false;
+					host.style.right = "auto";
+					if (anchor.mode === "after") {
+						host.style.left = `${Math.round(anchor.left)}px`;
+					} else {
+						host.style.left = "auto";
+						host.style.right = `${Math.max(4, Math.round(window.innerWidth - anchor.right))}px`;
+					}
+					const height = Math.max(28, Math.round(anchor.height));
+					const top = Math.max(0, Math.round(anchor.top + (anchor.height - height) / 2));
+					host.style.top = `${top}px`;
+					host.style.height = `${height}px`;
+					return;
+				}
+				if (document.documentElement.getAttribute("data-platform") === "darwin") {
 					host.hidden = true;
 					return;
 				}
@@ -13113,6 +13178,7 @@ window.__ModuleLoader__.load({
 				const left = (right === null ? strip.rect.right : right) + 4;
 				const height = Math.max(28, Math.round(strip.rect.height));
 				const top = Math.max(0, Math.round(strip.rect.top + (strip.rect.height - height) / 2));
+				host.style.right = "auto";
 				host.style.left = `${Math.round(left)}px`;
 				host.style.top = `${top}px`;
 				host.style.height = `${height}px`;
@@ -13128,7 +13194,9 @@ window.__ModuleLoader__.load({
 				void fetchJson(`${RESTART_API}/info`)
 					.then((info) => {
 						if (info && info.token) bootToken = info.token;
-						if (info && info.available === false) host.hidden = true;
+						supported = !(info && info.available === false);
+						if (!supported) host.hidden = true;
+						else tickPlace();
 					})
 					.catch(() => {});
 				void fetchJson(`${RESTART_API}/prefs`)

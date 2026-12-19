@@ -103,6 +103,23 @@ function systemBinary(parts) {
 
 function resolveNode() {
   const exeDir = dirname(process.execPath);
+  if (process.platform === 'darwin') {
+    // macOS bundle layout: Contents/MacOS/<App> -> Contents/Resources/runtime/...
+    // Use the real bundled Node binary (plain node, not the Electron executable,
+    // which would need ELECTRON_RUN_AS_NODE and would not survive the app quit).
+    const candidates = [
+      join(exeDir, '..', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node'),
+      join(exeDir, '..', 'Resources', 'runtime', 'bin', 'node'),
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        /* try next candidate */
+      }
+    }
+    return null;
+  }
   const explicit = join(
     exeDir, 'resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node.exe',
   );
@@ -137,15 +154,27 @@ async function writePrefs(skipConfirm) {
 }
 
 function resolveTarget() {
-  if (process.platform !== 'win32') {
-    return { ok: false, reason: '顶栏重启目前仅支持 Windows 桌面版 DSH。' };
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+    return { ok: false, reason: '顶栏重启目前仅支持 Windows 与 macOS 桌面版 DSH。' };
   }
   const appPid = process.ppid;
   const exePath = process.execPath;
   if (typeof appPid !== 'number' || appPid <= 1) {
     return { ok: false, reason: '无法读取父进程 PID。' };
   }
-  if (typeof exePath !== 'string' || exePath === '' || extname(exePath).toLowerCase() !== '.exe') {
+  if (typeof exePath !== 'string' || exePath === '') {
+    return { ok: false, reason: '当前进程不是由桌面应用启动。' };
+  }
+  let appBundle;
+  if (process.platform === 'darwin') {
+    // The Desktop Host is a child of the Electron main process and runs under
+    // the app bundle's executable, e.g. /Applications/DSH.app/Contents/MacOS/DSH.
+    const match = /^(.*?\.app)(?:\/|$)/.exec(exePath);
+    if (match === null) {
+      return { ok: false, reason: '当前进程不是由 macOS 桌面应用启动。' };
+    }
+    appBundle = match[1];
+  } else if (extname(exePath).toLowerCase() !== '.exe') {
     return { ok: false, reason: '当前进程不是由桌面应用启动。' };
   }
   if (process.connected !== true || typeof process.send !== 'function') {
@@ -155,6 +184,7 @@ function resolveTarget() {
     ok: true,
     appPid,
     exePath,
+    appBundle: appBundle ?? null,
     appName: basename(exePath),
     workingDir: process.cwd() === '' ? dirname(exePath) : process.cwd(),
   };
@@ -178,13 +208,56 @@ async function startHelper(target, dryRun = false, port = DESKTOP_PORT) {
   const configPath = join(dir, HELPER_CONFIG);
   writeFileSync(configPath, JSON.stringify({
     appPid: target.appPid,
+    hostPid: process.pid,
     exePath: target.exePath,
+    appBundle: target.appBundle ?? null,
+    platform: process.platform,
     port,
     workingDir: target.workingDir ?? null,
     env,
     dryRun,
     requestedAt: new Date().toISOString(),
   }, null, 2), 'utf8');
+
+  if (process.platform === 'darwin') {
+    // macOS has no WMI/taskkill. Spawn the helper as a detached session leader
+    // with the bundled Node binary; it survives Electron quitting and relaunches
+    // the .app bundle through /usr/bin/open.
+    const launched = await new Promise((resolve) => {
+      let child;
+      try {
+        child = spawn(node, [HELPER_SCRIPT, configPath], { detached: true, stdio: 'ignore' });
+      } catch (error) {
+        resolve({ pid: null, error: `无法启动重启助手：${String(error?.code ?? error?.message ?? error)}` });
+        return;
+      }
+      let settled = false;
+      const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      child.once('error', (error) => {
+        settle({ pid: null, error: `无法启动重启助手：${String(error?.code ?? error?.message ?? error)}` });
+      });
+      child.once('spawn', () => {
+        const pid = child.pid ?? null;
+        try {
+          child.unref();
+        } catch {
+          /* the helper is already running */
+        }
+        settle(pid !== null && pid > 0 ? { pid } : { pid: null, error: '重启助手未返回进程号' });
+      });
+    });
+    return {
+      helperPid: launched.pid,
+      error: launched.error,
+      dir,
+      logPath: join(dir, 'relaunch.log'),
+      node,
+    };
+  }
 
   const commandLine = `"${node}" "${HELPER_SCRIPT}" "${configPath}"`;
   const psCommand = 'Invoke-CimMethod -ClassName Win32_Process -MethodName Create '
@@ -303,7 +376,11 @@ export function registerTopbarRestart(ctx) {
           restartFailed,
           available: target.ok && node !== null,
           reason: target.ok
-            ? (node === null ? '找不到 DSH 自带的 node.exe，重启助手无法运行。' : null)
+            ? (node === null
+              ? (process.platform === 'darwin'
+                ? '找不到 DSH 自带的 Node 运行时，重启助手无法运行。'
+                : '找不到 DSH 自带的 node.exe，重启助手无法运行。')
+              : null)
             : target.reason,
           appPid: target.ok ? target.appPid : null,
           appName: target.ok ? target.appName : null,

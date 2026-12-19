@@ -77,7 +77,7 @@
         <li><b>约定跟进账本</b>：通过 <code>heart_followup_create</code> 登记期待点，按活跃时段、每日配额与精确一次回执对账安全唤醒会话。</li>
         <li><b>克制防打扰门禁</b>：支持<b>专注模式</b>（30m / 1h / 2h 定时暂停自动恢复）、<b>活跃冷却</b>（刚聊过暂停唤醒）、<b>会话白名单</b>与一键刹车。</li>
         <li><b>技能安全管理</b>：支持技能禁用隔离、历史回滚、静态安全审计与 Read-Before-Write SHA-256 校验。</li>
-        <li><b>内置顶栏重启助手</b>：Windows 桌面端顶栏一键安全重启（<code>Ctrl+Alt+R</code>，WMI 脱离进程树重启 + 自动探活重载）。</li>
+        <li><b>内置顶栏重启助手</b>：Windows / macOS 桌面端顶栏一键安全重启（<code>Ctrl+Alt+R</code>；Windows 走 WMI 脱离进程树，macOS 由独立 Node 助手退出 Electron 进程树后经 LaunchServices 重开 .app，自动探活重载）。</li>
       </ul>
     </td>
   </tr>
@@ -244,7 +244,7 @@ npm run sync
 | `approvalMode` | `'ask'` | 破坏性写入审批策略：`ask` / `stage` / `auto` |
 | `threatScan` | `true` | 写入口 Prompt Injection 粗筛 |
 | `strictReadBeforeWrite` | `true` | 技能写入前必须先读且磁盘 SHA-256 未变更 |
-| `topbarRestartEnabled` | `true` | 启用 Windows 桌面端顶栏一键安全重启助手 |
+| `topbarRestartEnabled` | `true` | 启用 Windows / macOS 桌面端顶栏一键安全重启助手 |
 | `webPanelEnabled` | `true` | 启用左侧栏面板与 loopback HTTP API 路由 |
 
 </details>
@@ -271,7 +271,7 @@ dsh-muninn/
 │   ├── skill-audit.js            # 技能静态安全审计与 Metadata 预算测量
 │   ├── gateway/                  # 零依赖微信/Telegram 网关、滑动静默窗口、审批/提问桥接与开机守护
 │   ├── heartbeat/                # 零依赖心跳引擎（多闸门、专注模式、冷却、白名单、精确一次回执）
-│   ├── restart/                  # Windows 桌面端顶栏安全重启助手（WMI relaunch-helper.cjs）
+│   ├── restart/                  # Windows / macOS 桌面端顶栏安全重启助手（relaunch-helper.cjs）
 │   └── web.js                    # 面板、引擎、心跳与网关 loopback HTTP API 路由
 ├── locale/                       # 中/英双语插件元数据
 ├── docs/                         # 双主题 Banner 与界面截图
@@ -293,7 +293,7 @@ dsh-muninn/
 - **[dsh-spirit](https://github.com/drscrewdriver/dsh-spirit)**（drscrewdriver）  
   富有温度的 DSH 人格与时间线记忆插件：启发了记忆**四档温度衰减视图（热/暖/冷/淡）**、**统一注入门禁**与防人称混淆提示。
 - **`dsh-topbar-restart`**  
-  稳定可靠的 Windows DSH 桌面端顶栏重启助手（WMI 脱离进程树重启 + `BOOT_TOKEN` 探活重载），其核心实现已整合内置至 `src/restart/`。
+  稳定可靠的 Windows / macOS DSH 桌面端顶栏重启助手（WMI / launchd 脱离进程树重启 + `BOOT_TOKEN` 探活重载），其核心实现已整合内置至 `src/restart/`。
 
 ---
 

@@ -257,6 +257,186 @@ function launch(exePath, workingDir, env) {
   })
 }
 
+/**
+ * macOS support: the helper is a detached session leader started with the
+ * bundled Node binary. It force-quits the Electron process tree (the same
+ * semantics as `taskkill /T /F` on Windows), waits for the old Host port to
+ * clear, then asks LaunchServices to open a fresh instance of the .app bundle.
+ */
+
+/** Executable path of a live PID on macOS, or null. */
+function macExecutablePath(pid) {
+  if (!Number.isFinite(pid) || pid <= 0) return null
+  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8' })
+  if (result.error) return null
+  const line = String(result.stdout ?? '').trim().split('\n')[0]?.trim() ?? ''
+  return line === '' ? null : line
+}
+
+/** All descendant PIDs of a PID on macOS (breadth-first, excluding the PID itself). */
+function macDescendants(pid) {
+  const result = spawnSync('/bin/ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+  if (result.error || result.status !== 0) return []
+  const children = new Map()
+  for (const line of String(result.stdout ?? '').split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
+    if (match === null) continue
+    const child = Number(match[1])
+    const parent = Number(match[2])
+    if (!children.has(parent)) children.set(parent, [])
+    children.get(parent).push(child)
+  }
+  const found = []
+  const queue = [...(children.get(pid) ?? [])]
+  const seen = new Set(queue)
+  while (queue.length > 0) {
+    const current = queue.shift()
+    found.push(current)
+    for (const child of children.get(current) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      queue.push(child)
+    }
+  }
+  return found
+}
+
+/** Compare two executable paths, resolving symlinks (e.g. /var vs /private/var) when possible. */
+function sameExecutable(actual, expected) {
+  try {
+    return fs.realpathSync(actual) === fs.realpathSync(expected)
+  } catch {
+    return path.resolve(actual) === path.resolve(expected)
+  }
+}
+
+/** Ask LaunchServices to open a fresh instance of the app bundle. */
+function launchMac(appBundle, env) {
+  return new Promise((resolve) => {
+    const args = ['-n', '-a', appBundle]
+    for (const key of ['DSH_HOME', 'DSH_PROFILE', 'DSH_PROFILE_DIR']) {
+      const value = env?.[key]
+      if (typeof value === 'string' && value !== '') args.push('--env', `${key}=${value}`)
+    }
+    log(`launch: /usr/bin/open ${args.map((arg) => JSON.stringify(arg)).join(' ')}`)
+    let child
+    try {
+      child = spawn('/usr/bin/open', args, { stdio: 'ignore' })
+    } catch (error) {
+      log(`launch threw: ${String(error && error.message ? error.message : error)}`)
+      resolve(false)
+      return
+    }
+    let settled = false
+    const settle = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    child.once('error', (error) => {
+      log(`launch failed: ${String(error && error.code ? error.code : error)}`)
+      settle(false)
+    })
+    child.once('exit', (code, signal) => {
+      log(`open exited: code=${String(code)} signal=${String(signal)}`)
+      settle(code === 0)
+    })
+  })
+}
+
+async function mainDarwin(config, options) {
+  const { appPid, exePath, port, env, graceMs, dryRun } = options
+  let appBundle = typeof config.appBundle === 'string' && config.appBundle !== '' ? config.appBundle : null
+  if (appBundle === null) {
+    const match = /^(.*?\.app)(?:\/|$)/.exec(exePath)
+    if (match !== null) appBundle = match[1]
+  }
+
+  await sleep(graceMs)
+
+  if (dryRun) {
+    const actual = macExecutablePath(appPid)
+    const busy = await portBusy(port)
+    log(`dry run: target alive=${String(alive(appPid))} executable=${JSON.stringify(actual)} expected=${JSON.stringify(exePath)}`)
+    log(`dry run: port ${String(port)} busy=${String(busy)}`)
+    log(`dry run: app bundle=${JSON.stringify(appBundle)} exists=${String(appBundle !== null && fs.existsSync(appBundle))}`)
+    log(`dry run: open exists=${String(fs.existsSync('/usr/bin/open'))} ps exists=${String(fs.existsSync('/bin/ps'))}`)
+    const verdict = actual !== null && sameExecutable(actual, exePath)
+      ? 'target verified, everything needed is present; a real run would quit and relaunch'
+      : 'target NOT verified; a real run would refuse'
+    log(`dry run: ${verdict}`)
+    log('done')
+    return
+  }
+
+  if (appBundle === null) {
+    log('REFUSING: cannot resolve the .app bundle from exePath')
+    process.exit(3)
+  }
+  if (!fs.existsSync(appBundle)) {
+    log(`REFUSING: app bundle does not exist: ${appBundle}`)
+    process.exit(3)
+  }
+
+  if (!alive(appPid)) {
+    log('target pid is already gone; nothing to kill')
+  } else {
+    const actual = macExecutablePath(appPid)
+    if (actual === null) {
+      log(`REFUSING to kill pid ${String(appPid)}: could not read its executable path to verify it is ${JSON.stringify(exePath)}`)
+      process.exit(3)
+    }
+    if (!sameExecutable(actual, exePath)) {
+      log(`REFUSING to kill pid ${String(appPid)}: executable is ${JSON.stringify(actual)}, expected ${JSON.stringify(exePath)}`)
+      process.exit(3)
+    }
+    // Collect the whole Electron tree first (including the Host). The helper is
+    // itself a child of the Host through ps, so it must exclude its own PID.
+    const targets = [...macDescendants(appPid).filter((pid) => pid !== process.pid && pid > 1).reverse(), appPid]
+    let killed = 0
+    for (const pid of targets) {
+      try {
+        process.kill(pid, 'SIGKILL')
+        killed += 1
+      } catch (error) {
+        if (error.code !== 'ESRCH') log(`kill pid ${String(pid)} failed: ${String(error.code ?? error.message)}`)
+      }
+    }
+    log(`sent SIGKILL to ${String(killed)}/${String(targets.length)} process(es): ${targets.join(',')}`)
+  }
+
+  const deadline = Date.now() + 40000
+  let cleared = false
+  while (Date.now() < deadline) {
+    const busy = await portBusy(port)
+    if (!alive(appPid) && !busy) {
+      cleared = true
+      break
+    }
+    await sleep(400)
+  }
+  if (cleared) {
+    log('process and port are clear; launching')
+  } else {
+    log(
+      `WARNING: after 40s the old process is ${alive(appPid) ? 'still alive' : 'gone'} `
+      + `and port ${String(port)} is still held; launching anyway`,
+    )
+  }
+
+  let started = false
+  for (let attempt = 1; attempt <= 3 && !started; attempt += 1) {
+    started = await launchMac(appBundle, env)
+    log(started ? `launch request accepted on attempt ${String(attempt)}` : `launch attempt ${String(attempt)} failed`)
+    if (!started) await sleep(800)
+  }
+  if (!started) {
+    log('LAUNCH FAILED - DSH has to be reopened by hand')
+    process.exit(4)
+  }
+  log('done')
+}
+
 async function main() {
   let config
   try {
@@ -280,6 +460,11 @@ async function main() {
   const dryRun = config.dryRun === true
 
   log(`start: helper pid ${String(process.pid)}; appPid=${String(appPid)} port=${String(port)} exe=${exePath}${dryRun ? ' [DRY RUN]' : ''}`)
+
+  if (process.platform === 'darwin') {
+    await mainDarwin(config, { appPid, exePath, port, env, graceMs, dryRun })
+    return
+  }
 
   // Let the HTTP response that started this helper reach the browser first.
   await sleep(graceMs)

@@ -2,6 +2,11 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## Unreleased（本机补丁）— 顶栏重启支持 macOS
+
+- **macOS 顶栏重启键**：侧栏展开时显示在侧栏右上角收起按钮左侧；侧栏收起时显示在会话头部右侧工具按钮旁（全局面板退回到窗口右上角）。`Ctrl+Alt+R` 在 macOS 同样可用（Control + Option + R）。
+- **macOS 重启后端**：用 DSH 自带的 Node 运行时拉起脱离会话的重启助手；先校验目标 PID 的 `ps` 可执行路径与应用一致，再终止整个 Electron 进程树、等待旧端口释放，最后通过 `/usr/bin/open -n -a <App>.app --env …` 重新打开桌面端。Windows 的 WMI/taskkill 路径保持不变。
+
 ## 0.29.0 — 定时脚本全面升级
 
 - **触发规则补齐**：在「每天 / 间隔」基础上新增 **每周指定星期几（`weekly`）** 与 **一次性定时（`once`）**（触发后自动停用）。
