@@ -1425,6 +1425,109 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 			]);
 		}
 
+		/* ---------------------- 视图级 ErrorBoundary（防局部异常导致整页白屏） ---------------------- */
+		const BaseComponent = typeof react.Component === "function" ? react.Component : null;
+		const PanelErrorBoundary = BaseComponent
+			? class PanelErrorBoundaryImpl extends BaseComponent {
+					constructor(props) {
+						super(props);
+						this.state = { error: null };
+					}
+					static getDerivedStateFromError(error) {
+						return { error: error || new Error("Render error") };
+					}
+					componentDidCatch(error) {
+						try {
+							console.warn(`[dsh-muninn] view "${this.props.label || "panel"}" render error:`, error);
+						} catch {
+							/* ignore */
+						}
+					}
+					componentDidUpdate(prevProps) {
+						if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+							this.setState({ error: null });
+						}
+					}
+					render() {
+						if (!this.state.error) return this.props.children ?? null;
+						const msg = this.state.error?.message || String(this.state.error);
+						return h(
+							"div",
+							{
+								"data-dmn-error-boundary": this.props.label || "panel",
+								style: {
+									padding: T.space[6],
+									margin: `${T.space[4]} auto`,
+									maxWidth: "640px",
+									borderRadius: T.radius.lg,
+									border: `1px solid ${T.color.dangerBorder}`,
+									background: T.color.dangerBg,
+									color: T.color.text,
+									display: "flex",
+									flexDirection: "column",
+									gap: T.space[3],
+								},
+							},
+							h(
+								"div",
+								{ style: { fontSize: T.font.md, fontWeight: 600, color: T.color.danger } },
+								`「${this.props.label || "当前视图"}」渲染遇到异常（已隔离，未影响其他页面）`,
+							),
+							h(
+								"div",
+								{
+									style: {
+										fontSize: T.font.xs,
+										fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+										color: T.color.textSecondary,
+										wordBreak: "break-word",
+										padding: T.space[3],
+										borderRadius: T.radius.md,
+										background: T.color.bgBase,
+										border: `1px solid ${T.color.borderLight}`,
+									},
+								},
+								msg,
+							),
+							h(
+								"div",
+								{ style: { display: "flex", gap: T.space[2], alignItems: "center" } },
+								h(
+									"button",
+									{
+										type: "button",
+										style: { ...primaryBtn, padding: `${T.space[2]} ${T.space[4]}`, fontSize: T.font.xs },
+										onClick: () => this.setState({ error: null }),
+									},
+									"重新渲染",
+								),
+								typeof this.props.onReset === "function"
+									? h(
+											"button",
+											{
+												type: "button",
+												className: "dmn-ghost",
+												style: { ...ghostBtn, padding: `${T.space[2]} ${T.space[4]}`, fontSize: T.font.xs },
+												onClick: () => {
+													this.setState({ error: null });
+													this.props.onReset();
+												},
+											},
+											"返回导图",
+										)
+									: null,
+							),
+						);
+					}
+				}
+			: function PanelErrorBoundaryPassthrough({ children }) {
+					return children ?? null;
+				};
+
+		function withBoundary(label, resetKey, onReset, child) {
+			return BaseComponent ? h(PanelErrorBoundary, { label, resetKey, onReset }, child) : child;
+		}
+
 		/* ------------------------------- entry card ------------------------------ */
 
 		function EntryCard({ target, entry, index, busy, saved, pinned, expiry, temp, onPin, onSetExpiry, onSave, onRemove, onEditingChange }) {
@@ -5783,8 +5886,7 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 			);
 		}
 
-
-		function RuminateVisualizer({ enabled, dailyTime, intervalHours, onRefreshed }) {
+		function RuminateVisualizer({ enabled, dailyTime, intervalHours, engineMode = "ai", onRefreshed }) {
 			const [info, setInfo] = react.useState(null);
 			const [loading, setLoading] = react.useState(true);
 			const [working, setWorking] = react.useState("");
@@ -5832,6 +5934,11 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 								? `生成 ${s.proposals_staged} 条拆分/去重提案，请在右上角「活动中心 → 待确认」批准`
 								: "当前没有需要拆分或与 SOUL 重复的长记忆",
 						);
+					} else if (action === "reflect") {
+						const r = res.reflection || {};
+						const modeLabel = r.mode === "llm" ? "外置 AI" : r.mode === "host-llm" ? "宿主 AI" : "本地聚簇";
+						const count = Array.isArray(r.insights) ? r.insights.length : 0;
+						notify.success(`反思完成（${modeLabel}）：提炼 ${count} 条洞察${r.enqueued ? `，已入建议队列 ${r.enqueued} 条` : ""}`);
 					}
 					await loadInfo();
 					if (typeof onRefreshed === "function") await onRefreshed();
@@ -6017,6 +6124,20 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 						h("strong", { style: { fontSize: T.font.md } }, "自主定时记忆整理（自反刍）"),
 						h(
 							"span",
+							{
+								style: {
+									fontSize: T.font.xs,
+									padding: "2px 8px",
+									borderRadius: T.radius.pill,
+									background: engineMode === "ai" ? T.palette.accentBg : T.color.bgLayer2,
+									color: engineMode === "ai" ? T.palette.accent : T.color.textSecondary,
+									fontWeight: 500,
+								},
+							},
+							engineMode === "ai" ? "AI 优先整理" : "仅本地规则",
+						),
+						h(
+							"span",
 							{ style: { display: "inline-flex", alignItems: "center", gap: T.space[2], fontSize: T.font.xs, color: T.color.textSecondary } },
 							h("span", { style: { width: "7px", height: "7px", borderRadius: T.radius.pill, background: statusTone } }),
 							loading ? "读取中…" : `${statusText} · 累计 ${info?.runCount ?? 0} 次`,
@@ -6024,7 +6145,7 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 					),
 					h(
 						"div",
-						{ style: { display: "flex", alignItems: "center", gap: T.space[2] } },
+						{ style: { display: "flex", alignItems: "center", gap: T.space[2], flexWrap: "wrap" } },
 						running
 							? h(
 									"button",
@@ -6054,9 +6175,22 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 								className: "dmn-ghost",
 								style: { ...ghostBtn, padding: `${T.space[2]} ${T.space[3]}`, fontSize: T.font.xs },
 								disabled: Boolean(working),
+								title: "扫描过长可拆分条目及与 SOUL.md 重叠内容（送入待确认队列）",
 								onClick: () => void triggerAction("split_dedup"),
 							}),
 							working === "split_dedup" ? "扫描中…" : "拆分去重",
+						),
+						h(
+							"button",
+							withFocus({
+								type: "button",
+								className: "dmn-ghost",
+								style: { ...ghostBtn, padding: `${T.space[2]} ${T.space[3]}`, fontSize: T.font.xs },
+								disabled: Boolean(working),
+								title: "提炼近期高频偏好与工程约束为高阶洞察",
+								onClick: () => void triggerAction("reflect"),
+							}),
+							working === "reflect" ? "反思中…" : "立即反思",
 						),
 					),
 				),
@@ -6754,8 +6888,31 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 												enabled: ruminateOn,
 												dailyTime: form.ruminateDailyTime || "",
 												intervalHours: form.ruminateIntervalHours || 24,
+												engineMode: form.ruminateEngineMode || "ai",
 												onRefreshed: onSaved,
 											}),
+											h(
+												"div",
+												{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: T.space[4], flexWrap: "wrap" } },
+												h(
+													"div",
+													{ style: fieldBox },
+													h("span", { style: { fontSize: T.font.sm, fontWeight: 500 } }, "整理推理模式"),
+													h(
+														"span",
+														{ style: { fontSize: T.font.xs, color: T.color.textTertiary } },
+														(form.ruminateEngineMode || "ai") === "ai"
+															? "优先调用已配置的外置 L2 / 宿主 AI 做语义提炼，缺省自动降级本地规则"
+															: "仅使用纯本地 HRR-256 与规则聚簇，不调用任何大模型（零费用）",
+													),
+												),
+												h(
+													"div",
+													{ style: segWrap },
+													h("button", withFocus({ type: "button", style: segBtn((form.ruminateEngineMode || "ai") === "ai"), onClick: () => applyImmediate({ ruminateEngineMode: "ai" }) }), "AI 优先（推荐）"),
+													h("button", withFocus({ type: "button", style: segBtn(form.ruminateEngineMode === "local"), onClick: () => applyImmediate({ ruminateEngineMode: "local" }) }), "仅本地规则"),
+												),
+											),
 											renderToggle("ruminateEnabled", "启用定时自主整理", "空闲时自动清理过期临时记忆、检出重复条目"),
 											ruminateOn
 												? h(
@@ -8882,56 +9039,10 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 								className: "dmn-ghost",
 								style: ghostBtn,
 								disabled: Boolean(working),
-								onClick: () => void runAction("ruminate_run"),
+								title: "重新为全库记忆建立本地 HRR-256 / 外部语义向量与 FTS5 索引",
+								onClick: () => void runAction("reindex"),
 							}),
-							working === "ruminate_run" ? "整理中…" : "立即整理",
-						),
-						h(
-							"button",
-							withFocus({
-								type: "button",
-								className: "dmn-ghost",
-								style: ghostBtn,
-								disabled: Boolean(working),
-								title: "自动拆分超长记忆段落并检出与 SOUL.md 重复内容（送入待确认队列）",
-								onClick: () => void runAction("split_dedup"),
-							}),
-							working === "split_dedup" ? "分析中…" : "拆分 / 去重",
-						),
-						info && info.ruminate && info.ruminate.running
-							? h(
-									"button",
-									withFocus({
-										type: "button",
-										style: dangerBtn,
-										onClick: () => void runAction("ruminate_cancel"),
-									}),
-									"取消整理",
-								)
-							: null,
-						expanded
-							? h(
-									"button",
-									withFocus({
-										type: "button",
-										className: "dmn-ghost",
-										style: ghostBtn,
-										disabled: Boolean(working),
-										onClick: () => void runAction("reindex"),
-									}),
-									working === "reindex" ? "重建中…" : "重建索引",
-								)
-							: null,
-						h(
-							"button",
-							withFocus({
-								type: "button",
-								className: "dmn-primary",
-								style: { ...primaryBtn, borderRadius: T.radius.md },
-								disabled: Boolean(working),
-								onClick: () => void runAction("reflect", { enqueueSuggestions: false }),
-							}),
-							working === "reflect" ? "反思中…" : "立即反思",
+							working === "reindex" ? "重建中…" : "重建索引",
 						),
 					),
 				),
@@ -10384,7 +10495,6 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 			);
 		}
 
-
 		function PanelPage() {
 			const [state, setState] = react.useState(null);
 			const [error, setError] = react.useState("");
@@ -10886,55 +10996,80 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 							}),
 						)
 					: null,
-				// 视图 1：Claude 暖纸风文字思维导图 / 记忆网格
+				// 视图 1：暖纸风文字思维导图 / 记忆网格
 				mainView === "constellation"
-					? h(MemoryMindMapView, {
-							graph: graphData,
-							soul: soulData,
-							fullScreen: true,
-							onOpenMemory: (target) => {
-								if (target && state.targets && state.targets[target]) setActiveTrack(target);
-								setMainView("memory");
-							},
-							onOpenSoul: () => setMainView("soul"),
-						})
+					? withBoundary(
+							"导图",
+							mainView,
+							null,
+							h(MemoryMindMapView, {
+								graph: graphData,
+								soul: soulData,
+								fullScreen: true,
+								onOpenMemory: (target) => {
+									if (target && state.targets && state.targets[target]) setActiveTrack(target);
+									setMainView("memory");
+								},
+								onOpenSoul: () => setMainView("soul"),
+							}),
+						)
 					: null,
 				// 视图 3：SOUL 人格管理
 				mainView === "soul"
-					? h(SoulView, {
-							soul: soulData,
-							onChanged: (nextSoul) => {
-								setSoulData(nextSoul);
-								fetchJson(API.graph).then((d) => {
-									if (d && d.ok !== false && Array.isArray(d.nodes)) setGraphData(d);
-								}).catch(() => {});
-							},
-						})
+					? withBoundary(
+							"SOUL",
+							mainView,
+							() => setMainView("constellation"),
+							h(SoulView, {
+								soul: soulData,
+								onChanged: (nextSoul) => {
+									setSoulData(nextSoul);
+									fetchJson(API.graph).then((d) => {
+										if (d && d.ok !== false && Array.isArray(d.nodes)) setGraphData(d);
+									}).catch(() => {});
+								},
+							}),
+						)
 					: null,
 				// 视图 5：技能库管理
-				mainView === "skills" ? h(SkillsView, null) : null,
+				mainView === "skills"
+					? withBoundary("技能", mainView, () => setMainView("constellation"), h(SkillsView, null))
+					: null,
 				// 视图 6：多平台 IM 连接管理
-				mainView === "gateway" ? h(GatewayView, null) : null,
+				mainView === "gateway"
+					? withBoundary("连接", mainView, () => setMainView("constellation"), h(GatewayView, null))
+					: null,
 				// 视图 7：心跳与定时脚本中心（子栏切换：心跳 | 定时脚本）
-				mainView === "heartbeat" ? h(HeartbeatHubView, null) : null,
+				mainView === "heartbeat"
+					? withBoundary("心跳与定时脚本", mainView, () => setMainView("constellation"), h(HeartbeatHubView, null))
+					: null,
 				// 视图 4：设置（热生效设置表单 + 引擎维护 + 精简同步）
 				mainView === "system"
-					? h(SettingsView, {
-							busy,
-							onSaved: refresh,
-							onOpenSkills: () => setMainView("skills"),
-							conflicts: state.conflicts,
-							targets: state.targets,
-							engine: state.engine,
-							lastRecall: state.lastRecall,
-							initialTab: settingsTabHint,
-						})
+					? withBoundary(
+							"设置",
+							mainView,
+							() => setMainView("constellation"),
+							h(SettingsView, {
+								busy,
+								onSaved: refresh,
+								onOpenSkills: () => setMainView("skills"),
+								conflicts: state.conflicts,
+								targets: state.targets,
+								engine: state.engine,
+								lastRecall: state.lastRecall,
+								initialTab: settingsTabHint,
+							}),
+						)
 					: null,
 				// 视图 2：「条目」（轻量状态条 + 左侧 180px 轨道栏 + 右侧 680px 阅读流）
 				mainView === "memory"
-					? h(
-							"div",
-							{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
+					? withBoundary(
+							"条目",
+							`${mainView}:${activeTrack}`,
+							() => setMainView("constellation"),
+							h(
+								"div",
+								{ style: { display: "flex", flexDirection: "column", gap: T.space[4] } },
 							pendingCount > 0
 								? h(
 										"div",
@@ -11186,6 +11321,7 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 								h(SuggestionsSection, { items: state.suggestions, busy, onDecide: onSuggest }),
 							),
 							),
+						),
 						)
 					: null,
 				h(DiagnosticsDrawer, {
@@ -13286,7 +13422,7 @@ html[data-platform="darwin"] #dmn-topbar-restart-host .dmn-tr-divider {
 
 		exports.apply = apply;
 		exports.inject = ["slots", "layout"];
-		exports.__test = { PAGE_SIZE, sameState, SkillsView, GatewayView, SettingsView, SchedulesView, collapseScheduleSteps, draftFromJob, schedulePayload, scheduleTimeout, formatScheduleTrigger, formatScheduleNextRun, scheduleStatusMeta, formatDurationMs, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
+		exports.__test = { PAGE_SIZE, sameState, PanelErrorBoundary, SkillsView, GatewayView, SettingsView, SchedulesView, collapseScheduleSteps, draftFromJob, schedulePayload, scheduleTimeout, formatScheduleTrigger, formatScheduleNextRun, scheduleStatusMeta, formatDurationMs, clipSkillDesc, formatRelativeTime, smartTitle, runBidirectionalTreeLayout, turnBarLabel, TurnMemoryBar, saveTargets, SaveToMemoryAction };
 		return module.exports;
 	},
 });

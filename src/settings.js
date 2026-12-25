@@ -50,6 +50,7 @@ export const DEFAULT_SETTINGS = {
   ruminateDailyTime: '', // '' = 按小时周期；'HH:MM' = 每天固定时间自动整理
   expiredPolicy: 'auto-archive', // 'auto-archive' | 'ask'
   ruminateAutoReflect: true,
+  ruminateEngineMode: 'ai', // 'ai' (AI 优先：L2/宿主模型，缺省兜底本地) | 'local' (仅本地零费用规则)
   insightDeliveryMode: 'auto', // 'auto' (自主沉淀) | 'suggest' (先入建议栏确认)
 
   // 4. SOUL 与注入闸门
@@ -115,6 +116,9 @@ function sanitizePatch(raw) {
   }
   if (raw.insightDeliveryMode === 'auto' || raw.insightDeliveryMode === 'suggest') {
     out.insightDeliveryMode = raw.insightDeliveryMode;
+  }
+  if (raw.ruminateEngineMode === 'ai' || raw.ruminateEngineMode === 'local') {
+    out.ruminateEngineMode = raw.ruminateEngineMode;
   }
   if (typeof raw.ruminateDailyTime === 'string') {
     const t = raw.ruminateDailyTime.trim();

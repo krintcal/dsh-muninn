@@ -194,6 +194,7 @@ export function createRuminator({
           ? Number(s.ruminateDedupThreshold)
           : 0.72,
       autoReflect: s.ruminateAutoReflect !== false,
+      engineMode: s.ruminateEngineMode === 'local' ? 'local' : 'ai',
       budgetGatePercent: Number(s.budgetGatePercent) || 85,
     };
   }

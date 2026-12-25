@@ -17,5 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Verify client.js build & tokens
+        run: npm run check:client
       - name: Run test suite
         run: npm test

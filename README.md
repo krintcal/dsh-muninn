@@ -17,7 +17,7 @@
   <a href="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml"><img alt="CI" src="https://github.com/krintcal/dsh-muninn/actions/workflows/test.yml/badge.svg" /></a>
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D22.5-C96442?style=flat-square&logo=node.js&logoColor=white" />
   <img alt="Zero Native Deps" src="https://img.shields.io/badge/native%20deps-0-7C6FA6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-288%20passing-2E7D32?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-410%20passing-2E7D32?style=flat-square" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-3B4252?style=flat-square" /></a>
 </p>
 
@@ -49,7 +49,7 @@
         <li><b>五轨纯文本真源</b>：<code>MEMORY</code> / <code>USER</code> / 分支感知 <code>KEY</code> / <code>PROJECT</code> / <code>daily</code>，全部明文存在 <code>~/.dsh/memories/</code>。</li>
         <li><b>混合毫秒召回</b>：内置 <code>node:sqlite</code> WAL + CJK Bigram FTS5 + 256 维本地 HRR 语义向量 + 1-Hop Graph-RAG + 4 模式历史会话回溯。</li>
         <li><b>记忆温度四档视图</b>：基于命中与时效衰减实时呈现 <b>热 / 暖 / 冷 / 淡</b>（<code>pinned</code> 恒热）与一键过滤。</li>
-        <li><b>自主反刍整理</b>：支持<b>每日定点（如 03:00）</b>或按小时自动清理过期临时记忆（先冷归档绝不丢数据）、语义去重、长条目一键拆分与 SOUL 重复项过滤。</li>
+        <li><b>AI 优先自反刍整理</b>：支持<b>每日定点（如 03:00）</b>或按小时自动清理过期临时记忆（先冷归档绝不丢数据）、语义去重、长条目拆分与 SOUL 重叠过滤；支持<b>AI 优先（外置 L2 / 宿主模型）</b>与<b>仅本地规则</b>一键切换。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -120,6 +120,12 @@
   &nbsp;
   <img src="./docs/v0.24-soul-light.png" alt="Muninn SOUL.md Editor" width="48.5%" />
 </p>
+
+### 3. 定时脚本中心、技能工作台与工程稳定性（v0.27 – v0.30 新增）
+- **零模型定时脚本（`script_schedule`）**：在「心跳 → 定时脚本」配置本地脚本按天/按周/间隔/一次性自动执行，支持跨任务互斥队列（`mutexGroup`）、自动解释器识别、失败自动重试、错过补跑、GB18030/UTF-8 编码兼容与结果直推微信/Telegram。
+- **自主技能工作台（Skill Workbench）**：内置技能审计、用例回归测试、评分追踪与多步复杂任务自动沉淀建议。
+- **视图级 ErrorBoundary 与模块化前端**：`client.js` 按功能拆分为 11 个零依赖源模块（`src/client/`），内置语法与设计变量静态守卫（`npm run check:client`）；每个主视图由 `PanelErrorBoundary` 独立保护，单页异常只降级提示绝不整页白屏。
+- **跨平台顶栏一键重启**：原生支持 Windows 与 macOS 顶栏重启按钮及 `Ctrl+Alt+R` 快捷键，安全释放旧端口并拉起新实例。
 
 ---
 

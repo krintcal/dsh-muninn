@@ -2,6 +2,14 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.30.0 — 工程稳固、AI 优先整理与前端模块化
+
+- **零依赖模块化拆分 `client.js`**：将 13,292 行单文件按职责拆分为 `src/client/01-core.js` ～ `11-app.js` 共 11 个模块；新增纯 Node 构建脚本 `scripts/build-client.mjs`（`npm run build:client` / `npm run check:client`），内置 `node --check` 语法检查与 `T.*` 设计变量静态引用校验，并接入 GitHub Actions CI。
+- **视图级 `PanelErrorBoundary` 防白屏**：为所有主标签页（`导图 / 条目 / SOUL / 技能 / 连接 / 心跳 / 设置`）包裹错误边界；单视图渲染异常时展示报错摘要与「重新渲染 / 返回导图」恢复按钮，彻底杜绝局部报错拖垮整页白屏。
+- **AI 优先记忆整理与界面减负**：新增 `ruminateEngineMode` 热设置（`ai` 优先：外置 L2 → 宿主 AI → 本地兜底；或 `local` 纯本地零费用规则）；将「立即整理 / 拆分去重 / 立即反思」全部归口至「自主定时记忆整理」卡片，移除「记忆引擎与辅助模型」中的重复整理按钮。
+- **全标签页渲染回归冒烟测试**：新增 `tests/client-render-smoke.test.js`，覆盖全视图空态、超额态（`>100%` 触发「超额」徽章）、`PanelErrorBoundary` 隔离恢复与 `ruminateEngineMode` 模式切换。
+- **macOS 顶栏重启与文档同步**：包含 macOS 顶栏重启支持，并同步更新 `README.md` 展示 `v0.27 – v0.30` 完整能力。
+
 ## Unreleased（本机补丁）— 顶栏重启支持 macOS
 
 - **macOS 顶栏重启键**：侧栏展开时显示在侧栏右上角收起按钮左侧；侧栏收起时显示在会话头部右侧工具按钮旁（全局面板退回到窗口右上角）。`Ctrl+Alt+R` 在 macOS 同样可用（Control + Option + R）。

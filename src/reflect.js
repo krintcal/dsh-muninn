@@ -7,7 +7,7 @@
  *  - 提炼结果可推送到 `suggestions` 队列供用户安全采纳。
  */
 
-export function createReflector({ db, engineConfig, suggestions, auxModel, store, settingsStore } = {}) {
+export function createReflector({ db, engineConfig, suggestions, auxModel, hostReflect, store, settingsStore } = {}) {
   function resolveAux() {
     if (engineConfig && typeof engineConfig.getRaw === 'function') {
       const cfg = engineConfig.getRaw();
@@ -130,10 +130,24 @@ export function createReflector({ db, engineConfig, suggestions, auxModel, store
 
     let mode = 'local';
     let insights = null;
-    const aux = resolveAux();
-    if (aux && (!engineConfig || engineConfig.consumeAuxBudget())) {
-      insights = await llmReflect(facts, topic, aux);
-      if (insights) mode = 'llm';
+    const engineMode = settingsStore?.get?.()?.ruminateEngineMode === 'local' ? 'local' : 'ai';
+    if (engineMode !== 'local') {
+      const aux = resolveAux();
+      if (aux && (!engineConfig || engineConfig.consumeAuxBudget())) {
+        insights = await llmReflect(facts, topic, aux);
+        if (insights) mode = 'llm';
+      }
+      if (!insights && typeof hostReflect === 'function') {
+        try {
+          const hostRes = await hostReflect(facts, topic);
+          if (Array.isArray(hostRes) && hostRes.length > 0) {
+            insights = hostRes;
+            mode = 'host-llm';
+          }
+        } catch {
+          /* fall back to local */
+        }
+      }
     }
     if (!insights) {
       insights = localReflect(facts, topic);
