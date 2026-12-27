@@ -2,6 +2,10 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.30.2 — 修复 DSH 0.4.0-rc.1 面板 HTTP 503
+
+- DSH `0.4.0-rc.1` 将 `connection.authentication` 服务名改为 `connection:authentication`（冒号分隔），导致 `src/web.js` 中 `connection.admit()` 降级正则未命中而返回 `503`。现已同时兼容 `connection.authentication` 与 `connection:authentication`。
+
 ## 0.30.1 — 适配 DSH 0.4.0-rc.1
 
 - 将 `package.json` 的 `engines.dsh` 兼容范围放宽至 `>=0.2.0-rc.1 <0.5.0-0`，通过 DSH 0.4.0-rc.1 `dsh-app-boot` 启动兼容性校验。

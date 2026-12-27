@@ -850,34 +850,39 @@ test('DSH 0.4.0 适配：package.json 声明 engines.dsh 且 registerWebPanel �
   assert.equal(allowed.payload.ok, true);
 });
 
-test('DSH 0.3.0 适配：inject 使用数组签名且 admit 抛错时平滑降级', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-auth-fallback-'));
-  const store = new MemoryStore({ dir });
-  const pending = createPendingStore(path.join(dir, 'pending'));
-  const registered = [];
-  let capturedDeps = null;
-  const fakeCtx = {
-    inject(deps, cb) {
-      capturedDeps = deps;
-      cb({
-        webServer: {
-          register(route) {
-            registered.push(route);
-            return () => {};
+test('DSH 0.3.0 / 0.4.0 适配：inject 使用数组签名且 admit 抛 connection.authentication / connection:authentication 错时平滑降级', async () => {
+  for (const errMsg of [
+    'cannot get property "connection.authentication" without inject',
+    'cannot get property "connection:authentication" without inject',
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-auth-fallback-'));
+    const store = new MemoryStore({ dir });
+    const pending = createPendingStore(path.join(dir, 'pending'));
+    const registered = [];
+    let capturedDeps = null;
+    const fakeCtx = {
+      inject(deps, cb) {
+        capturedDeps = deps;
+        cb({
+          webServer: {
+            register(route) {
+              registered.push(route);
+              return () => {};
+            },
           },
-        },
-        connection: {
-          admit() {
-            throw new Error('cannot get property "connection.authentication" without inject');
+          connection: {
+            admit() {
+              throw new Error(errMsg);
+            },
           },
-        },
-      });
-    },
-  };
-  registerWebPanel(fakeCtx, { store, pending });
-  assert.deepEqual(capturedDeps, ['webServer', 'connection']);
-  const stateRoute = registered.find((r) => r.path === '/api/dsh-memory-notes/state');
-  const res = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
-  assert.equal(res.res.statusCode, 200);
-  assert.equal(res.payload.ok, true);
+        });
+      },
+    };
+    registerWebPanel(fakeCtx, { store, pending });
+    assert.deepEqual(capturedDeps, ['webServer', 'connection']);
+    const stateRoute = registered.find((r) => r.path === '/api/dsh-memory-notes/state');
+    const res = await callRoute(stateRoute, rawRequest({ method: 'GET' }));
+    assert.equal(res.res.statusCode, 200);
+    assert.equal(res.payload.ok, true);
+  }
 });

@@ -1528,7 +1528,7 @@ export function registerWebPanel(ctx, { store, pending, reviewLog, writeLog, sug
             } catch {
               decision = 503;
             }
-          } else if (hasAdmit && /connection\.authentication.*without inject/i.test(err?.message || '')) {
+          } else if (hasAdmit && /connection[.:]authentication.*without inject/i.test(err?.message || '')) {
             if (!authWarned) console.warn('[memory-notes] DSH authentication unavailable, using loopback fence');
             authWarned = true;
           } else decision = 503;
