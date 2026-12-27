@@ -2,6 +2,11 @@
 
 All notable changes to **dsh-muninn** (formerly `dsh-memory-notes`) are documented in this file.
 
+## 0.30.1 — 适配 DSH 0.4.0-rc.1
+
+- 将 `package.json` 的 `engines.dsh` 兼容范围放宽至 `>=0.2.0-rc.1 <0.5.0-0`，通过 DSH 0.4.0-rc.1 `dsh-app-boot` 启动兼容性校验。
+- 核验 DSH 0.4.0-rc.1 的 `systemPrompt`、`tools`、`approval`、`connection.admit`、客户端 `slots` 与主题变量 `--dsw-alias-*` 契约，均完全兼容。
+
 ## 0.30.0 — 工程稳固、AI 优先整理与前端模块化
 
 - **零依赖模块化拆分 `client.js`**：将 13,292 行单文件按职责拆分为 `src/client/01-core.js` ～ `11-app.js` 共 11 个模块；新增纯 Node 构建脚本 `scripts/build-client.mjs`（`npm run build:client` / `npm run check:client`），内置 `node --check` 语法检查与 `T.*` 设计变量静态引用校验，并接入 GitHub Actions CI。

@@ -807,9 +807,9 @@ test('cleanNodeLabel 剥离 Markdown 符号并干净截断', () => {
   assert.equal(cleanNodeLabel('# 博士 - 称呼：**博士**', 18), '博士 - 称呼：博士');
 });
 
-test('DSH 0.3.0 适配：package.json 声明 engines.dsh 且 registerWebPanel 优先走 connection.admit', async () => {
+test('DSH 0.4.0 适配：package.json 声明 engines.dsh 且 registerWebPanel 优先走 connection.admit', async () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.match(String(pkg.engines?.dsh || ''), /<0\.4\.0/);
+  assert.match(String(pkg.engines?.dsh || ''), /<0\.5\.0/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-web-admit-'));
   const store = new MemoryStore({ dir });
